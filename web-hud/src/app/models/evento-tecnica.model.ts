@@ -21,6 +21,13 @@ export interface SesionVideo {
   revision?: number;
 }
 
+export interface WorkerStatus {
+  status: 'IDLE' | 'LOCAL' | 'STARTING_GPU' | 'ANALYZING' | 'CACHED' | 'DONE' | 'ERROR' | string;
+  message: string;
+  videoId: string;
+  revision: number;
+}
+
 export interface YtPlayerInstance {
   loadVideoById(videoId: string | { videoId: string; startSeconds?: number }): void;
   getCurrentTime(): number;

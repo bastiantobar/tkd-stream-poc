@@ -298,6 +298,35 @@
   font-weight: 700;
 }
 
+.worker-pill {
+  margin-top: 3px;
+  font-size: 10px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+  font-weight: 700;
+  max-width: 260px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.worker-pill.worker-gpu {
+  background: rgba(168, 85, 247, 0.22);
+  color: #d8b4fe;
+}
+
+.worker-pill.worker-ok {
+  background: rgba(34, 197, 94, 0.2);
+  color: #86efac;
+}
+
+.worker-pill.worker-err {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+}
+
 /* Reproductor + Capa HUD */
 .player-stage {
   position: relative;

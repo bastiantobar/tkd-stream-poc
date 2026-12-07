@@ -75,6 +75,16 @@
               {{ pendingQueue().length }} en cola sync
             </span>
           }
+          @if (workerStatus() && workerStatus()!.status !== 'IDLE') {
+            <span
+              class="worker-pill"
+              [class.worker-gpu]="workerStatus()!.status === 'STARTING_GPU' || workerStatus()!.status === 'ANALYZING'"
+              [class.worker-ok]="workerStatus()!.status === 'DONE' || workerStatus()!.status === 'CACHED'"
+              [class.worker-err]="workerStatus()!.status === 'ERROR'"
+            >
+              {{ workerStatus()!.message || workerStatus()!.status }}
+            </span>
+          }
         </div>
 
         <div class="competitor-score hong-side">

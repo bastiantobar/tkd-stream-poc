@@ -82,6 +82,49 @@ class EventControllerTest {
     }
 
     @Test
+    void cachePorVideoYEstadoWorkerFuncionan() throws Exception {
+        String eventPayload = """
+                {
+                  "timestampVideo": 21.5,
+                  "competidor": "HONG",
+                  "tecnica": "Patada al peto",
+                  "puntos": 2,
+                  "explicacion": "Impacto válido al peto (+2 pts)."
+                }
+                """;
+
+        mockMvc.perform(post("/api/eventos?videoId=TestVideo01")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(eventPayload))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/eventos/cache/TestVideo01"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].competidor").value("HONG"))
+                .andExpect(jsonPath("$[0].timestampVideo").value(21.5));
+
+        String statusPayload = """
+                {
+                  "status": "ANALYZING",
+                  "message": "GPU analizando TestVideo01",
+                  "videoId": "TestVideo01",
+                  "revision": 2
+                }
+                """;
+
+        mockMvc.perform(post("/api/eventos/worker/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(statusPayload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ANALYZING"));
+
+        mockMvc.perform(get("/api/eventos/worker/status"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ANALYZING"))
+                .andExpect(jsonPath("$.videoId").value("TestVideo01"));
+    }
+
+    @Test
     void getStreamIniciaAsyncSse() throws Exception {
         mockMvc.perform(get("/api/eventos/stream")
                         .accept(MediaType.TEXT_EVENT_STREAM))

@@ -1,13 +1,17 @@
 package com.tkd.poc.controller;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tkd.poc.model.EventoTecnica;
 import com.tkd.poc.model.SesionVideo;
+import com.tkd.poc.model.WorkerStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -16,8 +20,17 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -28,15 +41,45 @@ import java.util.concurrent.atomic.AtomicReference;
 public class EventController {
 
     private static final Logger log = LoggerFactory.getLogger(EventController.class);
+    private static final int MAX_CACHED_EVENTS_PER_VIDEO = 500;
+    private static final int MAX_CACHED_VIDEOS = 25;
 
     private final List<SseEmitter> emitters = new CopyOnWriteArrayList<>();
     private final AtomicInteger testCounter = new AtomicInteger(0);
     private final AtomicReference<SesionVideo> currentSession = new AtomicReference<>();
     private final AtomicLong sessionRevision = new AtomicLong(0);
+    private final AtomicReference<WorkerStatus> currentWorkerStatus = new AtomicReference<>(
+            new WorkerStatus("IDLE", "Sin análisis activo", "", 0L)
+    );
+    private final Map<String, CopyOnWriteArrayList<EventoTecnica>> vodCache = new ConcurrentHashMap<>();
+
+    private final ObjectMapper objectMapper;
+    private final HttpClient httpClient;
+    private final String workerWebhookUrl;
+    private final String workerWebhookSecret;
+    private final String brokerPublicUrl;
+
+    public EventController(
+            ObjectMapper objectMapper,
+            @Value("${app.worker.webhook-url:}") String workerWebhookUrl,
+            @Value("${app.worker.webhook-secret:}") String workerWebhookSecret,
+            @Value("${app.broker.public-url:https://tkd-event-broker.onrender.com}") String brokerPublicUrl
+    ) {
+        this.objectMapper = objectMapper;
+        this.workerWebhookUrl = workerWebhookUrl != null ? workerWebhookUrl.trim() : "";
+        this.workerWebhookSecret = workerWebhookSecret != null ? workerWebhookSecret.trim() : "";
+        this.brokerPublicUrl = brokerPublicUrl != null ? brokerPublicUrl.trim().replaceAll("/+$", "") : "";
+        this.httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .build();
+    }
 
     @GetMapping("/health")
     public ResponseEntity<Map<String, String>> health() {
-        return ResponseEntity.ok(Map.of("status", "UP"));
+        return ResponseEntity.ok(Map.of(
+                "status", "UP",
+                "cloudWorkerConfigured", String.valueOf(!workerWebhookUrl.isEmpty())
+        ));
     }
 
     @PostMapping("/sesion")
@@ -48,9 +91,10 @@ public class EventController {
                 ? request.startSeconds()
                 : 0.0;
         long rev = sessionRevision.incrementAndGet();
+        String videoId = request.videoId() != null ? request.videoId().trim() : "";
         SesionVideo saved = new SesionVideo(
                 request.url().trim(),
-                request.videoId() != null ? request.videoId().trim() : "",
+                videoId,
                 startSec,
                 rev
         );
@@ -58,6 +102,37 @@ public class EventController {
         log.info("[TKD SESSION] rev={} | videoId={} | t={}s | url={}",
                 saved.revision(), saved.videoId(), saved.startSeconds(), saved.url());
         broadcastEvent("sesion", saved);
+
+        List<EventoTecnica> cached = videoId.isEmpty() ? List.of() : vodCache.getOrDefault(videoId, new CopyOnWriteArrayList<>());
+        boolean coveredByCache = !cached.isEmpty() && cached.stream()
+                .mapToDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0)
+                .max()
+                .orElse(0.0) >= (startSec + 5.0);
+
+        if (coveredByCache) {
+            updateWorkerStatus(new WorkerStatus(
+                    "CACHED",
+                    "Caché VOD lista (" + cached.size() + " técnicas)",
+                    videoId,
+                    rev
+            ));
+        } else if (!workerWebhookUrl.isEmpty()) {
+            updateWorkerStatus(new WorkerStatus(
+                    "STARTING_GPU",
+                    "Encendiendo GPU T4 en Modal...",
+                    videoId,
+                    rev
+            ));
+            triggerCloudWorkerAsync(saved);
+        } else {
+            updateWorkerStatus(new WorkerStatus(
+                    "LOCAL",
+                    "Esperando worker local...",
+                    videoId,
+                    rev
+            ));
+        }
+
         return ResponseEntity.ok(saved);
     }
 
@@ -68,6 +143,41 @@ public class EventController {
             return ResponseEntity.noContent().build();
         }
         return ResponseEntity.ok(session);
+    }
+
+    @GetMapping("/cache/{videoId}")
+    public ResponseEntity<List<EventoTecnica>> obtenerCacheVideo(@PathVariable("videoId") String videoId) {
+        if (videoId == null || videoId.isBlank()) {
+            return ResponseEntity.ok(List.of());
+        }
+        List<EventoTecnica> events = vodCache.get(videoId.trim());
+        if (events == null || events.isEmpty()) {
+            return ResponseEntity.ok(List.of());
+        }
+        List<EventoTecnica> sorted = events.stream()
+                .sorted(Comparator.comparingDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0))
+                .toList();
+        return ResponseEntity.ok(sorted);
+    }
+
+    @PostMapping("/worker/status")
+    public ResponseEntity<WorkerStatus> actualizarEstadoWorker(@RequestBody WorkerStatus status) {
+        if (status == null || status.status() == null || status.status().isBlank()) {
+            return ResponseEntity.badRequest().build();
+        }
+        WorkerStatus saved = new WorkerStatus(
+                status.status().trim(),
+                status.message() != null ? status.message().trim() : "",
+                status.videoId() != null ? status.videoId().trim() : "",
+                status.revision() != null ? status.revision() : 0L
+        );
+        updateWorkerStatus(saved);
+        return ResponseEntity.ok(saved);
+    }
+
+    @GetMapping("/worker/status")
+    public ResponseEntity<WorkerStatus> obtenerEstadoWorker() {
+        return ResponseEntity.ok(currentWorkerStatus.get());
     }
 
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -92,6 +202,9 @@ public class EventController {
             emitter.send(SseEmitter.event()
                     .name("connected")
                     .data(Map.of("status", "connected", "clientesActivos", emitters.size())));
+            emitter.send(SseEmitter.event()
+                    .name("worker_status")
+                    .data(currentWorkerStatus.get(), MediaType.APPLICATION_JSON));
         } catch (IOException ex) {
             emitters.remove(emitter);
         }
@@ -100,13 +213,23 @@ public class EventController {
     }
 
     @PostMapping
-    public ResponseEntity<EventoTecnica> recibirEvento(@RequestBody EventoTecnica evento) {
+    public ResponseEntity<EventoTecnica> recibirEvento(
+            @RequestBody EventoTecnica evento,
+            @RequestParam(name = "videoId", required = false) String videoId
+    ) {
         log.info("[TKD EVENT] t={}s | {} | {} (+{} pts) -> {}",
                 evento.timestampVideo(),
                 evento.competidor(),
                 evento.tecnica(),
                 evento.puntos(),
                 evento.explicacion());
+
+        String targetVideoId = (videoId != null && !videoId.isBlank())
+                ? videoId.trim()
+                : (currentSession.get() != null ? currentSession.get().videoId() : "");
+        if (targetVideoId != null && !targetVideoId.isBlank()) {
+            cacheEvent(targetVideoId, evento);
+        }
 
         broadcast(evento);
         return ResponseEntity.ok(evento);
@@ -171,6 +294,82 @@ public class EventController {
         if (!deadEmitters.isEmpty()) {
             emitters.removeAll(deadEmitters);
         }
+    }
+
+    private void cacheEvent(String videoId, EventoTecnica evento) {
+        if (vodCache.size() >= MAX_CACHED_VIDEOS && !vodCache.containsKey(videoId)) {
+            String firstKey = vodCache.keySet().stream().findFirst().orElse(null);
+            if (firstKey != null) {
+                vodCache.remove(firstKey);
+            }
+        }
+        CopyOnWriteArrayList<EventoTecnica> list = vodCache.computeIfAbsent(
+                videoId, k -> new CopyOnWriteArrayList<>()
+        );
+        boolean duplicate = list.stream().anyMatch(existing ->
+                existing.competidor() != null
+                        && existing.competidor().equals(evento.competidor())
+                        && existing.tecnica() != null
+                        && existing.tecnica().equals(evento.tecnica())
+                        && existing.timestampVideo() != null
+                        && evento.timestampVideo() != null
+                        && Math.abs(existing.timestampVideo() - evento.timestampVideo()) < 0.75
+        );
+        if (!duplicate && list.size() < MAX_CACHED_EVENTS_PER_VIDEO) {
+            list.add(evento);
+        }
+    }
+
+    private void updateWorkerStatus(WorkerStatus status) {
+        currentWorkerStatus.set(status);
+        log.info("[TKD WORKER] {} | rev={} | vid={} | {}",
+                status.status(), status.revision(), status.videoId(), status.message());
+        broadcastEvent("worker_status", status);
+    }
+
+    private void triggerCloudWorkerAsync(SesionVideo session) {
+        CompletableFuture.runAsync(() -> {
+            try {
+                Map<String, Object> body = new HashMap<>();
+                body.put("url", session.url());
+                body.put("videoId", session.videoId());
+                body.put("startSeconds", session.startSeconds());
+                body.put("revision", session.revision());
+                body.put("endpoint", brokerPublicUrl + "/api/eventos");
+                body.put("skip", 1);
+                body.put("offset", 0.0);
+                if (!workerWebhookSecret.isEmpty()) {
+                    body.put("secret", workerWebhookSecret);
+                }
+
+                String json = objectMapper.writeValueAsString(body);
+                HttpRequest req = HttpRequest.newBuilder()
+                        .uri(URI.create(workerWebhookUrl))
+                        .timeout(Duration.ofSeconds(20))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(json))
+                        .build();
+
+                HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+                log.info("[TKD MODAL WEBHOOK] status={} | body={}", resp.statusCode(), resp.body());
+                if (resp.statusCode() >= 400) {
+                    updateWorkerStatus(new WorkerStatus(
+                            "ERROR",
+                            "Modal devolvió HTTP " + resp.statusCode(),
+                            session.videoId(),
+                            session.revision()
+                    ));
+                }
+            } catch (Exception ex) {
+                log.error("[TKD MODAL WEBHOOK] Error invocando worker en Modal: {}", ex.getMessage());
+                updateWorkerStatus(new WorkerStatus(
+                        "ERROR",
+                        "Error contactando Modal: " + ex.getMessage(),
+                        session.videoId(),
+                        session.revision()
+                ));
+            }
+        });
     }
 
     private void broadcast(EventoTecnica evento) {

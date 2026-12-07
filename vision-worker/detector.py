@@ -137,7 +137,10 @@ def parse_start_seconds(url: str, override: Optional[float] = None) -> float:
     return 0.0
 
 
-def extract_stream_url(url_or_path: str) -> Tuple[str, bool]:
+def extract_stream_url(
+    url_or_path: str,
+    cookies_path: Optional[str] = None,
+) -> Tuple[str, bool]:
     """
     Extrae la URL directa del stream (máximo 720p) usando yt-dlp sin descargar
     el video completo. Si se pasa una ruta local existente, la devuelve directa.
@@ -146,7 +149,7 @@ def extract_stream_url(url_or_path: str) -> Tuple[str, bool]:
     if os.path.exists(url_or_path):
         return url_or_path, False
 
-    ydl_opts = {
+    ydl_opts: Dict[str, object] = {
         "format": (
             "best[height<=720][vcodec!=none][acodec!=none][ext=mp4]/"
             "best[height<=720][vcodec!=none][protocol^=http]/"
@@ -157,6 +160,8 @@ def extract_stream_url(url_or_path: str) -> Tuple[str, bool]:
         "no_warnings": True,
         "noplaylist": True,
     }
+    if cookies_path and os.path.exists(cookies_path):
+        ydl_opts["cookiefile"] = cookies_path
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url_or_path, download=False)
@@ -515,12 +520,60 @@ class TechniqueDetectorEngine:
 _HTTP_SESSION = requests.Session()
 
 
-def send_event_async(endpoint: str, payload: Dict[str, object]) -> None:
+def detect_compute_device(requested: Optional[str] = None) -> object:
+    """Devuelve 0 si hay GPU CUDA disponible (ej. Modal T4), o 'cpu' en caso contrario."""
+    if requested:
+        return requested
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return 0
+    except Exception:
+        pass
+    return "cpu"
+
+
+def derive_worker_status_endpoint(events_endpoint: str) -> str:
+    """Deriva la URL /api/eventos/worker/status a partir de --endpoint."""
+    return f"{events_endpoint.rstrip('/')}/worker/status"
+
+
+def notify_worker_status(
+    endpoint: str,
+    status: str,
+    message: str,
+    video_id: str = "",
+    revision: int = 0,
+) -> None:
+    """Informa el estado del worker (STARTING_GPU, ANALYZING, DONE, ERROR) al event-broker."""
+    url = derive_worker_status_endpoint(endpoint)
+    payload = {
+        "status": status,
+        "message": message,
+        "videoId": video_id,
+        "revision": revision,
+    }
+    try:
+        _HTTP_SESSION.post(url, json=payload, timeout=5.0)
+    except requests.RequestException:
+        pass
+
+
+def send_event_async(
+    endpoint: str,
+    payload: Dict[str, object],
+    video_id: Optional[str] = None,
+) -> None:
     """Envía el evento JSON por HTTP POST en segundo plano con keep-alive y timeout holgado para nube."""
+    target_url = endpoint
+    if video_id:
+        sep = "&" if "?" in endpoint else "?"
+        target_url = f"{endpoint}{sep}videoId={video_id}"
 
     def _post() -> None:
         try:
-            resp = _HTTP_SESSION.post(endpoint, json=payload, timeout=8.0)
+            resp = _HTTP_SESSION.post(target_url, json=payload, timeout=8.0)
             status = resp.status_code
             print(
                 f"[EVENTO -> {status}] {json.dumps(payload, ensure_ascii=False)}",
@@ -528,7 +581,7 @@ def send_event_async(endpoint: str, payload: Dict[str, object]) -> None:
             )
         except requests.RequestException as exc:
             print(
-                f"[WARN] No se pudo enviar evento a {endpoint}: {exc} | "
+                f"[WARN] No se pudo enviar evento a {target_url}: {exc} | "
                 f"Payload: {json.dumps(payload, ensure_ascii=False)}",
                 flush=True,
             )
@@ -700,6 +753,21 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="Desplazamiento en segundos sumado a timestampVideo para calibrar sincronismo (default: 0.0).",
     )
+    parser.add_argument(
+        "--cookies",
+        default=None,
+        help="Ruta opcional a un archivo cookies.txt de YouTube para yt-dlp (útil en nube).",
+    )
+    parser.add_argument(
+        "--device",
+        default=None,
+        help="Dispositivo PyTorch/YOLO (ej. '0' para GPU CUDA o 'cpu'; por defecto auto-detecta CUDA).",
+    )
+    parser.add_argument(
+        "--no-zoom",
+        action="store_true",
+        help="Desactiva la segunda inferencia de zoom en plano abierto para duplicar la velocidad en CPU.",
+    )
     return parser.parse_args()
 
 
@@ -708,6 +776,7 @@ def refine_wide_angle_keypoints(
     frame: np.ndarray,
     competitors: List[CompetitorCandidate],
     conf: float,
+    device: object = "cpu",
 ) -> None:
     """
     Si los competidores ocupan poca altura en cámara de plano abierto (<42% de la
@@ -729,7 +798,7 @@ def refine_wide_angle_keypoints(
         return
 
     crop = frame[y1:y2, x1:x2]
-    z_results = model.predict(crop, conf=conf, imgsz=640, verbose=False)
+    z_results = model.predict(crop, conf=conf, imgsz=640, device=device, verbose=False)
     if not z_results or z_results[0].boxes is None or z_results[0].keypoints is None:
         return
 
@@ -811,10 +880,11 @@ class SessionWatcher:
 def open_video_source(
     url_or_path: str,
     start_sec: float,
+    cookies_path: Optional[str] = None,
 ) -> Tuple[Optional[cv2.VideoCapture], bool, float]:
     """Abre un stream de YouTube (o archivo local) y lo posiciona en start_sec."""
     print(f"[INFO] Extrayendo stream <= 720p desde: {url_or_path}", flush=True)
-    stream_url, is_live = extract_stream_url(url_or_path)
+    stream_url, is_live = extract_stream_url(url_or_path, cookies_path=cookies_path)
     cap = cv2.VideoCapture(stream_url)
     if not cap.isOpened():
         print("[ERROR] No se pudo abrir el stream de video con OpenCV.", file=sys.stderr)
@@ -828,6 +898,191 @@ def open_video_source(
     if not fps or fps <= 1.0 or fps > 120.0:
         fps = 30.0
     return cap, is_live, fps
+
+
+def analyze_video_once(
+    url: str,
+    endpoint: str,
+    video_id: str = "",
+    start_sec: float = 0.0,
+    revision: int = 0,
+    model_name: str = DEFAULT_MODEL,
+    skip: int = 1,
+    offset: float = 0.0,
+    max_video_seconds: float = 900.0,
+    max_wall_seconds: float = 240.0,
+    cookies_path: Optional[str] = None,
+    no_zoom: bool = False,
+    conf: float = 0.35,
+    kp_conf: float = 0.28,
+) -> Dict[str, object]:
+    """
+    Ejecuta un análisis autónomo de un combate (diseñado para GPU serverless en Modal).
+    Procesa a velocidad máxima de GPU, envía eventos con videoId para caché VOD,
+    informa estado al event-broker y se detiene automáticamente si llega una revisión
+    nueva (cambio de video o seek en web-hud).
+    """
+    vid = (video_id or "").strip() or extract_video_id(url)
+    device = detect_compute_device()
+    stride = max(1, int(skip) + 1)
+    effective_body = max(2, math.ceil(MIN_FRAMES_BODY_KICK / stride))
+    effective_head = max(1, math.ceil(MIN_FRAMES_HEAD_KICK / stride))
+
+    notify_worker_status(
+        endpoint,
+        "ANALYZING",
+        f"GPU ({device}) abriendo combate {vid} en t={start_sec:.0f}s...",
+        video_id=vid,
+        revision=revision,
+    )
+
+    cap: Optional[cv2.VideoCapture] = None
+    events_sent = 0
+    processed_idx = 0
+    frame_idx = 0
+    last_video_ts = start_sec
+    start_wall = time.monotonic()
+    last_rev_check = start_wall
+    last_log_wall = start_wall
+    session_url = derive_session_endpoint(endpoint)
+
+    try:
+        model = YOLO(model_name)
+        engine = TechniqueDetectorEngine(
+            cooldown_sec=DEFAULT_COOLDOWN_SEC,
+            kp_conf=kp_conf,
+            min_head_frames=effective_head,
+            min_body_frames=effective_body,
+        )
+
+        cap, is_live, fps = open_video_source(url, start_sec, cookies_path=cookies_path)
+        if cap is None:
+            msg = "No se pudo abrir el stream de video desde YouTube."
+            notify_worker_status(endpoint, "ERROR", msg, video_id=vid, revision=revision)
+            return {"status": "error", "message": msg, "videoId": vid, "eventsSent": 0}
+
+        notify_worker_status(
+            endpoint,
+            "ANALYZING",
+            f"GPU analizando {vid} desde t={start_sec:.0f}s (skip={skip})",
+            video_id=vid,
+            revision=revision,
+        )
+
+        while True:
+            now_wall = time.monotonic()
+            if (now_wall - start_wall) >= max_wall_seconds:
+                print(f"[CLOUD] Límite de tiempo GPU alcanzado ({max_wall_seconds}s).", flush=True)
+                break
+
+            # Verificar cada 2s si el usuario cambió de video o hizo seek en web-hud
+            if revision > 0 and (now_wall - last_rev_check) >= 2.0:
+                last_rev_check = now_wall
+                try:
+                    resp = _HTTP_SESSION.get(session_url, timeout=3.0)
+                    if resp.status_code == 200:
+                        remote = resp.json()
+                        remote_rev = int(remote.get("revision") or 0)
+                        if remote_rev > revision:
+                            print(
+                                f"[CLOUD] Sesión superada (rev {revision} -> {remote_rev}). Deteniendo GPU.",
+                                flush=True,
+                            )
+                            return {
+                                "status": "superseded",
+                                "videoId": vid,
+                                "eventsSent": events_sent,
+                                "processedFrames": processed_idx,
+                            }
+                except Exception:
+                    pass
+
+            if skip > 0:
+                for _ in range(skip):
+                    if not cap.grab():
+                        break
+                    frame_idx += 1
+
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+
+            frame_idx += 1
+            processed_idx += 1
+
+            if is_live:
+                video_ts = now_wall - start_wall
+            else:
+                pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
+                if pos_msec and pos_msec > 0:
+                    video_ts = pos_msec / 1000.0
+                else:
+                    video_ts = start_sec + (frame_idx / fps)
+            last_video_ts = video_ts
+
+            if not is_live and (video_ts - start_sec) >= max_video_seconds:
+                print(
+                    f"[CLOUD] Tramo de {max_video_seconds:.0f}s analizado para {vid}.",
+                    flush=True,
+                )
+                break
+
+            results = model.predict(frame, conf=conf, device=device, verbose=False)
+            if results and len(results) > 0:
+                res = results[0]
+                if res.boxes is not None and res.keypoints is not None and len(res.boxes) > 0:
+                    boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+                    keypoints_data = res.keypoints.data.cpu().numpy()
+                    competitors = select_and_classify_competitors(
+                        frame, boxes_xyxy, keypoints_data, kp_conf=kp_conf
+                    )
+                    if not no_zoom:
+                        refine_wide_angle_keypoints(
+                            model, frame, competitors, conf=conf, device=device
+                        )
+
+                    for comp in competitors:
+                        event_payload = engine.update(comp.label, comp.keypoints, video_ts)
+                        if event_payload is not None:
+                            if offset != 0.0:
+                                event_payload["timestampVideo"] = round(
+                                    max(0.0, float(event_payload["timestampVideo"]) + offset), 2
+                                )
+                            send_event_async(endpoint, event_payload, video_id=vid)
+                            events_sent += 1
+
+            if (now_wall - last_log_wall) >= 5.0:
+                eff_fps = processed_idx / max(0.1, now_wall - start_wall)
+                print(
+                    f"[CLOUD HEARTBEAT] vid={vid} | t={video_ts:.1f}s | {eff_fps:.1f} fps | eventos={events_sent}",
+                    flush=True,
+                )
+                last_log_wall = now_wall
+
+        # Dar breve margen para que terminen los últimos hilos POST antes de cerrar el contenedor
+        time.sleep(0.8)
+        notify_worker_status(
+            endpoint,
+            "DONE",
+            f"Análisis GPU listo ({events_sent} técnicas en caché)",
+            video_id=vid,
+            revision=revision,
+        )
+        return {
+            "status": "done",
+            "videoId": vid,
+            "eventsSent": events_sent,
+            "processedFrames": processed_idx,
+            "lastTimestamp": round(last_video_ts, 2),
+        }
+    except Exception as exc:
+        msg = f"Error GPU worker: {exc}"
+        print(f"[CLOUD ERROR] {msg}", file=sys.stderr, flush=True)
+        notify_worker_status(endpoint, "ERROR", msg[:180], video_id=vid, revision=revision)
+        return {"status": "error", "message": msg, "videoId": vid, "eventsSent": events_sent}
+    finally:
+        if cap is not None:
+            cap.release()
 
 
 def main() -> int:
@@ -850,8 +1105,9 @@ def main() -> int:
         else max(1, math.ceil(MIN_FRAMES_HEAD_KICK / stride))
     )
 
+    device = detect_compute_device(args.device)
     print(
-        f"[INFO] Cargando modelo {args.model} (skip={args.skip}, "
+        f"[INFO] Cargando modelo {args.model} en device={device} (skip={args.skip}, "
         f"min_body={effective_body_frames}, min_head={effective_head_frames})...",
         flush=True,
     )
@@ -891,7 +1147,9 @@ def main() -> int:
         current_vid = extract_video_id(args.url)
         start_sec = parse_start_seconds(args.url, args.start)
         try:
-            cap, is_live, fps = open_video_source(current_url, start_sec)
+            cap, is_live, fps = open_video_source(
+                current_url, start_sec, cookies_path=args.cookies
+            )
         except Exception as exc:
             print(f"[ERROR] No se pudo abrir --url inicial: {exc}", file=sys.stderr)
             if not follow_remote:
@@ -956,7 +1214,9 @@ def main() -> int:
                                 cap.release()
                                 cap = None
                             try:
-                                cap, is_live, fps = open_video_source(new_url, new_start)
+                                cap, is_live, fps = open_video_source(
+                                    new_url, new_start, cookies_path=args.cookies
+                                )
                                 current_url = new_url
                                 current_vid = new_vid
                                 start_sec = new_start
@@ -1018,7 +1278,7 @@ def main() -> int:
                 else:
                     video_ts = start_sec + (frame_idx / fps)
 
-            results = model.predict(frame, conf=args.conf, verbose=False)
+            results = model.predict(frame, conf=args.conf, device=device, verbose=False)
             competitors: List[CompetitorCandidate] = []
 
             if results and len(results) > 0:
@@ -1029,7 +1289,10 @@ def main() -> int:
                     competitors = select_and_classify_competitors(
                         frame, boxes_xyxy, keypoints_data, kp_conf=args.kp_conf
                     )
-                    refine_wide_angle_keypoints(crop_model, frame, competitors, conf=args.conf)
+                    if not args.no_zoom:
+                        refine_wide_angle_keypoints(
+                            crop_model, frame, competitors, conf=args.conf, device=device
+                        )
 
                     for comp in competitors:
                         event_payload = engine.update(comp.label, comp.keypoints, video_ts)
@@ -1038,7 +1301,7 @@ def main() -> int:
                                 event_payload["timestampVideo"] = round(
                                     max(0.0, float(event_payload["timestampVideo"]) + args.offset), 2
                                 )
-                            send_event_async(args.endpoint, event_payload)
+                            send_event_async(args.endpoint, event_payload, video_id=current_vid)
 
             now_wall = time.monotonic()
             if (now_wall - last_log_wall) >= 5.0:

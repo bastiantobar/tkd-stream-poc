@@ -15,6 +15,7 @@ import { Subscription } from 'rxjs';
 import {
   EventoHistorial,
   EventoTecnica,
+  WorkerStatus,
   YtPlayerInstance,
 } from './models/evento-tecnica.model';
 import {
@@ -43,6 +44,7 @@ export class AppComponent implements OnInit, OnDestroy {
   readonly currentTime = signal<number>(0);
 
   readonly sseStatus = signal<SseConnectionState>('connecting');
+  readonly workerStatus = signal<WorkerStatus | null>(null);
   readonly liveTestMode = signal<boolean>(false);
 
   readonly activeHudEvent = signal<EventoTecnica | null>(null);
@@ -82,6 +84,10 @@ export class AppComponent implements OnInit, OnDestroy {
 
     this.subscriptions.add(
       this.eventStream.eventos$.subscribe((evento) => this.handleIncomingEvent(evento))
+    );
+
+    this.subscriptions.add(
+      this.eventStream.workerStatus$.subscribe((ws) => this.workerStatus.set(ws))
     );
 
     this.eventStream.connect();
@@ -230,7 +236,18 @@ export class AppComponent implements OnInit, OnDestroy {
       return;
     }
 
-    const updated = [...this.pendingQueue(), evento].sort(
+    const existing = this.pendingQueue();
+    const isDup = existing.some(
+      (e) =>
+        e.competidor === evento.competidor &&
+        e.tecnica === evento.tecnica &&
+        Math.abs((e.timestampVideo ?? 0) - (evento.timestampVideo ?? 0)) < 0.75
+    );
+    if (isDup) {
+      return;
+    }
+
+    const updated = [...existing, evento].sort(
       (a, b) => a.timestampVideo - b.timestampVideo
     );
     this.pendingQueue.set(updated);
@@ -323,6 +340,34 @@ export class AppComponent implements OnInit, OnDestroy {
     this.eventStream.syncSession(canonicalUrl, videoId, cleanStart).subscribe({
       error: (err) => {
         console.warn('[HUD] No se pudo sincronizar sesión con event-broker:', err);
+      },
+    });
+
+    this.eventStream.getCachedEvents(videoId).subscribe({
+      next: (cached) => {
+        if (!cached || cached.length === 0 || this.currentVideoId() !== videoId) {
+          return;
+        }
+        const upcoming = cached.filter((e) => (e.timestampVideo ?? 0) >= cleanStart);
+        if (upcoming.length > 0) {
+          const merged = [...this.pendingQueue()];
+          for (const ev of upcoming) {
+            const exists = merged.some(
+              (m) =>
+                m.competidor === ev.competidor &&
+                m.tecnica === ev.tecnica &&
+                Math.abs((m.timestampVideo ?? 0) - (ev.timestampVideo ?? 0)) < 0.75
+            );
+            if (!exists) {
+              merged.push(ev);
+            }
+          }
+          merged.sort((a, b) => a.timestampVideo - b.timestampVideo);
+          this.pendingQueue.set(merged);
+        }
+      },
+      error: () => {
+        // Silencioso si aún no hay caché disponible
       },
     });
   }

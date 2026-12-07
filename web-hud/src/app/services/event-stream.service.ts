@@ -2,7 +2,7 @@ import { Injectable, NgZone, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { BehaviorSubject, Observable, Subject } from 'rxjs';
 import { environment } from '../../environments/environment';
-import { EventoTecnica, SesionVideo } from '../models/evento-tecnica.model';
+import { EventoTecnica, SesionVideo, WorkerStatus } from '../models/evento-tecnica.model';
 
 export type SseConnectionState = 'connecting' | 'connected' | 'error';
 
@@ -19,9 +19,11 @@ export class EventStreamService {
 
   private readonly eventosSubject = new Subject<EventoTecnica>();
   private readonly statusSubject = new BehaviorSubject<SseConnectionState>('connecting');
+  private readonly workerStatusSubject = new BehaviorSubject<WorkerStatus | null>(null);
 
   readonly eventos$: Observable<EventoTecnica> = this.eventosSubject.asObservable();
   readonly status$: Observable<SseConnectionState> = this.statusSubject.asObservable();
+  readonly workerStatus$: Observable<WorkerStatus | null> = this.workerStatusSubject.asObservable();
 
   connect(): void {
     this.disconnect();
@@ -49,6 +51,17 @@ export class EventStreamService {
           this.eventosSubject.next(parsed);
         } catch (err) {
           console.error('[SSE] Error parseando evento tecnica:', err);
+        }
+      });
+    });
+
+    source.addEventListener('worker_status', (event: MessageEvent<string>) => {
+      this.ngZone.run(() => {
+        try {
+          const parsed = JSON.parse(event.data) as WorkerStatus;
+          this.workerStatusSubject.next(parsed);
+        } catch (err) {
+          console.error('[SSE] Error parseando worker_status:', err);
         }
       });
     });
@@ -87,6 +100,12 @@ export class EventStreamService {
       videoId,
       startSeconds,
     });
+  }
+
+  getCachedEvents(videoId: string): Observable<EventoTecnica[]> {
+    return this.http.get<EventoTecnica[]>(
+      `${this.brokerBaseUrl}/cache/${encodeURIComponent(videoId)}`
+    );
   }
 
   private scheduleReconnect(): void {

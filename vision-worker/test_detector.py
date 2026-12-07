@@ -102,6 +102,10 @@ def test_session_helpers_and_engine_reset() -> None:
         detector.derive_session_endpoint("https://tkd-event-broker.onrender.com/api/eventos/")
         == "https://tkd-event-broker.onrender.com/api/eventos/sesion"
     )
+    assert (
+        detector.derive_worker_status_endpoint("https://tkd-event-broker.onrender.com/api/eventos/")
+        == "https://tkd-event-broker.onrender.com/api/eventos/worker/status"
+    )
 
     engine = detector.TechniqueDetectorEngine(cooldown_sec=1.5)
     head_kps = _make_keypoints(shoulder_y=180.0, hip_y=300.0, ankle_y=140.0)
