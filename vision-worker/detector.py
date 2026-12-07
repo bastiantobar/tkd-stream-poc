@@ -913,6 +913,7 @@ def analyze_video_once(
     max_wall_seconds: float = 240.0,
     cookies_path: Optional[str] = None,
     no_zoom: bool = False,
+    imgsz: int = 640,
     conf: float = 0.35,
     kp_conf: float = 0.28,
 ) -> Dict[str, object]:
@@ -928,10 +929,11 @@ def analyze_video_once(
     effective_body = max(2, math.ceil(MIN_FRAMES_BODY_KICK / stride))
     effective_head = max(1, math.ceil(MIN_FRAMES_HEAD_KICK / stride))
 
+    hw_label = "GPU" if device != "cpu" else "CPU nube"
     notify_worker_status(
         endpoint,
         "ANALYZING",
-        f"GPU ({device}) abriendo combate {vid} en t={start_sec:.0f}s...",
+        f"{hw_label} abriendo combate {vid} en t={start_sec:.0f}s...",
         video_id=vid,
         revision=revision,
     )
@@ -964,7 +966,7 @@ def analyze_video_once(
         notify_worker_status(
             endpoint,
             "ANALYZING",
-            f"GPU analizando {vid} desde t={start_sec:.0f}s (skip={skip})",
+            f"{hw_label} analizando {vid} desde t={start_sec:.0f}s",
             video_id=vid,
             revision=revision,
         )
@@ -1027,7 +1029,7 @@ def analyze_video_once(
                 )
                 break
 
-            results = model.predict(frame, conf=conf, device=device, verbose=False)
+            results = model.predict(frame, conf=conf, imgsz=imgsz, device=device, verbose=False)
             if results and len(results) > 0:
                 res = results[0]
                 if res.boxes is not None and res.keypoints is not None and len(res.boxes) > 0:
@@ -1064,7 +1066,7 @@ def analyze_video_once(
         notify_worker_status(
             endpoint,
             "DONE",
-            f"Análisis GPU listo ({events_sent} técnicas en caché)",
+            f"Análisis listo ({events_sent} técnicas en caché)",
             video_id=vid,
             revision=revision,
         )
