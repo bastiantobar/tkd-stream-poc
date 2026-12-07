@@ -301,15 +301,15 @@ export class AppComponent implements OnInit, OnDestroy {
     this.activeHudEvent.set(evento);
     this.hudRenderKey.update((k) => k + 1);
 
-    // Mostrar la tarjeta durante 3 segundos antes de desvanecerse por completo
+    // Mostrar la tarjeta durante 5 segundos antes de desvanecerse por completo
     this.fadeTimerId = setTimeout(() => {
       this.hudFadingOut.set(true);
-    }, 2600);
+    }, 4500);
 
     this.hideTimerId = setTimeout(() => {
       this.activeHudEvent.set(null);
       this.hudFadingOut.set(false);
-    }, 3000);
+    }, 5000);
   }
 
   private notifyWorkerSession(videoId: string, startSeconds: number): void {

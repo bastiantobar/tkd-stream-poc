@@ -312,6 +312,8 @@
 
 .yt-player-host,
 .yt-player-host ::ng-deep iframe {
+  position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
   border: 0;
@@ -530,7 +532,7 @@
   height: 100%;
   width: 100%;
   transform-origin: left center;
-  animation: hudCountdown 3s linear forwards;
+  animation: hudCountdown 5s linear forwards;
 }
 
 .hud-chung .hud-timer-fill {

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -511,12 +512,15 @@ class TechniqueDetectorEngine:
         }
 
 
+_HTTP_SESSION = requests.Session()
+
+
 def send_event_async(endpoint: str, payload: Dict[str, object]) -> None:
-    """Envía el evento JSON por HTTP POST en segundo plano para no bloquear el video."""
+    """Envía el evento JSON por HTTP POST en segundo plano con keep-alive y timeout holgado para nube."""
 
     def _post() -> None:
         try:
-            resp = requests.post(endpoint, json=payload, timeout=2.5)
+            resp = _HTTP_SESSION.post(endpoint, json=payload, timeout=8.0)
             status = resp.status_code
             print(
                 f"[EVENTO -> {status}] {json.dumps(payload, ensure_ascii=False)}",
@@ -550,8 +554,8 @@ def draw_debug_overlay(
 
         state = engine.states.get(comp.label)
         counters = (
-            f" H:{state.head_kick_frames}/{MIN_FRAMES_HEAD_KICK} "
-            f"B:{state.body_kick_frames}/{MIN_FRAMES_BODY_KICK}"
+            f" H:{state.head_kick_frames}/{engine.min_head_frames} "
+            f"B:{state.body_kick_frames}/{engine.min_body_frames}"
             if state
             else ""
         )
@@ -681,14 +685,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--min-body-frames",
         type=int,
-        default=MIN_FRAMES_BODY_KICK,
-        help=f"Frames consecutivos mínimos para BANDAL_CHAGUI (default: {MIN_FRAMES_BODY_KICK}).",
+        default=None,
+        help=f"Frames consecutivos mínimos para BANDAL_CHAGUI (auto-ajustado según --skip; base: {MIN_FRAMES_BODY_KICK}).",
     )
     parser.add_argument(
         "--min-head-frames",
         type=int,
-        default=MIN_FRAMES_HEAD_KICK,
-        help=f"Frames consecutivos mínimos para DOLYO_HEAD (default: {MIN_FRAMES_HEAD_KICK}).",
+        default=None,
+        help=f"Frames consecutivos mínimos para DOLYO_HEAD (auto-ajustado según --skip; base: {MIN_FRAMES_HEAD_KICK}).",
     )
     parser.add_argument(
         "--offset",
@@ -834,14 +838,30 @@ def main() -> int:
         print("[ERROR] Debes indicar --url si usas --no-follow.", file=sys.stderr)
         return 1
 
-    print(f"[INFO] Cargando modelo {args.model}...", flush=True)
+    stride = max(1, int(args.skip) + 1)
+    effective_body_frames = (
+        args.min_body_frames
+        if args.min_body_frames is not None
+        else max(2, math.ceil(MIN_FRAMES_BODY_KICK / stride))
+    )
+    effective_head_frames = (
+        args.min_head_frames
+        if args.min_head_frames is not None
+        else max(1, math.ceil(MIN_FRAMES_HEAD_KICK / stride))
+    )
+
+    print(
+        f"[INFO] Cargando modelo {args.model} (skip={args.skip}, "
+        f"min_body={effective_body_frames}, min_head={effective_head_frames})...",
+        flush=True,
+    )
     model = YOLO(args.model)
     crop_model = YOLO(args.crop_model) if args.crop_model else model
     engine = TechniqueDetectorEngine(
         cooldown_sec=args.cooldown,
         kp_conf=args.kp_conf,
-        min_head_frames=args.min_head_frames,
-        min_body_frames=args.min_body_frames,
+        min_head_frames=effective_head_frames,
+        min_body_frames=effective_body_frames,
     )
 
     watcher: Optional[SessionWatcher] = None
