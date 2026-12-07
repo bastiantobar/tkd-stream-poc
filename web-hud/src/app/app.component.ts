@@ -436,7 +436,11 @@ export class AppComponent implements OnInit, OnDestroy {
 
     const nowTime = this.safeGetPlayerTime();
     if (nowTime >= evento.timestampVideo) {
-      this.displayEvent(evento, 'SYNC VOD');
+      // Si el evento llegó con <= 4.5s de retraso (mientras el worker alcanzaba al video),
+      // mostrarlo al instante; descartar eventos antiguos muy anteriores al cursor actual.
+      if (nowTime - evento.timestampVideo <= 4.5) {
+        this.displayEvent(evento, 'SYNC VOD');
+      }
       return;
     }
 

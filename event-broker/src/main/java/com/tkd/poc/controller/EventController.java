@@ -108,6 +108,10 @@ public class EventController {
                 && existingWindow.startSeconds() <= (startSec + 3.0)
                 && startSec <= (existingWindow.startSeconds() + ANALYSIS_WINDOW_SECONDS);
 
+        boolean activeWindowCloseToStart = existingWindow != null
+                && existingWindow.startSeconds() <= (startSec + 3.0)
+                && startSec <= (existingWindow.startSeconds() + 25.0);
+
         boolean hasEventsPastStart = !cached.isEmpty()
                 && cached.stream()
                         .mapToDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0)
@@ -121,7 +125,7 @@ public class EventController {
         boolean alreadyAnalyzingRange = !workerWebhookUrl.isEmpty()
                 && existingWindow != null
                 && !existingWindow.done()
-                && windowCoversStart
+                && activeWindowCloseToStart
                 && (nowMs - existingWindow.updatedAtMs()) < ACTIVE_ANALYSIS_TTL_MS
                 && videoId.equals(activeStatus.videoId())
                 && ("STARTING_GPU".equals(activeStatus.status()) || "ANALYZING".equals(activeStatus.status()));

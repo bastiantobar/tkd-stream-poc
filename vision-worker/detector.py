@@ -39,7 +39,7 @@ KP_RIGHT_ANKLE = 16
 # Reglas de detección (frames consecutivos mínimos)
 MIN_FRAMES_HEAD_KICK = 3      # DOLYO_HEAD (+3 pts)
 MIN_FRAMES_BODY_KICK = 4      # BANDAL_CHAGUI (+2 pts)
-DEFAULT_COOLDOWN_SEC = 1.5
+DEFAULT_COOLDOWN_SEC = 1.2
 DEFAULT_ENDPOINT = "http://localhost:8080/api/eventos"
 DEFAULT_MODEL = "yolov8n-pose.pt"
 
@@ -390,21 +390,23 @@ def evaluate_kick_geometry(
         for idx in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER)
         if (pt := get_valid_point(keypoints, idx, kp_conf)) is not None
     ]
-    hips = [
-        pt[1]
+    hip_pts = [
+        pt
         for idx in (KP_LEFT_HIP, KP_RIGHT_HIP)
         if (pt := get_valid_point(keypoints, idx, kp_conf)) is not None
     ]
+    ankle_pts = [
+        pt
+        for idx in (KP_LEFT_ANKLE, KP_RIGHT_ANKLE)
+        if (pt := get_valid_point(keypoints, idx, kp_conf)) is not None
+    ]
+    hips = [pt[1] for pt in hip_pts]
     knees = [
         pt[1]
         for idx in (KP_LEFT_KNEE, KP_RIGHT_KNEE)
         if (pt := get_valid_point(keypoints, idx, kp_conf)) is not None
     ]
-    ankles = [
-        pt[1]
-        for idx in (KP_LEFT_ANKLE, KP_RIGHT_ANKLE)
-        if (pt := get_valid_point(keypoints, idx, kp_conf)) is not None
-    ]
+    ankles = [pt[1] for pt in ankle_pts]
 
     if not ankles and not knees:
         return False, False
@@ -412,6 +414,7 @@ def evaluate_kick_geometry(
     min_ankle_y = min(ankles) if ankles else 99999.0
     shoulder_ref_y = float(np.mean(shoulders)) if shoulders else None
     hip_ref_y = float(np.mean(hips)) if hips else None
+    hip_ref_x = float(np.mean([pt[0] for pt in hip_pts])) if hip_pts else None
 
     is_head = False
     if shoulder_ref_y is not None and ankles:
@@ -425,10 +428,20 @@ def evaluate_kick_geometry(
 
     is_body = False
     if hip_ref_y is not None:
-        if ankles and min_ankle_y < hip_ref_y:
+        torso_h = max(18.0, hip_ref_y - shoulder_ref_y) if shoulder_ref_y is not None else 45.0
+        if ankles and min_ankle_y <= (hip_ref_y + 0.14 * torso_h):
+            # Patada al peto: tobillo por encima o a la altura de la línea de cadera
             is_body = True
-        elif len(knees) == 2 and len(ankles) == 2 and shoulder_ref_y is not None:
-            torso_h = max(15.0, hip_ref_y - shoulder_ref_y)
+        elif hip_ref_x is not None and ankle_pts:
+            # Extensión lateral/frontal de patada al peto (bandal/yop chagui en cámara lateral):
+            # pie extendido horizontalmente lejos de la cadera y claramente despegado del suelo
+            for ax, ay in ankle_pts:
+                dx = abs(ax - hip_ref_x) / torso_h
+                dy = (ay - hip_ref_y) / torso_h
+                if dx >= 0.72 and dy <= 0.42:
+                    is_body = True
+                    break
+        if not is_body and len(knees) == 2 and len(ankles) == 2 and shoulder_ref_y is not None:
             dk = (min(knees) - hip_ref_y) / torso_h
             da = (min(ankles) - hip_ref_y) / torso_h
             ans = abs(ankles[0] - ankles[1]) / torso_h

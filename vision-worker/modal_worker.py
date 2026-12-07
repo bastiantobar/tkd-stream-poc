@@ -115,7 +115,7 @@ def _resolve_volume_input(url: str, video_id: str) -> str:
 @app.function(
     image=worker_image,
     gpu=_GPU_TYPE,
-    cpu=4.0 if not _USE_GPU else 2.0,
+    cpu=6.0 if not _USE_GPU else 2.0,
     memory=4096,
     timeout=300,
     max_containers=2,
@@ -156,8 +156,8 @@ def analyze_combat_cloud(
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(cookies_raw)
 
-    # En GPU T4: skip=1, imgsz=640 con zoom; en 4 vCPU nube: skip=2, imgsz=640 con zoom para plano abierto
-    effective_skip = int(skip) if skip is not None else (1 if _USE_GPU else 2)
+    # En 6 vCPU nube o GPU T4: skip=1 (15 fps analizados, captura patadas rápidas >1.3x tiempo real) + zoom
+    effective_skip = int(skip) if skip is not None else 1
     effective_imgsz = 640
     effective_no_zoom = False
     model_path = "/root/yolov8n-pose.pt" if os.path.exists("/root/yolov8n-pose.pt") else "yolov8n-pose.pt"
@@ -177,6 +177,7 @@ def analyze_combat_cloud(
             cookies_path=cookies_file,
             no_zoom=effective_no_zoom,
             imgsz=effective_imgsz,
+            kp_conf=0.24,
         )
     finally:
         if cookies_file and os.path.exists(cookies_file):
