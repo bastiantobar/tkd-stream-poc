@@ -1,5 +1,4 @@
 import { CommonModule } from '@angular/common';
-import { HttpEventType } from '@angular/common/http';
 import {
   Component,
   ElementRef,
@@ -138,7 +137,7 @@ export class AppComponent implements OnInit, OnDestroy {
     this.mp4FileInputRef?.nativeElement.click();
   }
 
-  onMp4FileSelected(event: Event): void {
+  async onMp4FileSelected(event: Event): Promise<void> {
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
@@ -149,34 +148,42 @@ export class AppComponent implements OnInit, OnDestroy {
     this.inputError.set(null);
     this.uploadingVideo.set(true);
     this.uploadProgress.set(0);
-    this.uploadMessage.set(`Subiendo ${file.name} a Modal Volume...`);
+    this.uploadMessage.set(
+      `Subiendo ${file.name} (${this.formatFileSize(file.size)}) en bloques de 4 MB...`
+    );
 
-    this.eventStream.uploadCloudVideo(file).subscribe({
-      next: (httpEvent) => {
-        if (httpEvent.type === HttpEventType.UploadProgress) {
-          const total = httpEvent.total || file.size || 1;
-          const pct = Math.min(99, Math.round((100 * httpEvent.loaded) / total));
-          this.uploadProgress.set(pct);
-        } else if (httpEvent.type === HttpEventType.Response && httpEvent.body) {
-          const uploaded = httpEvent.body;
-          this.uploadingVideo.set(false);
-          this.uploadProgress.set(100);
-          this.uploadMessage.set(`Listo en nube: ${uploaded.filename}`);
-          this.cloudVideos.update((list) => [
-            uploaded,
-            ...list.filter((item) => item.videoId !== uploaded.videoId),
-          ]);
-          this.selectCloudVideo(uploaded);
+    try {
+      const uploaded = await this.eventStream.uploadCloudVideoChunked(
+        file,
+        (pct, uploadedBytes, totalBytes) => {
+          this.ngZone.run(() => {
+            this.uploadProgress.set(pct);
+            this.uploadMessage.set(
+              `Subiendo ${file.name}: ${this.formatFileSize(uploadedBytes)} / ${this.formatFileSize(totalBytes)}`
+            );
+          });
         }
-      },
-      error: (err) => {
+      );
+
+      this.ngZone.run(() => {
+        this.uploadingVideo.set(false);
+        this.uploadProgress.set(100);
+        this.uploadMessage.set(`Listo en nube: ${uploaded.filename}`);
+        this.cloudVideos.update((list) => [
+          uploaded,
+          ...list.filter((item) => item.videoId !== uploaded.videoId),
+        ]);
+        this.selectCloudVideo(uploaded);
+      });
+    } catch (err) {
+      this.ngZone.run(() => {
         this.uploadingVideo.set(false);
         this.uploadProgress.set(0);
         this.uploadMessage.set(null);
-        const detail = err?.error?.detail || err?.message || 'Error subiendo el archivo .mp4.';
+        const detail = err instanceof Error ? err.message : 'Error subiendo el archivo .mp4.';
         this.inputError.set(`No se pudo subir el video: ${detail}`);
-      },
-    });
+      });
+    }
   }
 
   selectCloudVideo(video: CloudVideoItem): void {

@@ -157,10 +157,11 @@ def extract_stream_url(
 
     ydl_opts: Dict[str, object] = {
         "format": (
-            "bestvideo[height<=720][ext=mp4][protocol^=http]/"
-            "bestvideo[height<=720][ext=mp4]/"
+            "bestvideo[height<=720][ext=mp4][vcodec^=avc1][protocol^=http]/"
+            "bestvideo[height<=720][ext=mp4][vcodec^=avc1]/"
+            "best[height<=720][vcodec^=avc1][ext=mp4]/"
             "best[height<=720][vcodec!=none][acodec!=none][ext=mp4]/"
-            "bestvideo[height<=720]/"
+            "bestvideo[height<=720][vcodec!=av01]/"
             "best[height<=720]/bestvideo/best"
         ),
         "quiet": True,

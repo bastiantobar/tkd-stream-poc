@@ -127,6 +127,76 @@ export class EventStreamService {
     });
   }
 
+  async uploadCloudVideoChunked(
+    file: File,
+    onProgress: (percent: number, uploadedBytes: number, totalBytes: number) => void
+  ): Promise<CloudVideoItem> {
+    const chunkSize = 4 * 1024 * 1024; // 4 MB por petición (evita timeouts del proxy cloud)
+    const initResp = await fetch(`${this.videoApiBaseUrl}/videos/upload/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: file.name, totalSize: file.size }),
+    });
+    if (!initResp.ok) {
+      const errBody = await initResp.json().catch(() => null);
+      throw new Error(errBody?.detail || `Error iniciando subida (HTTP ${initResp.status})`);
+    }
+    const { uploadId } = (await initResp.json()) as { uploadId: string };
+
+    let offset = 0;
+    while (offset < file.size) {
+      const end = Math.min(offset + chunkSize, file.size);
+      const blob = file.slice(offset, end);
+
+      let attempt = 0;
+      let chunkOk = false;
+      let lastErr = '';
+      while (attempt < 3 && !chunkOk) {
+        attempt++;
+        try {
+          const res = await fetch(
+            `${this.videoApiBaseUrl}/videos/upload/chunk/${encodeURIComponent(uploadId)}?offset=${offset}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/octet-stream' },
+              body: blob,
+            }
+          );
+          if (res.ok) {
+            chunkOk = true;
+          } else {
+            const errBody = await res.json().catch(() => null);
+            lastErr = errBody?.detail || `HTTP ${res.status}`;
+          }
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Error de red';
+        }
+        if (!chunkOk && attempt < 3) {
+          await new Promise((r) => setTimeout(r, 1000 * attempt));
+        }
+      }
+
+      if (!chunkOk) {
+        throw new Error(`Fallo subiendo bloque en ${Math.round((offset / file.size) * 100)}%: ${lastErr}`);
+      }
+
+      offset = end;
+      const pct = Math.min(99, Math.round((offset / file.size) * 100));
+      onProgress(pct, offset, file.size);
+    }
+
+    const doneResp = await fetch(
+      `${this.videoApiBaseUrl}/videos/upload/complete/${encodeURIComponent(uploadId)}`,
+      { method: 'POST' }
+    );
+    if (!doneResp.ok) {
+      const errBody = await doneResp.json().catch(() => null);
+      throw new Error(errBody?.detail || `Error finalizando subida (HTTP ${doneResp.status})`);
+    }
+    onProgress(100, file.size, file.size);
+    return (await doneResp.json()) as CloudVideoItem;
+  }
+
   deleteCloudVideo(videoId: string): Observable<{ deleted: boolean; videoId: string }> {
     return this.http.delete<{ deleted: boolean; videoId: string }>(
       `${this.videoApiBaseUrl}/videos/${encodeURIComponent(videoId)}`

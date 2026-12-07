@@ -237,14 +237,17 @@ def trigger_analysis(payload: Dict[str, Any]) -> Dict[str, Any]:
 @app.function(
     image=web_image,
     volumes={VIDEOS_MOUNT_DIR: videos_volume},
+    memory=1024,
+    max_containers=1,
     timeout=300,
 )
 @modal.asgi_app()
 def video_api():
     """
-    API HTTP ligera para subir, listar, eliminar y reproducir (.mp4 con Range requests)
-    combates almacenados en el Modal Volume sin depender de YouTube.
+    API HTTP ligera para subir (directo o por chunks de 4 MB), listar, eliminar y
+    reproducir (.mp4 con Range requests) combates almacenados en el Modal Volume.
     """
+    import json as _json
     import mimetypes
     from fastapi import FastAPI, File, HTTPException, Request, UploadFile
     from fastapi.middleware.cors import CORSMiddleware
@@ -259,6 +262,8 @@ def video_api():
         allow_headers=["*"],
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
     )
+
+    tmp_uploads_dir = Path(VIDEOS_MOUNT_DIR) / ".uploads"
 
     def _public_base(request: Request) -> str:
         base = str(request.base_url).rstrip("/")
@@ -279,6 +284,17 @@ def video_api():
             "volumeUrl": f"modal-vol://{path.name}",
         }
 
+    def _build_video_id(orig_name: str) -> tuple[str, str]:
+        ext = Path(orig_name).suffix.lower()
+        if ext not in ALLOWED_VIDEO_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail="Formato no soportado. Sube un archivo .mp4, .webm o .mov.",
+            )
+        raw_stem = re.sub(r"[^a-zA-Z0-9_-]+", "-", Path(orig_name).stem).strip("-_")[:36] or "combate"
+        short_uid = uuid.uuid4().hex[:6]
+        return f"{raw_stem}-{short_uid}", ext
+
     @api.get("/health")
     def health() -> Dict[str, str]:
         return {"status": "UP", "storage": "modal-volume"}
@@ -297,19 +313,93 @@ def video_api():
         items.sort(key=lambda item: item["updatedAt"], reverse=True)
         return items
 
+    @api.post("/videos/upload/init")
+    async def init_chunked_upload(request: Request) -> Dict[str, Any]:
+        body = await request.json()
+        orig_name = str(body.get("filename") or "combate.mp4")
+        total_size = int(body.get("totalSize") or 0)
+        if total_size <= 0:
+            raise HTTPException(status_code=400, detail="El archivo está vacío.")
+        if total_size > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="El archivo supera el límite de 250 MB.",
+            )
+
+        video_id, ext = _build_video_id(orig_name)
+        upload_id = uuid.uuid4().hex[:12]
+        tmp_uploads_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = tmp_uploads_dir / f"{upload_id}.json"
+        part_path = tmp_uploads_dir / f"{upload_id}.part"
+        part_path.write_bytes(b"")
+        meta_path.write_text(
+            _json.dumps(
+                {
+                    "uploadId": upload_id,
+                    "videoId": video_id,
+                    "ext": ext,
+                    "filename": f"{video_id}{ext}",
+                    "totalSize": total_size,
+                }
+            ),
+            encoding="utf-8",
+        )
+        videos_volume.commit()
+        return {
+            "uploadId": upload_id,
+            "videoId": video_id,
+            "filename": f"{video_id}{ext}",
+        }
+
+    @api.post("/videos/upload/chunk/{upload_id}")
+    async def upload_chunk(upload_id: str, offset: int, request: Request) -> Dict[str, Any]:
+        clean_uid = _sanitize_video_id(upload_id)
+        videos_volume.reload()
+        meta_path = tmp_uploads_dir / f"{clean_uid}.json"
+        part_path = tmp_uploads_dir / f"{clean_uid}.part"
+        if not meta_path.is_file() or not part_path.is_file():
+            raise HTTPException(status_code=404, detail="Sesión de subida no encontrada.")
+
+        meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+        chunk = await request.body()
+        if not chunk:
+            raise HTTPException(status_code=400, detail="Bloque vacío.")
+        if offset < 0 or (offset + len(chunk)) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="El archivo supera el límite de 250 MB.")
+
+        with part_path.open("r+b") as fh:
+            fh.seek(offset)
+            fh.write(chunk)
+        videos_volume.commit()
+        return {
+            "uploadId": clean_uid,
+            "receivedOffset": offset,
+            "receivedBytes": len(chunk),
+            "totalSize": meta["totalSize"],
+        }
+
+    @api.post("/videos/upload/complete/{upload_id}")
+    def complete_chunked_upload(upload_id: str, request: Request) -> Dict[str, Any]:
+        clean_uid = _sanitize_video_id(upload_id)
+        videos_volume.reload()
+        meta_path = tmp_uploads_dir / f"{clean_uid}.json"
+        part_path = tmp_uploads_dir / f"{clean_uid}.part"
+        if not meta_path.is_file() or not part_path.is_file():
+            raise HTTPException(status_code=404, detail="Sesión de subida no encontrada.")
+
+        meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+        dest_dir = Path(VIDEOS_MOUNT_DIR)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / meta["filename"]
+        part_path.replace(dest_path)
+        meta_path.unlink(missing_ok=True)
+        videos_volume.commit()
+        return _serialize_video(dest_path, _public_base(request))
+
     @api.post("/videos/upload")
     async def upload_video(request: Request, file: UploadFile = File(...)) -> Dict[str, Any]:
         orig_name = file.filename or "combate.mp4"
-        ext = Path(orig_name).suffix.lower()
-        if ext not in ALLOWED_VIDEO_EXTS:
-            raise HTTPException(
-                status_code=400,
-                detail="Formato no soportado. Sube un archivo .mp4, .webm o .mov.",
-            )
-
-        raw_stem = re.sub(r"[^a-zA-Z0-9_-]+", "-", Path(orig_name).stem).strip("-_")[:36] or "combate"
-        short_uid = uuid.uuid4().hex[:6]
-        video_id = f"{raw_stem}-{short_uid}"
+        video_id, ext = _build_video_id(orig_name)
         dest_dir = Path(VIDEOS_MOUNT_DIR)
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / f"{video_id}{ext}"
