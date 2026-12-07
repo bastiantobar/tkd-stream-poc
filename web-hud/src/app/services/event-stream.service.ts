@@ -2,7 +2,7 @@ import { Injectable, NgZone, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { BehaviorSubject, Observable, Subject } from 'rxjs';
 import { environment } from '../../environments/environment';
-import { EventoTecnica } from '../models/evento-tecnica.model';
+import { EventoTecnica, SesionVideo } from '../models/evento-tecnica.model';
 
 export type SseConnectionState = 'connecting' | 'connected' | 'error';
 
@@ -79,6 +79,14 @@ export class EventStreamService {
       `${this.brokerBaseUrl}/test?timestampVideo=${encodeURIComponent(timestampVideo)}`,
       {}
     );
+  }
+
+  syncSession(url: string, videoId: string, startSeconds: number): Observable<SesionVideo> {
+    return this.http.post<SesionVideo>(`${this.brokerBaseUrl}/sesion`, {
+      url,
+      videoId,
+      startSeconds,
+    });
   }
 
   private scheduleReconnect(): void {

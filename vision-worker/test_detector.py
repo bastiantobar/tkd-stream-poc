@@ -94,7 +94,31 @@ def test_body_and_head_kick_rules_and_cooldown() -> None:
     assert ev_chung_2["puntos"] == 3
 
 
+def test_session_helpers_and_engine_reset() -> None:
+    assert detector.extract_video_id("https://www.youtube.com/watch?v=BrAVR_Zo3sQ&t=7508s") == "BrAVR_Zo3sQ"
+    assert detector.extract_video_id("https://youtu.be/dQw4w9WgXcQ?t=42") == "dQw4w9WgXcQ"
+    assert detector.extract_video_id("https://www.youtube.com/live/AbCdEf12345") == "AbCdEf12345"
+    assert (
+        detector.derive_session_endpoint("https://tkd-event-broker.onrender.com/api/eventos/")
+        == "https://tkd-event-broker.onrender.com/api/eventos/sesion"
+    )
+
+    engine = detector.TechniqueDetectorEngine(cooldown_sec=1.5)
+    head_kps = _make_keypoints(shoulder_y=180.0, hip_y=300.0, ankle_y=140.0)
+    ev = None
+    for idx in range(3):
+        ev = engine.update("CHUNG", head_kps, video_ts=100.0 + idx * 0.033)
+    assert ev is not None
+    # Al retroceder el video tras un seek, reset() debe limpiar cooldown y permitir disparar en t=10.0
+    engine.reset()
+    ev_after_rewind = None
+    for idx in range(3):
+        ev_after_rewind = engine.update("CHUNG", head_kps, video_ts=10.0 + idx * 0.033)
+    assert ev_after_rewind is not None
+
+
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
     test_body_and_head_kick_rules_and_cooldown()
+    test_session_helpers_and_engine_reset()
     print("[OK] Todas las pruebas de vision-worker pasaron correctamente.")

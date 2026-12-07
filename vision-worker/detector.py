@@ -82,6 +82,34 @@ class CompetitorTrackerState:
     last_banner_until: float = 0.0
 
 
+def extract_video_id(url_or_path: str) -> str:
+    """Extrae el ID de 11 caracteres de YouTube (o devuelve la ruta/URL limpia)."""
+    raw = (url_or_path or "").strip()
+    if not raw:
+        return ""
+    if re.fullmatch(r"[a-zA-Z0-9_-]{11}", raw):
+        return raw
+    try:
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        if "youtu.be" in host:
+            parts = [p for p in parsed.path.split("/") if p]
+            if parts and re.fullmatch(r"[a-zA-Z0-9_-]{11}", parts[0]):
+                return parts[0]
+        v_param = (parse_qs(parsed.query).get("v") or [None])[0]
+        if v_param and re.fullmatch(r"[a-zA-Z0-9_-]{11}", v_param):
+            return v_param
+        parts = [p for p in parsed.path.split("/") if p]
+        for idx, part in enumerate(parts):
+            if part in ("embed", "live", "shorts", "v") and idx + 1 < len(parts):
+                cand = parts[idx + 1]
+                if re.fullmatch(r"[a-zA-Z0-9_-]{11}", cand):
+                    return cand
+    except Exception:
+        pass
+    return raw
+
+
 def parse_start_seconds(url: str, override: Optional[float] = None) -> float:
     """Extrae el segundo inicial desde ?t=7508s / ?t=2h5m8s / ?start=120 o usa --start."""
     if override is not None and override >= 0:
@@ -420,6 +448,13 @@ class TechniqueDetectorEngine:
             "HONG": CompetitorTrackerState(),
         }
 
+    def reset(self) -> None:
+        """Reinicia contadores y cooldowns al cambiar de video o hacer seek."""
+        self.states = {
+            "CHUNG": CompetitorTrackerState(),
+            "HONG": CompetitorTrackerState(),
+        }
+
     def update(
         self,
         competitor: str,
@@ -584,8 +619,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--url",
-        required=True,
-        help="URL de YouTube (video o directo) o ruta a un archivo de video local.",
+        required=False,
+        default=None,
+        help="URL inicial de YouTube o archivo local (opcional: si se omite, sigue automáticamente la URL cargada en web-hud).",
+    )
+    parser.add_argument(
+        "--no-follow",
+        action="store_true",
+        help="Desactiva la sincronización automática cuando cambias la URL o haces seek en web-hud.",
     )
     parser.add_argument(
         "--show",
@@ -715,14 +756,85 @@ def refine_wide_angle_keypoints(
             comp.keypoints = z_kps[best_idx]
 
 
+def derive_session_endpoint(events_endpoint: str) -> str:
+    """Deriva la URL del endpoint de sesión a partir de --endpoint (/api/eventos -> /api/eventos/sesion)."""
+    return f"{events_endpoint.rstrip('/')}/sesion"
+
+
+class SessionWatcher:
+    """Consulta en segundo plano /api/eventos/sesion para detectar cambios de URL o seek desde web-hud."""
+
+    def __init__(self, events_endpoint: str, poll_interval: float = 1.2):
+        self.session_url = derive_session_endpoint(events_endpoint)
+        self.poll_interval = poll_interval
+        self._lock = threading.Lock()
+        self._latest: Optional[Dict[str, object]] = None
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def fetch_once(self) -> Optional[Dict[str, object]]:
+        try:
+            resp = requests.get(self.session_url, timeout=4.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and data.get("url"):
+                    with self._lock:
+                        self._latest = data
+                    return data
+        except Exception:
+            pass
+        return None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def get_latest(self) -> Optional[Dict[str, object]]:
+        with self._lock:
+            return dict(self._latest) if self._latest is not None else None
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            self.fetch_once()
+            self._stop_event.wait(self.poll_interval)
+
+
+def open_video_source(
+    url_or_path: str,
+    start_sec: float,
+) -> Tuple[Optional[cv2.VideoCapture], bool, float]:
+    """Abre un stream de YouTube (o archivo local) y lo posiciona en start_sec."""
+    print(f"[INFO] Extrayendo stream <= 720p desde: {url_or_path}", flush=True)
+    stream_url, is_live = extract_stream_url(url_or_path)
+    cap = cv2.VideoCapture(stream_url)
+    if not cap.isOpened():
+        print("[ERROR] No se pudo abrir el stream de video con OpenCV.", file=sys.stderr)
+        return None, is_live, 30.0
+
+    if not is_live and start_sec > 0:
+        print(f"[INFO] Posicionando video en t={start_sec:.2f}s...", flush=True)
+        cap.set(cv2.CAP_PROP_POS_MSEC, start_sec * 1000.0)
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or fps <= 1.0 or fps > 120.0:
+        fps = 30.0
+    return cap, is_live, fps
+
+
 def main() -> int:
     args = parse_args()
-    start_sec = parse_start_seconds(args.url, args.start)
+    follow_remote = not args.no_follow
 
-    print(f"[INFO] Extrayendo stream <= 720p desde: {args.url}", flush=True)
-    stream_url, is_live = extract_stream_url(args.url)
-    print(f"[INFO] Stream obtenido (live={is_live}). Cargando modelo {args.model}...", flush=True)
+    if not args.url and not follow_remote:
+        print("[ERROR] Debes indicar --url si usas --no-follow.", file=sys.stderr)
+        return 1
 
+    print(f"[INFO] Cargando modelo {args.model}...", flush=True)
     model = YOLO(args.model)
     crop_model = YOLO(args.crop_model) if args.crop_model else model
     engine = TechniqueDetectorEngine(
@@ -732,32 +844,133 @@ def main() -> int:
         min_body_frames=args.min_body_frames,
     )
 
-    cap = cv2.VideoCapture(stream_url)
-    if not cap.isOpened():
-        print("[ERROR] No se pudo abrir el stream de video con OpenCV.", file=sys.stderr)
-        return 1
+    watcher: Optional[SessionWatcher] = None
+    applied_revision = 0
+    if follow_remote:
+        watcher = SessionWatcher(args.endpoint)
+        existing = watcher.fetch_once()
+        # Si se pasó --url manualmente, ignoramos sesiones antiguas previas al arranque
+        # y solo reaccionamos a cambios NUEVOS desde web-hud.
+        if args.url and existing and isinstance(existing.get("revision"), int):
+            applied_revision = int(existing["revision"])
+        watcher.start()
+        print(
+            f"[SYNC] Escuchando cambios de URL y seek en {watcher.session_url}",
+            flush=True,
+        )
 
-    if not is_live and start_sec > 0:
-        print(f"[INFO] Posicionando video en t={start_sec:.2f}s...", flush=True)
-        cap.set(cv2.CAP_PROP_POS_MSEC, start_sec * 1000.0)
+    cap: Optional[cv2.VideoCapture] = None
+    is_live = False
+    fps = 30.0
+    start_sec = 0.0
+    current_url = ""
+    current_vid = ""
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    if not fps or fps <= 1.0 or fps > 120.0:
-        fps = 30.0
-
-    print(
-        f"[INFO] Procesando video (FPS estimado: {fps:.1f}, inicio={start_sec:.2f}s, skip={args.skip}). "
-        f"Enviando eventos a {args.endpoint}",
-        flush=True,
-    )
+    if args.url:
+        current_url = args.url
+        current_vid = extract_video_id(args.url)
+        start_sec = parse_start_seconds(args.url, args.start)
+        try:
+            cap, is_live, fps = open_video_source(current_url, start_sec)
+        except Exception as exc:
+            print(f"[ERROR] No se pudo abrir --url inicial: {exc}", file=sys.stderr)
+            if not follow_remote:
+                return 1
+    else:
+        print(
+            "[SYNC] Sin --url inicial. Carga un combate en web-hud para comenzar automáticamente...",
+            flush=True,
+        )
 
     frame_idx = 0
     processed_idx = 0
     start_wall = time.monotonic()
     last_log_wall = start_wall
+    last_wait_log = 0.0
 
     try:
         while True:
+            # 1) Verificar si web-hud envió una nueva URL o un seek (adelantar/atrasar)
+            if watcher is not None:
+                remote = watcher.get_latest()
+                if remote is not None:
+                    rev = int(remote.get("revision") or 0)
+                    if rev > applied_revision:
+                        new_url = str(remote.get("url") or "").strip()
+                        new_vid = str(remote.get("videoId") or "").strip() or extract_video_id(new_url)
+                        raw_start = remote.get("startSeconds")
+                        new_start = (
+                            float(raw_start)
+                            if raw_start is not None
+                            else parse_start_seconds(new_url)
+                        )
+                        new_start = max(0.0, new_start)
+                        applied_revision = rev
+
+                        same_video = bool(
+                            cap is not None
+                            and not is_live
+                            and current_vid
+                            and new_vid == current_vid
+                        )
+                        if same_video and cap is not None:
+                            print(
+                                f"[SYNC] Seek detectado en {new_vid} -> t={new_start:.2f}s (rev={rev})",
+                                flush=True,
+                            )
+                            ok_seek = cap.set(cv2.CAP_PROP_POS_MSEC, new_start * 1000.0)
+                            engine.reset()
+                            start_sec = new_start
+                            frame_idx = 0
+                            processed_idx = 0
+                            start_wall = time.monotonic()
+                            if not ok_seek:
+                                same_video = False
+
+                        if not same_video and new_url:
+                            print(
+                                f"[SYNC] Cambiando video -> {new_vid} en t={new_start:.2f}s (rev={rev})",
+                                flush=True,
+                            )
+                            if cap is not None:
+                                cap.release()
+                                cap = None
+                            try:
+                                cap, is_live, fps = open_video_source(new_url, new_start)
+                                current_url = new_url
+                                current_vid = new_vid
+                                start_sec = new_start
+                                engine.reset()
+                                frame_idx = 0
+                                processed_idx = 0
+                                start_wall = time.monotonic()
+                                last_log_wall = start_wall
+                                if cap is not None:
+                                    print(
+                                        f"[INFO] Procesando {current_vid} (FPS={fps:.1f}, inicio={start_sec:.2f}s, skip={args.skip}). "
+                                        f"Enviando eventos a {args.endpoint}",
+                                        flush=True,
+                                    )
+                            except Exception as exc:
+                                print(
+                                    f"[WARN] Error abriendo nuevo video ({new_url}): {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                cap = None
+
+            # 2) Si todavía no hay video activo, esperar sin consumir CPU
+            if cap is None:
+                now_wall = time.monotonic()
+                if (now_wall - last_wait_log) >= 8.0:
+                    print("[SYNC] Esperando video desde web-hud...", flush=True)
+                    last_wait_log = now_wall
+                if args.show and (cv2.waitKey(50) & 0xFF == ord("q")):
+                    print("[INFO] Ventana cerrada por el usuario.", flush=True)
+                    break
+                time.sleep(0.2)
+                continue
+
             if args.skip > 0:
                 for _ in range(args.skip):
                     if not cap.grab():
@@ -767,7 +980,12 @@ def main() -> int:
             ok, frame = cap.read()
             if not ok or frame is None:
                 print("[INFO] Fin del stream de video.", flush=True)
-                break
+                cap.release()
+                cap = None
+                if not follow_remote:
+                    break
+                print("[SYNC] Esperando nueva URL o seek desde web-hud...", flush=True)
+                continue
 
             frame_idx += 1
             processed_idx += 1
@@ -807,7 +1025,7 @@ def main() -> int:
                 labels = ",".join(c.label for c in competitors) or "ninguno"
                 eff_fps = processed_idx / max(0.1, now_wall - start_wall)
                 print(
-                    f"[HEARTBEAT] t={video_ts:.1f}s | {eff_fps:.1f} fps | competidores=[{labels}]",
+                    f"[HEARTBEAT] vid={current_vid} | t={video_ts:.1f}s | {eff_fps:.1f} fps | competidores=[{labels}]",
                     flush=True,
                 )
                 last_log_wall = now_wall
@@ -821,7 +1039,10 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\n[INFO] Detenido por el usuario (Ctrl+C).", flush=True)
     finally:
-        cap.release()
+        if watcher is not None:
+            watcher.stop()
+        if cap is not None:
+            cap.release()
         if args.show:
             cv2.destroyAllWindows()
 

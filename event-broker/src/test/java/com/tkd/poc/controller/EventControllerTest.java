@@ -58,6 +58,30 @@ class EventControllerTest {
     }
 
     @Test
+    void postYGetSesionActualizaRevision() throws Exception {
+        String payload = """
+                {
+                  "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+                  "videoId": "dQw4w9WgXcQ",
+                  "startSeconds": 42.0
+                }
+                """;
+
+        mockMvc.perform(post("/api/eventos/sesion")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.videoId").value("dQw4w9WgXcQ"))
+                .andExpect(jsonPath("$.startSeconds").value(42.0))
+                .andExpect(jsonPath("$.revision").isNumber());
+
+        mockMvc.perform(get("/api/eventos/sesion"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.videoId").value("dQw4w9WgXcQ"))
+                .andExpect(jsonPath("$.startSeconds").value(42.0));
+    }
+
+    @Test
     void getStreamIniciaAsyncSse() throws Exception {
         mockMvc.perform(get("/api/eventos/stream")
                         .accept(MediaType.TEXT_EVENT_STREAM))

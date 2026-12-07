@@ -14,6 +14,13 @@ export interface EventoHistorial extends EventoTecnica {
   origen: 'LIVE/TEST' | 'SYNC VOD';
 }
 
+export interface SesionVideo {
+  url: string;
+  videoId: string;
+  startSeconds: number;
+  revision?: number;
+}
+
 export interface YtPlayerInstance {
   loadVideoById(videoId: string | { videoId: string; startSeconds?: number }): void;
   getCurrentTime(): number;

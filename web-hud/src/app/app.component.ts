@@ -69,6 +69,9 @@ export class AppComponent implements OnInit, OnDestroy {
   private syncIntervalId: ReturnType<typeof setInterval> | null = null;
   private fadeTimerId: ReturnType<typeof setTimeout> | null = null;
   private hideTimerId: ReturnType<typeof setTimeout> | null = null;
+  private seekSyncTimerId: ReturnType<typeof setTimeout> | null = null;
+  private lastObservedTime = 0;
+  private ignoreSeekUntil = 0;
   private subscriptions = new Subscription();
   private historySeq = 1;
 
@@ -91,6 +94,9 @@ export class AppComponent implements OnInit, OnDestroy {
     if (this.syncIntervalId !== null) {
       clearInterval(this.syncIntervalId);
     }
+    if (this.seekSyncTimerId !== null) {
+      clearTimeout(this.seekSyncTimerId);
+    }
     this.clearHudTimers();
     this.ytPlayer?.destroy();
   }
@@ -105,9 +111,20 @@ export class AppComponent implements OnInit, OnDestroy {
     }
 
     const { videoId, startSeconds } = parsed;
+    const previousVideoId = this.currentVideoId();
     this.inputError.set(null);
     this.currentVideoId.set(videoId);
     this.currentTime.set(startSeconds);
+    this.pendingQueue.set([]);
+    if (previousVideoId && previousVideoId !== videoId) {
+      this.history.set([]);
+      this.clearHudTimers();
+      this.activeHudEvent.set(null);
+      this.hudFadingOut.set(false);
+    }
+    this.lastObservedTime = startSeconds;
+    this.ignoreSeekUntil = Date.now() + 2500;
+    this.notifyWorkerSession(videoId, startSeconds);
 
     this.loadYouTubeIframeApi()
       .then(() => {
@@ -228,6 +245,18 @@ export class AppComponent implements OnInit, OnDestroy {
       const t = this.safeGetPlayerTime();
       this.currentTime.set(t);
 
+      // Detectar salto manual (adelantar o atrasar la barra de YouTube > 2.5s)
+      const videoId = this.currentVideoId();
+      if (
+        videoId &&
+        Date.now() > this.ignoreSeekUntil &&
+        Math.abs(t - this.lastObservedTime) > 2.5
+      ) {
+        this.pendingQueue.set([]);
+        this.scheduleSeekSessionSync(videoId, t);
+      }
+      this.lastObservedTime = t;
+
       const queue = this.pendingQueue();
       if (queue.length === 0) {
         return;
@@ -281,6 +310,31 @@ export class AppComponent implements OnInit, OnDestroy {
       this.activeHudEvent.set(null);
       this.hudFadingOut.set(false);
     }, 3000);
+  }
+
+  private notifyWorkerSession(videoId: string, startSeconds: number): void {
+    const cleanStart = Math.max(0, Math.round(startSeconds * 100) / 100);
+    const wholeSec = Math.floor(cleanStart);
+    const canonicalUrl =
+      wholeSec > 0
+        ? `https://www.youtube.com/watch?v=${videoId}&t=${wholeSec}s`
+        : `https://www.youtube.com/watch?v=${videoId}`;
+
+    this.eventStream.syncSession(canonicalUrl, videoId, cleanStart).subscribe({
+      error: (err) => {
+        console.warn('[HUD] No se pudo sincronizar sesión con event-broker:', err);
+      },
+    });
+  }
+
+  private scheduleSeekSessionSync(videoId: string, targetSeconds: number): void {
+    if (this.seekSyncTimerId !== null) {
+      clearTimeout(this.seekSyncTimerId);
+    }
+    this.seekSyncTimerId = setTimeout(() => {
+      this.seekSyncTimerId = null;
+      this.notifyWorkerSession(videoId, targetSeconds);
+    }, 600);
   }
 
   private clearHudTimers(): void {

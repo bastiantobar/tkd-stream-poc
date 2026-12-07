@@ -1,6 +1,7 @@
 package com.tkd.poc.controller;
 
 import com.tkd.poc.model.EventoTecnica;
+import com.tkd.poc.model.SesionVideo;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
@@ -18,6 +19,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 @RestController
 @RequestMapping("/api/eventos")
@@ -27,10 +30,43 @@ public class EventController {
 
     private final List<SseEmitter> emitters = new CopyOnWriteArrayList<>();
     private final AtomicInteger testCounter = new AtomicInteger(0);
+    private final AtomicReference<SesionVideo> currentSession = new AtomicReference<>();
+    private final AtomicLong sessionRevision = new AtomicLong(0);
 
     @GetMapping("/health")
     public ResponseEntity<Map<String, String>> health() {
         return ResponseEntity.ok(Map.of("status", "UP"));
+    }
+
+    @PostMapping("/sesion")
+    public ResponseEntity<SesionVideo> actualizarSesion(@RequestBody SesionVideo request) {
+        if (request == null || request.url() == null || request.url().isBlank()) {
+            return ResponseEntity.badRequest().build();
+        }
+        double startSec = request.startSeconds() != null && request.startSeconds() >= 0
+                ? request.startSeconds()
+                : 0.0;
+        long rev = sessionRevision.incrementAndGet();
+        SesionVideo saved = new SesionVideo(
+                request.url().trim(),
+                request.videoId() != null ? request.videoId().trim() : "",
+                startSec,
+                rev
+        );
+        currentSession.set(saved);
+        log.info("[TKD SESSION] rev={} | videoId={} | t={}s | url={}",
+                saved.revision(), saved.videoId(), saved.startSeconds(), saved.url());
+        broadcastEvent("sesion", saved);
+        return ResponseEntity.ok(saved);
+    }
+
+    @GetMapping("/sesion")
+    public ResponseEntity<SesionVideo> obtenerSesion() {
+        SesionVideo session = currentSession.get();
+        if (session == null) {
+            return ResponseEntity.noContent().build();
+        }
+        return ResponseEntity.ok(session);
     }
 
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -119,12 +155,16 @@ public class EventController {
     }
 
     private void broadcast(EventoTecnica evento) {
+        broadcastEvent("tecnica", evento);
+    }
+
+    private void broadcastEvent(String eventName, Object payload) {
         List<SseEmitter> deadEmitters = new java.util.ArrayList<>();
         for (SseEmitter emitter : emitters) {
             try {
                 emitter.send(SseEmitter.event()
-                        .name("tecnica")
-                        .data(evento, MediaType.APPLICATION_JSON));
+                        .name(eventName)
+                        .data(payload, MediaType.APPLICATION_JSON));
             } catch (IOException | IllegalStateException ex) {
                 deadEmitters.add(emitter);
             }
