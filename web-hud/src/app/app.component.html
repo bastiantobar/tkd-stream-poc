@@ -14,10 +14,26 @@
         type="text"
         name="videoInput"
         [(ngModel)]="videoInput"
-        placeholder="Pega una URL o ID de YouTube (ej. https://www.youtube.com/watch?v=...)"
+        placeholder="Pega una URL de YouTube, enlace directo .mp4 o sube un combate..."
         autocomplete="off"
       />
-      <button type="submit" class="btn-primary">Cargar Transmisión</button>
+      <button type="submit" class="btn-primary">Cargar</button>
+      <button
+        type="button"
+        class="btn-upload"
+        [disabled]="uploadingVideo()"
+        (click)="triggerMp4UploadPicker()"
+        title="Subir combate .mp4 directo a la nube (Modal Volume, sin bloqueos de YouTube)"
+      >
+        {{ uploadingVideo() ? 'Subiendo ' + uploadProgress() + '%' : 'Subir .mp4' }}
+      </button>
+      <input
+        #mp4FileInput
+        type="file"
+        accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v"
+        hidden
+        (change)="onMp4FileSelected($event)"
+      />
     </form>
 
     <div class="status-actions">
@@ -57,6 +73,49 @@
     <div class="error-banner">{{ inputError() }}</div>
   }
 
+  @if (uploadingVideo() || cloudVideos().length > 0) {
+    <section class="cloud-library-bar">
+      <div class="cloud-lib-label">
+        <span>NUBE .MP4</span>
+        @if (uploadingVideo()) {
+          <span class="upload-progress-text">
+            {{ uploadMessage() }} ({{ uploadProgress() }}%)
+          </span>
+        }
+      </div>
+
+      @if (uploadingVideo()) {
+        <div class="upload-progress-track">
+          <div class="upload-progress-fill" [style.width.%]="uploadProgress()"></div>
+        </div>
+      }
+
+      @if (cloudVideos().length > 0) {
+        <div class="cloud-video-chips">
+          @for (vid of cloudVideos(); track vid.videoId) {
+            <div
+              class="cloud-chip"
+              [class.cloud-chip-active]="currentVideoId() === vid.videoId"
+              (click)="selectCloudVideo(vid)"
+              title="Reproducir y analizar en Modal sin YouTube"
+            >
+              <span class="cloud-chip-name">{{ vid.filename }}</span>
+              <span class="cloud-chip-size">{{ formatFileSize(vid.sizeBytes) }}</span>
+              <button
+                type="button"
+                class="cloud-chip-del"
+                (click)="removeCloudVideo(vid, $event)"
+                title="Eliminar video de la nube"
+              >
+                ×
+              </button>
+            </div>
+          }
+        </div>
+      }
+    </section>
+  }
+
   <!-- Cuerpo principal: Reproductor + HUD Overlay | Historial lateral -->
   <main class="broadcast-grid">
     <section class="stage-column">
@@ -93,19 +152,33 @@
         </div>
       </div>
 
-      <!-- Contenedor relativo del reproductor YouTube + capa HUD superpuesta -->
+      <!-- Contenedor relativo del reproductor (YouTube o MP4 nube) + capa HUD superpuesta -->
       <div class="player-stage">
-        <div #ytPlayerContainer class="yt-player-host"></div>
+        <div
+          #ytPlayerContainer
+          class="yt-player-host"
+          [hidden]="playerMode() !== 'youtube'"
+        ></div>
+
+        <video
+          #mp4Player
+          class="mp4-player-host"
+          [hidden]="playerMode() !== 'mp4'"
+          [src]="mp4StreamUrl() || ''"
+          controls
+          playsinline
+          preload="metadata"
+          (loadedmetadata)="onMp4LoadedMetadata()"
+        ></video>
 
         @if (!currentVideoId()) {
           <div class="player-placeholder">
             <div class="placeholder-inner">
               <div class="placeholder-kicker">WORLD TAEKWONDO BROADCAST OVERLAY</div>
-              <h2>Pega un combate de YouTube arriba para comenzar</h2>
+              <h2>Pega un combate de YouTube o sube un .mp4 arriba para comenzar</h2>
               <p>
                 El HUD explicará cada patada detectada en tiempo real sobre el reproductor.
-                También puedes pulsar <strong>Simular Evento</strong> o enviar un
-                <code>POST /api/eventos/test</code> para probar la tarjeta HUD al instante.
+                Con <strong>Subir .mp4</strong> tu video corre 100% en la nube de Modal sin bloqueos anti-bot.
               </p>
             </div>
           </div>

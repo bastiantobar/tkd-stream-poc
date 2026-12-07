@@ -1,4 +1,5 @@
 import { CommonModule } from '@angular/common';
+import { HttpEventType } from '@angular/common/http';
 import {
   Component,
   ElementRef,
@@ -13,6 +14,7 @@ import {
 import { FormsModule } from '@angular/forms';
 import { Subscription } from 'rxjs';
 import {
+  CloudVideoItem,
   EventoHistorial,
   EventoTecnica,
   WorkerStatus,
@@ -37,11 +39,25 @@ export class AppComponent implements OnInit, OnDestroy {
   @ViewChild('ytPlayerContainer', { static: true })
   ytPlayerContainer!: ElementRef<HTMLDivElement>;
 
+  @ViewChild('mp4Player', { static: true })
+  mp4PlayerRef!: ElementRef<HTMLVideoElement>;
+
+  @ViewChild('mp4FileInput')
+  mp4FileInputRef?: ElementRef<HTMLInputElement>;
+
   videoInput = 'https://www.youtube.com/watch?v=BrAVR_Zo3sQ&t=7508s';
   readonly inputError = signal<string | null>(null);
+  readonly playerMode = signal<'youtube' | 'mp4'>('youtube');
+  readonly mp4StreamUrl = signal<string | null>(null);
+  readonly activeWorkerUrl = signal<string | null>(null);
   readonly currentVideoId = signal<string | null>(null);
   readonly playerReady = signal<boolean>(false);
   readonly currentTime = signal<number>(0);
+
+  readonly cloudVideos = signal<CloudVideoItem[]>([]);
+  readonly uploadingVideo = signal<boolean>(false);
+  readonly uploadProgress = signal<number>(0);
+  readonly uploadMessage = signal<string | null>(null);
 
   readonly sseStatus = signal<SseConnectionState>('connecting');
   readonly workerStatus = signal<WorkerStatus | null>(null);
@@ -72,6 +88,7 @@ export class AppComponent implements OnInit, OnDestroy {
   private fadeTimerId: ReturnType<typeof setTimeout> | null = null;
   private hideTimerId: ReturnType<typeof setTimeout> | null = null;
   private seekSyncTimerId: ReturnType<typeof setTimeout> | null = null;
+  private pendingMp4StartSeconds = 0;
   private lastObservedTime = 0;
   private ignoreSeekUntil = 0;
   private subscriptions = new Subscription();
@@ -92,6 +109,7 @@ export class AppComponent implements OnInit, OnDestroy {
 
     this.eventStream.connect();
     this.startSyncLoop();
+    this.refreshCloudVideos();
   }
 
   ngOnDestroy(): void {
@@ -107,16 +125,125 @@ export class AppComponent implements OnInit, OnDestroy {
     this.ytPlayer?.destroy();
   }
 
+  refreshCloudVideos(): void {
+    this.eventStream.listCloudVideos().subscribe({
+      next: (videos) => this.cloudVideos.set(videos || []),
+      error: () => {
+        // Silencioso si el almacenamiento cloud aún está en arranque en frío
+      },
+    });
+  }
+
+  triggerMp4UploadPicker(): void {
+    this.mp4FileInputRef?.nativeElement.click();
+  }
+
+  onMp4FileSelected(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) {
+      return;
+    }
+
+    this.inputError.set(null);
+    this.uploadingVideo.set(true);
+    this.uploadProgress.set(0);
+    this.uploadMessage.set(`Subiendo ${file.name} a Modal Volume...`);
+
+    this.eventStream.uploadCloudVideo(file).subscribe({
+      next: (httpEvent) => {
+        if (httpEvent.type === HttpEventType.UploadProgress) {
+          const total = httpEvent.total || file.size || 1;
+          const pct = Math.min(99, Math.round((100 * httpEvent.loaded) / total));
+          this.uploadProgress.set(pct);
+        } else if (httpEvent.type === HttpEventType.Response && httpEvent.body) {
+          const uploaded = httpEvent.body;
+          this.uploadingVideo.set(false);
+          this.uploadProgress.set(100);
+          this.uploadMessage.set(`Listo en nube: ${uploaded.filename}`);
+          this.cloudVideos.update((list) => [
+            uploaded,
+            ...list.filter((item) => item.videoId !== uploaded.videoId),
+          ]);
+          this.selectCloudVideo(uploaded);
+        }
+      },
+      error: (err) => {
+        this.uploadingVideo.set(false);
+        this.uploadProgress.set(0);
+        this.uploadMessage.set(null);
+        const detail = err?.error?.detail || err?.message || 'Error subiendo el archivo .mp4.';
+        this.inputError.set(`No se pudo subir el video: ${detail}`);
+      },
+    });
+  }
+
+  selectCloudVideo(video: CloudVideoItem): void {
+    this.videoInput = video.streamUrl;
+    this.loadMp4Source(video.videoId, video.streamUrl, video.volumeUrl, 0);
+  }
+
+  removeCloudVideo(video: CloudVideoItem, event: Event): void {
+    event.stopPropagation();
+    this.eventStream.deleteCloudVideo(video.videoId).subscribe({
+      next: () => {
+        this.cloudVideos.update((list) => list.filter((v) => v.videoId !== video.videoId));
+      },
+      error: () => {
+        this.inputError.set('No se pudo eliminar el video en la nube.');
+      },
+    });
+  }
+
+  onMp4LoadedMetadata(): void {
+    const videoEl = this.mp4PlayerRef?.nativeElement;
+    if (!videoEl) {
+      return;
+    }
+    this.playerReady.set(true);
+    if (this.pendingMp4StartSeconds > 0) {
+      videoEl.currentTime = this.pendingMp4StartSeconds;
+      this.pendingMp4StartSeconds = 0;
+    }
+    videoEl.play().catch(() => {
+      // Autoplay puede ser bloqueado por el navegador hasta interacción
+    });
+  }
+
   loadBroadcast(): void {
-    const parsed = this.extractYouTubeTarget(this.videoInput);
+    const raw = this.videoInput.trim();
+    if (!raw) {
+      this.inputError.set(
+        'Ingresa una URL de YouTube, un enlace directo .mp4 o sube un video.'
+      );
+      return;
+    }
+
+    const directMp4 = this.extractDirectMp4Target(raw);
+    if (directMp4) {
+      this.loadMp4Source(
+        directMp4.videoId,
+        directMp4.streamUrl,
+        directMp4.workerUrl,
+        directMp4.startSeconds
+      );
+      return;
+    }
+
+    const parsed = this.extractYouTubeTarget(raw);
     if (!parsed) {
       this.inputError.set(
-        'Ingresa una URL válida de YouTube o un ID de video de 11 caracteres.'
+        'Ingresa una URL válida de YouTube, un ID de 11 caracteres o una URL directa .mp4/.webm.'
       );
       return;
     }
 
     const { videoId, startSeconds } = parsed;
+    this.stopMp4Playback();
+    this.playerMode.set('youtube');
+    this.mp4StreamUrl.set(null);
+
     const previousVideoId = this.currentVideoId();
     this.inputError.set(null);
     this.currentVideoId.set(videoId);
@@ -128,9 +255,16 @@ export class AppComponent implements OnInit, OnDestroy {
       this.activeHudEvent.set(null);
       this.hudFadingOut.set(false);
     }
+
+    const wholeSec = Math.floor(Math.max(0, startSeconds));
+    const canonicalUrl =
+      wholeSec > 0
+        ? `https://www.youtube.com/watch?v=${videoId}&t=${wholeSec}s`
+        : `https://www.youtube.com/watch?v=${videoId}`;
+    this.activeWorkerUrl.set(canonicalUrl);
     this.lastObservedTime = startSeconds;
     this.ignoreSeekUntil = Date.now() + 2500;
-    this.notifyWorkerSession(videoId, startSeconds);
+    this.notifyWorkerSession(videoId, startSeconds, canonicalUrl);
 
     this.loadYouTubeIframeApi()
       .then(() => {
@@ -140,6 +274,7 @@ export class AppComponent implements OnInit, OnDestroy {
         }
 
         this.ytPlayer?.destroy();
+        this.ytPlayer = null;
         this.playerReady.set(false);
 
         const hostEl = this.ytPlayerContainer.nativeElement;
@@ -216,6 +351,68 @@ export class AppComponent implements OnInit, OnDestroy {
     return `${minStr}:${secStr}`;
   }
 
+  formatFileSize(bytes: number): string {
+    if (!bytes || bytes <= 0) {
+      return '0 MB';
+    }
+    const mb = bytes / (1024 * 1024);
+    return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+
+  private loadMp4Source(
+    videoId: string,
+    streamUrl: string,
+    workerUrl: string,
+    startSeconds: number
+  ): void {
+    if (this.ytPlayer) {
+      this.ytPlayer.destroy();
+      this.ytPlayer = null;
+      this.ytPlayerContainer.nativeElement.innerHTML = '';
+    }
+
+    const previousVideoId = this.currentVideoId();
+    this.inputError.set(null);
+    this.playerMode.set('mp4');
+    this.mp4StreamUrl.set(streamUrl);
+    this.activeWorkerUrl.set(workerUrl);
+    this.currentVideoId.set(videoId);
+    this.currentTime.set(startSeconds);
+    this.pendingMp4StartSeconds = startSeconds;
+    this.playerReady.set(true);
+    this.pendingQueue.set([]);
+
+    if (previousVideoId && previousVideoId !== videoId) {
+      this.history.set([]);
+      this.clearHudTimers();
+      this.activeHudEvent.set(null);
+      this.hudFadingOut.set(false);
+    }
+
+    this.lastObservedTime = startSeconds;
+    this.ignoreSeekUntil = Date.now() + 2500;
+    this.notifyWorkerSession(videoId, startSeconds, workerUrl);
+
+    setTimeout(() => {
+      const videoEl = this.mp4PlayerRef?.nativeElement;
+      if (videoEl) {
+        videoEl.load();
+        videoEl.play().catch(() => {
+          // El usuario puede pulsar play manualmente si autoplay está bloqueado
+        });
+      }
+    }, 0);
+  }
+
+  private stopMp4Playback(): void {
+    const videoEl = this.mp4PlayerRef?.nativeElement;
+    if (videoEl) {
+      videoEl.pause();
+      videoEl.removeAttribute('src');
+      videoEl.load();
+    }
+  }
+
   private handleIncomingEvent(evento: EventoTecnica): void {
     const isImmediate =
       this.liveTestMode() ||
@@ -255,14 +452,20 @@ export class AppComponent implements OnInit, OnDestroy {
 
   private startSyncLoop(): void {
     this.syncIntervalId = setInterval(() => {
-      if (!this.ytPlayer || !this.playerReady()) {
+      if (!this.playerReady()) {
+        return;
+      }
+      if (this.playerMode() === 'youtube' && !this.ytPlayer) {
+        return;
+      }
+      if (this.playerMode() === 'mp4' && !this.mp4StreamUrl()) {
         return;
       }
 
       const t = this.safeGetPlayerTime();
       this.currentTime.set(t);
 
-      // Detectar salto manual (adelantar o atrasar la barra de YouTube > 2.5s)
+      // Detectar salto manual (adelantar o atrasar la barra > 2.5s)
       const videoId = this.currentVideoId();
       if (
         videoId &&
@@ -329,15 +532,21 @@ export class AppComponent implements OnInit, OnDestroy {
     }, 5000);
   }
 
-  private notifyWorkerSession(videoId: string, startSeconds: number): void {
+  private notifyWorkerSession(
+    videoId: string,
+    startSeconds: number,
+    explicitWorkerUrl?: string
+  ): void {
     const cleanStart = Math.max(0, Math.round(startSeconds * 100) / 100);
     const wholeSec = Math.floor(cleanStart);
-    const canonicalUrl =
-      wholeSec > 0
+    const targetUrl =
+      explicitWorkerUrl ||
+      this.activeWorkerUrl() ||
+      (wholeSec > 0
         ? `https://www.youtube.com/watch?v=${videoId}&t=${wholeSec}s`
-        : `https://www.youtube.com/watch?v=${videoId}`;
+        : `https://www.youtube.com/watch?v=${videoId}`);
 
-    this.eventStream.syncSession(canonicalUrl, videoId, cleanStart).subscribe({
+    this.eventStream.syncSession(targetUrl, videoId, cleanStart).subscribe({
       error: (err) => {
         console.warn('[HUD] No se pudo sincronizar sesión con event-broker:', err);
       },
@@ -378,7 +587,11 @@ export class AppComponent implements OnInit, OnDestroy {
     }
     this.seekSyncTimerId = setTimeout(() => {
       this.seekSyncTimerId = null;
-      this.notifyWorkerSession(videoId, targetSeconds);
+      const workerUrl =
+        this.playerMode() === 'youtube'
+          ? `https://www.youtube.com/watch?v=${videoId}&t=${Math.floor(Math.max(0, targetSeconds))}s`
+          : this.activeWorkerUrl() || undefined;
+      this.notifyWorkerSession(videoId, targetSeconds, workerUrl);
     }, 600);
   }
 
@@ -395,11 +608,61 @@ export class AppComponent implements OnInit, OnDestroy {
 
   private safeGetPlayerTime(): number {
     try {
+      if (this.playerMode() === 'mp4') {
+        const t = this.mp4PlayerRef?.nativeElement?.currentTime;
+        return typeof t === 'number' && !Number.isNaN(t) ? t : 0;
+      }
       const t = this.ytPlayer?.getCurrentTime();
       return typeof t === 'number' && !Number.isNaN(t) ? t : 0;
     } catch {
       return 0;
     }
+  }
+
+  private extractDirectMp4Target(
+    raw: string
+  ): { videoId: string; streamUrl: string; workerUrl: string; startSeconds: number } | null {
+    try {
+      const normalized = /^https?:\/\//i.test(raw) ? raw : '';
+      if (!normalized) {
+        return null;
+      }
+      const url = new URL(normalized);
+      const startSeconds = this.parseStartParam(
+        url.searchParams.get('t') ?? url.searchParams.get('start')
+      );
+
+      // URL de nuestra propia API de videos en Modal Volume (/videos/<id>)
+      const modalMatch = /^\/videos\/([a-zA-Z0-9._-]+)$/.exec(url.pathname);
+      if (modalMatch && url.hostname.includes('modal.run')) {
+        const vid = modalMatch[1].replace(/\.(mp4|webm|mov|m4v)$/i, '');
+        return {
+          videoId: vid,
+          streamUrl: normalized,
+          workerUrl: `modal-vol://${modalMatch[1]}`,
+          startSeconds,
+        };
+      }
+
+      // Enlace directo a archivo .mp4 / .webm / .mov / .m4v
+      if (/\.(mp4|webm|mov|m4v)$/i.test(url.pathname)) {
+        const lastSegment = url.pathname.split('/').filter(Boolean).pop() || 'combate';
+        const cleanId =
+          lastSegment
+            .replace(/\.(mp4|webm|mov|m4v)$/i, '')
+            .replace(/[^a-zA-Z0-9_-]/g, '-')
+            .slice(0, 48) || 'combate-mp4';
+        return {
+          videoId: cleanId,
+          streamUrl: normalized,
+          workerUrl: normalized,
+          startSeconds,
+        };
+      }
+    } catch {
+      return null;
+    }
+    return null;
   }
 
   private extractYouTubeTarget(

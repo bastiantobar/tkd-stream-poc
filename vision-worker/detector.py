@@ -149,6 +149,12 @@ def extract_stream_url(
     if os.path.exists(url_or_path):
         return url_or_path, False
 
+    parsed_direct = urlparse(url_or_path)
+    if parsed_direct.scheme in ("http", "https") and re.search(
+        r"\.(mp4|webm|mov|m4v|mkv|m3u8)$", parsed_direct.path, re.IGNORECASE
+    ):
+        return url_or_path, parsed_direct.path.lower().endswith(".m3u8")
+
     ydl_opts: Dict[str, object] = {
         "format": (
             "bestvideo[height<=720][ext=mp4][protocol^=http]/"

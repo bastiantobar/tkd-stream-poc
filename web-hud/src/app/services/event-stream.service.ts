@@ -1,8 +1,13 @@
 import { Injectable, NgZone, inject } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpEvent } from '@angular/common/http';
 import { BehaviorSubject, Observable, Subject } from 'rxjs';
 import { environment } from '../../environments/environment';
-import { EventoTecnica, SesionVideo, WorkerStatus } from '../models/evento-tecnica.model';
+import {
+  CloudVideoItem,
+  EventoTecnica,
+  SesionVideo,
+  WorkerStatus,
+} from '../models/evento-tecnica.model';
 
 export type SseConnectionState = 'connecting' | 'connected' | 'error';
 
@@ -14,6 +19,7 @@ export class EventStreamService {
   private readonly ngZone = inject(NgZone);
 
   private readonly brokerBaseUrl = `${environment.apiUrl.replace(/\/+$/, '')}/api/eventos`;
+  private readonly videoApiBaseUrl = environment.videoApiUrl.replace(/\/+$/, '');
   private eventSource: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -105,6 +111,25 @@ export class EventStreamService {
   getCachedEvents(videoId: string): Observable<EventoTecnica[]> {
     return this.http.get<EventoTecnica[]>(
       `${this.brokerBaseUrl}/cache/${encodeURIComponent(videoId)}`
+    );
+  }
+
+  listCloudVideos(): Observable<CloudVideoItem[]> {
+    return this.http.get<CloudVideoItem[]>(`${this.videoApiBaseUrl}/videos`);
+  }
+
+  uploadCloudVideo(file: File): Observable<HttpEvent<CloudVideoItem>> {
+    const formData = new FormData();
+    formData.append('file', file, file.name);
+    return this.http.post<CloudVideoItem>(`${this.videoApiBaseUrl}/videos/upload`, formData, {
+      reportProgress: true,
+      observe: 'events',
+    });
+  }
+
+  deleteCloudVideo(videoId: string): Observable<{ deleted: boolean; videoId: string }> {
+    return this.http.delete<{ deleted: boolean; videoId: string }>(
+      `${this.videoApiBaseUrl}/videos/${encodeURIComponent(videoId)}`
     );
   }
 

@@ -1,24 +1,30 @@
 """
-tkd-stream-poc | Worker Serverless en Modal (CPU multi-core gratis sin tarjeta, o GPU T4 opcional).
+tkd-stream-poc | Worker Serverless + Almacenamiento MP4 en Modal (CPU multi-core gratis sin tarjeta).
 
-Despliegue gratis SIN tarjeta (4 vCPU optimizado):
+Despliegue gratis SIN tarjeta (4 vCPU optimizado + Modal Volume para .mp4):
     venv\\Scripts\\python.exe -m modal deploy modal_worker.py
 
-Secretos (cookies de YouTube y clave opcional del webhook):
+Secretos (cookies opcionales de YouTube y clave opcional del webhook):
     venv\\Scripts\\python.exe -m modal secret create tkd-worker-secrets --from-json secret.json --force
 """
 
-from __future__ import annotations
-
 import os
+import re
 import tempfile
+import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import modal
 
 APP_NAME = "tkd-vision-worker"
 app = modal.App(APP_NAME)
+
+# Volumen persistente en Modal (gratis dentro de la cuota Free) para subir y reproducir combates .mp4
+VIDEOS_MOUNT_DIR = "/vol/videos"
+MAX_UPLOAD_BYTES = 250 * 1024 * 1024  # 250 MB
+ALLOWED_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v"}
+videos_volume = modal.Volume.from_name("tkd-videos", create_if_missing=True)
 
 # Por defecto usa 4 vCPU (funciona en Modal Free SIN tarjeta).
 # Para usar GPU NVIDIA T4 (requiere método de pago en Modal), cambia a _GPU_TYPE = "T4".
@@ -29,8 +35,11 @@ _USE_GPU = _GPU_TYPE is not None
 # tengan exactamente las mismas dependencias.
 _SECRETS = [modal.Secret.from_name("tkd-worker-secrets")]
 
-# Imagen ligera para el webhook FastAPI
-web_image = modal.Image.debian_slim(python_version="3.11").pip_install("fastapi[standard]")
+# Imagen ligera para el webhook FastAPI y el servidor de videos .mp4
+web_image = modal.Image.debian_slim(python_version="3.11").pip_install(
+    "fastapi[standard]",
+    "python-multipart",
+)
 
 # Imagen del worker con Ultralytics, OpenCV headless, yt-dlp[default], Deno (EJS) y pesos pre-descargados
 worker_image = (
@@ -44,12 +53,63 @@ worker_image = (
         "requests>=2.31.0",
         "numpy>=1.26.0",
     )
-    .run_commands('python -c "from ultralytics import YOLO; YOLO(\'yolov8n-pose.pt\')"')
+    .run_commands('python -c "from ultralytics import YOLO; YOLO(\'/root/yolov8n-pose.pt\')"')
     .add_local_file(
         local_path=Path(__file__).parent / "detector.py",
         remote_path="/root/detector.py",
     )
 )
+
+
+def _sanitize_video_id(raw_id: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "", (raw_id or "").strip())
+    return cleaned.lstrip(".")
+
+
+def _find_volume_video_file(video_ref: str) -> Optional[Path]:
+    """Busca un archivo de video dentro de VIDEOS_MOUNT_DIR por nombre exacto o por ID sin extensión."""
+    base_dir = Path(VIDEOS_MOUNT_DIR)
+    if not base_dir.exists():
+        return None
+    clean = _sanitize_video_id(video_ref)
+    if not clean:
+        return None
+
+    direct = base_dir / clean
+    if direct.is_file() and direct.suffix.lower() in ALLOWED_VIDEO_EXTS:
+        return direct
+
+    for ext in ALLOWED_VIDEO_EXTS:
+        cand = base_dir / f"{clean}{ext}"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_volume_input(url: str, video_id: str) -> str:
+    """
+    Si la URL apunta al Modal Volume (modal-vol://<archivo> o /videos/<id>),
+    resuelve directamente a la ruta local montada en /vol/videos/... para evitar descargas.
+    """
+    raw = (url or "").strip()
+    if raw.startswith("modal-vol://"):
+        ref = raw[len("modal-vol://") :].strip().lstrip("/")
+        found = _find_volume_video_file(ref)
+        if found is not None:
+            return str(found)
+
+    match = re.search(r"/videos/([a-zA-Z0-9._-]+)(?:\?.*)?$", raw)
+    if match:
+        found = _find_volume_video_file(match.group(1))
+        if found is not None:
+            return str(found)
+
+    if video_id:
+        found = _find_volume_video_file(video_id)
+        if found is not None:
+            return str(found)
+
+    return raw
 
 
 @app.function(
@@ -60,6 +120,7 @@ worker_image = (
     timeout=300,
     max_containers=2,
     secrets=_SECRETS,
+    volumes={VIDEOS_MOUNT_DIR: videos_volume},
 )
 def analyze_combat_cloud(
     url: str,
@@ -79,26 +140,36 @@ def analyze_combat_cloud(
 
     import detector
 
-    cookies_file: Optional[str] = None
-    cookies_raw = os.environ.get("YOUTUBE_COOKIES", "").strip()
-    if cookies_raw:
-        fd, cookies_file = tempfile.mkstemp(prefix="yt_cookies_", suffix=".txt")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(cookies_raw)
+    # Sincroniza el volumen por si el usuario acaba de subir un .mp4 hace unos segundos
+    try:
+        videos_volume.reload()
+    except Exception:
+        pass
 
-    # En GPU T4: skip=1, imgsz=640 con zoom; en 4 vCPU nube: skip=2, imgsz=640 con zoom para detectar bien en plano abierto
+    resolved_url = _resolve_volume_input(url, video_id)
+
+    cookies_file: Optional[str] = None
+    if not os.path.exists(resolved_url):
+        cookies_raw = os.environ.get("YOUTUBE_COOKIES", "").strip()
+        if cookies_raw:
+            fd, cookies_file = tempfile.mkstemp(prefix="yt_cookies_", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(cookies_raw)
+
+    # En GPU T4: skip=1, imgsz=640 con zoom; en 4 vCPU nube: skip=2, imgsz=640 con zoom para plano abierto
     effective_skip = int(skip) if skip is not None else (1 if _USE_GPU else 2)
     effective_imgsz = 640
     effective_no_zoom = False
+    model_path = "/root/yolov8n-pose.pt" if os.path.exists("/root/yolov8n-pose.pt") else "yolov8n-pose.pt"
 
     try:
         return detector.analyze_video_once(
-            url=url,
+            url=resolved_url,
             endpoint=endpoint,
             video_id=video_id,
             start_sec=max(0.0, float(start_seconds)),
             revision=int(revision),
-            model_name="yolov8n-pose.pt",
+            model_name=model_path,
             skip=effective_skip,
             offset=float(offset),
             max_video_seconds=float(max_video_seconds),
@@ -161,3 +232,179 @@ def trigger_analysis(payload: Dict[str, Any]) -> Dict[str, Any]:
         "startSeconds": start_seconds,
         "revision": revision,
     }
+
+
+@app.function(
+    image=web_image,
+    volumes={VIDEOS_MOUNT_DIR: videos_volume},
+    timeout=300,
+)
+@modal.asgi_app()
+def video_api():
+    """
+    API HTTP ligera para subir, listar, eliminar y reproducir (.mp4 con Range requests)
+    combates almacenados en el Modal Volume sin depender de YouTube.
+    """
+    import mimetypes
+    from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.responses import StreamingResponse
+
+    api = FastAPI(title="TKD Cloud Video Storage")
+    api.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
+    )
+
+    def _public_base(request: Request) -> str:
+        base = str(request.base_url).rstrip("/")
+        proto = request.headers.get("x-forwarded-proto", "").lower()
+        if proto == "https" or ".modal.run" in base:
+            base = re.sub(r"^http://", "https://", base)
+        return base
+
+    def _serialize_video(path: Path, base_url: str) -> Dict[str, Any]:
+        stat = path.stat()
+        vid = path.stem
+        return {
+            "videoId": vid,
+            "filename": path.name,
+            "sizeBytes": stat.st_size,
+            "updatedAt": int(stat.st_mtime),
+            "streamUrl": f"{base_url}/videos/{vid}",
+            "volumeUrl": f"modal-vol://{path.name}",
+        }
+
+    @api.get("/health")
+    def health() -> Dict[str, str]:
+        return {"status": "UP", "storage": "modal-volume"}
+
+    @api.get("/videos")
+    def list_videos(request: Request) -> List[Dict[str, Any]]:
+        videos_volume.reload()
+        base_dir = Path(VIDEOS_MOUNT_DIR)
+        base_dir.mkdir(parents=True, exist_ok=True)
+        base_url = _public_base(request)
+        items = [
+            _serialize_video(p, base_url)
+            for p in base_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in ALLOWED_VIDEO_EXTS
+        ]
+        items.sort(key=lambda item: item["updatedAt"], reverse=True)
+        return items
+
+    @api.post("/videos/upload")
+    async def upload_video(request: Request, file: UploadFile = File(...)) -> Dict[str, Any]:
+        orig_name = file.filename or "combate.mp4"
+        ext = Path(orig_name).suffix.lower()
+        if ext not in ALLOWED_VIDEO_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail="Formato no soportado. Sube un archivo .mp4, .webm o .mov.",
+            )
+
+        raw_stem = re.sub(r"[^a-zA-Z0-9_-]+", "-", Path(orig_name).stem).strip("-_")[:36] or "combate"
+        short_uid = uuid.uuid4().hex[:6]
+        video_id = f"{raw_stem}-{short_uid}"
+        dest_dir = Path(VIDEOS_MOUNT_DIR)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / f"{video_id}{ext}"
+
+        total = 0
+        try:
+            with dest_path.open("wb") as out_f:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="El archivo supera el límite de 250 MB.",
+                        )
+                    out_f.write(chunk)
+        except Exception:
+            if dest_path.exists():
+                dest_path.unlink(missing_ok=True)
+            raise
+        finally:
+            await file.close()
+
+        if total == 0:
+            dest_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="El archivo está vacío.")
+
+        videos_volume.commit()
+        return _serialize_video(dest_path, _public_base(request))
+
+    @api.get("/videos/{video_id}")
+    def stream_video(video_id: str, request: Request):
+        videos_volume.reload()
+        path = _find_volume_video_file(video_id)
+        if path is None:
+            raise HTTPException(status_code=404, detail="Video no encontrado.")
+
+        file_size = path.stat().st_size
+        media_type = mimetypes.guess_type(path.name)[0] or "video/mp4"
+        range_header = request.headers.get("range")
+
+        start = 0
+        end = file_size - 1
+        status_code = 200
+
+        if range_header:
+            match = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+            if match:
+                if match.group(1):
+                    start = int(match.group(1))
+                if match.group(2):
+                    end = int(match.group(2))
+                if start >= file_size:
+                    raise HTTPException(status_code=416, detail="Range not satisfiable")
+                end = min(end, file_size - 1)
+                status_code = 206
+
+        content_length = (end - start) + 1
+
+        def file_iterator(file_path: Path, offset: int, length: int, chunk_size: int = 512 * 1024):
+            with file_path.open("rb") as fh:
+                fh.seek(offset)
+                remaining = length
+                while remaining > 0:
+                    data = fh.read(min(chunk_size, remaining))
+                    if not data:
+                        break
+                    remaining -= len(data)
+                    yield data
+
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(content_length),
+            "Cache-Control": "public, max-age=3600",
+        }
+        if status_code == 206:
+            headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
+        return StreamingResponse(
+            file_iterator(path, start, content_length),
+            status_code=status_code,
+            media_type=media_type,
+            headers=headers,
+        )
+
+    @api.delete("/videos/{video_id}")
+    def delete_video(video_id: str) -> Dict[str, Any]:
+        videos_volume.reload()
+        path = _find_volume_video_file(video_id)
+        if path is None:
+            raise HTTPException(status_code=404, detail="Video no encontrado.")
+        path.unlink(missing_ok=True)
+        videos_volume.commit()
+        return {"deleted": True, "videoId": path.stem}
+
+    return api

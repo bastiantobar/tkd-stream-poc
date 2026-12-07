@@ -131,4 +131,38 @@ class EventControllerTest {
                 .andExpect(request().asyncStarted())
                 .andExpect(status().isOk());
     }
+
+    @Test
+    void seekDentroDeCacheNoReiniciaRevision() throws Exception {
+        String eventPayload = """
+                {
+                  "timestampVideo": 95.0,
+                  "competidor": "CHUNG",
+                  "tecnica": "Patada a la cabeza",
+                  "puntos": 3,
+                  "explicacion": "Impacto válido al casco (+3 pts)."
+                }
+                """;
+        mockMvc.perform(post("/api/eventos?videoId=CachedFight1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(eventPayload))
+                .andExpect(status().isOk());
+
+        String seekPayload = """
+                {
+                  "url": "modal-vol://CachedFight1.mp4",
+                  "videoId": "CachedFight1",
+                  "startSeconds": 60.0
+                }
+                """;
+        mockMvc.perform(post("/api/eventos/sesion")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(seekPayload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.videoId").value("CachedFight1"));
+
+        mockMvc.perform(get("/api/eventos/worker/status"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CACHED"));
+    }
 }

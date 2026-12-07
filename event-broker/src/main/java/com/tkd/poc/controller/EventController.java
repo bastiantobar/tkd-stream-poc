@@ -43,6 +43,10 @@ public class EventController {
     private static final Logger log = LoggerFactory.getLogger(EventController.class);
     private static final int MAX_CACHED_EVENTS_PER_VIDEO = 500;
     private static final int MAX_CACHED_VIDEOS = 25;
+    private static final long ACTIVE_ANALYSIS_TTL_MS = 240_000L;
+    private static final double ANALYSIS_WINDOW_SECONDS = 890.0;
+
+    private record AnalysisWindow(double startSeconds, long revision, long updatedAtMs, boolean done) {}
 
     private final List<SseEmitter> emitters = new CopyOnWriteArrayList<>();
     private final AtomicInteger testCounter = new AtomicInteger(0);
@@ -52,6 +56,7 @@ public class EventController {
             new WorkerStatus("IDLE", "Sin análisis activo", "", 0L)
     );
     private final Map<String, CopyOnWriteArrayList<EventoTecnica>> vodCache = new ConcurrentHashMap<>();
+    private final Map<String, AnalysisWindow> analysisWindows = new ConcurrentHashMap<>();
 
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
@@ -90,8 +95,41 @@ public class EventController {
         double startSec = request.startSeconds() != null && request.startSeconds() >= 0
                 ? request.startSeconds()
                 : 0.0;
-        long rev = sessionRevision.incrementAndGet();
         String videoId = request.videoId() != null ? request.videoId().trim() : "";
+        long nowMs = System.currentTimeMillis();
+
+        List<EventoTecnica> cached = videoId.isEmpty()
+                ? List.of()
+                : vodCache.getOrDefault(videoId, new CopyOnWriteArrayList<>());
+        AnalysisWindow existingWindow = videoId.isEmpty() ? null : analysisWindows.get(videoId);
+        WorkerStatus activeStatus = currentWorkerStatus.get();
+
+        boolean windowCoversStart = existingWindow != null
+                && existingWindow.startSeconds() <= (startSec + 3.0)
+                && startSec <= (existingWindow.startSeconds() + ANALYSIS_WINDOW_SECONDS);
+
+        boolean hasEventsPastStart = !cached.isEmpty()
+                && cached.stream()
+                        .mapToDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0)
+                        .max()
+                        .orElse(0.0) >= (startSec + 5.0)
+                && (existingWindow == null || existingWindow.startSeconds() <= (startSec + 3.0));
+
+        boolean coveredByCache = hasEventsPastStart
+                || (existingWindow != null && existingWindow.done() && windowCoversStart);
+
+        boolean alreadyAnalyzingRange = !workerWebhookUrl.isEmpty()
+                && existingWindow != null
+                && !existingWindow.done()
+                && windowCoversStart
+                && (nowMs - existingWindow.updatedAtMs()) < ACTIVE_ANALYSIS_TTL_MS
+                && videoId.equals(activeStatus.videoId())
+                && ("STARTING_GPU".equals(activeStatus.status()) || "ANALYZING".equals(activeStatus.status()));
+
+        long rev = (coveredByCache || alreadyAnalyzingRange) && existingWindow != null
+                ? existingWindow.revision()
+                : sessionRevision.incrementAndGet();
+
         SesionVideo saved = new SesionVideo(
                 request.url().trim(),
                 videoId,
@@ -99,15 +137,9 @@ public class EventController {
                 rev
         );
         currentSession.set(saved);
-        log.info("[TKD SESSION] rev={} | videoId={} | t={}s | url={}",
-                saved.revision(), saved.videoId(), saved.startSeconds(), saved.url());
+        log.info("[TKD SESSION] rev={} | videoId={} | t={}s | cached={} | active={} | url={}",
+                saved.revision(), saved.videoId(), saved.startSeconds(), coveredByCache, alreadyAnalyzingRange, saved.url());
         broadcastEvent("sesion", saved);
-
-        List<EventoTecnica> cached = videoId.isEmpty() ? List.of() : vodCache.getOrDefault(videoId, new CopyOnWriteArrayList<>());
-        boolean coveredByCache = !cached.isEmpty() && cached.stream()
-                .mapToDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0)
-                .max()
-                .orElse(0.0) >= (startSec + 5.0);
 
         if (coveredByCache) {
             updateWorkerStatus(new WorkerStatus(
@@ -116,10 +148,15 @@ public class EventController {
                     videoId,
                     rev
             ));
+        } else if (alreadyAnalyzingRange) {
+            log.info("[TKD SESSION] Tramo ya cubierto por análisis en curso (rev={}); sin relanzar Modal.", rev);
         } else if (!workerWebhookUrl.isEmpty()) {
+            if (!videoId.isEmpty()) {
+                analysisWindows.put(videoId, new AnalysisWindow(startSec, rev, nowMs, false));
+            }
             updateWorkerStatus(new WorkerStatus(
                     "STARTING_GPU",
-                    "Encendiendo GPU T4 en Modal...",
+                    "Iniciando worker IA en Modal...",
                     videoId,
                     rev
             ));
@@ -171,6 +208,14 @@ public class EventController {
                 status.videoId() != null ? status.videoId().trim() : "",
                 status.revision() != null ? status.revision() : 0L
         );
+        if (!saved.videoId().isEmpty()) {
+            if ("DONE".equals(saved.status())) {
+                analysisWindows.computeIfPresent(saved.videoId(), (k, prev) ->
+                        new AnalysisWindow(prev.startSeconds(), prev.revision(), System.currentTimeMillis(), true));
+            } else if ("ERROR".equals(saved.status())) {
+                analysisWindows.remove(saved.videoId());
+            }
+        }
         updateWorkerStatus(saved);
         return ResponseEntity.ok(saved);
     }
@@ -345,7 +390,7 @@ public class EventController {
                 String json = objectMapper.writeValueAsString(body);
                 HttpRequest req = HttpRequest.newBuilder()
                         .uri(URI.create(workerWebhookUrl))
-                        .timeout(Duration.ofSeconds(20))
+                        .timeout(Duration.ofSeconds(30))
                         .header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(json))
                         .build();
@@ -353,6 +398,9 @@ public class EventController {
                 HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
                 log.info("[TKD MODAL WEBHOOK] status={} | body={}", resp.statusCode(), resp.body());
                 if (resp.statusCode() >= 400) {
+                    if (!session.videoId().isEmpty()) {
+                        analysisWindows.remove(session.videoId());
+                    }
                     updateWorkerStatus(new WorkerStatus(
                             "ERROR",
                             "Modal devolvió HTTP " + resp.statusCode(),
@@ -362,6 +410,9 @@ public class EventController {
                 }
             } catch (Exception ex) {
                 log.error("[TKD MODAL WEBHOOK] Error invocando worker en Modal: {}", ex.getMessage());
+                if (!session.videoId().isEmpty()) {
+                    analysisWindows.remove(session.videoId());
+                }
                 updateWorkerStatus(new WorkerStatus(
                         "ERROR",
                         "Error contactando Modal: " + ex.getMessage(),

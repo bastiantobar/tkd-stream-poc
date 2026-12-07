@@ -28,6 +28,15 @@ export interface WorkerStatus {
   revision: number;
 }
 
+export interface CloudVideoItem {
+  videoId: string;
+  filename: string;
+  sizeBytes: number;
+  updatedAt: number;
+  streamUrl: string;
+  volumeUrl: string;
+}
+
 export interface YtPlayerInstance {
   loadVideoById(videoId: string | { videoId: string; startSeconds?: number }): void;
   getCurrentTime(): number;
