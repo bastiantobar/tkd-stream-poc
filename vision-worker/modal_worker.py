@@ -4,13 +4,8 @@ tkd-stream-poc | Worker Serverless en Modal (CPU multi-core gratis sin tarjeta, 
 Despliegue gratis SIN tarjeta (4 vCPU optimizado):
     venv\\Scripts\\python.exe -m modal deploy modal_worker.py
 
-Despliegue con GPU T4 (si agregaste método de pago en Modal para desbloquear GPUs):
-    PowerShell: $env:MODAL_GPU="T4"; venv\\Scripts\\python.exe -m modal deploy modal_worker.py
-    CMD:        set MODAL_GPU=T4 && venv\\Scripts\\python.exe -m modal deploy modal_worker.py
-
-Secretos opcionales (si YouTube exige cookies o quieres proteger el webhook):
-    venv\\Scripts\\python.exe -m modal secret create tkd-worker-secrets WORKER_WEBHOOK_SECRET="tu-clave" YOUTUBE_COOKIES="..."
-    PowerShell: $env:MODAL_SECRET_NAME="tkd-worker-secrets"; venv\\Scripts\\python.exe -m modal deploy modal_worker.py
+Secretos (cookies de YouTube y clave opcional del webhook):
+    venv\\Scripts\\python.exe -m modal secret create tkd-worker-secrets --from-json secret.json --force
 """
 
 from __future__ import annotations
@@ -26,23 +21,26 @@ APP_NAME = "tkd-vision-worker"
 app = modal.App(APP_NAME)
 
 # Por defecto usa 4 vCPU (funciona en Modal Free SIN tarjeta).
-# Si defines MODAL_GPU=T4 antes de `modal deploy`, usa GPU NVIDIA T4.
-_GPU_TYPE = os.environ.get("MODAL_GPU", "").strip() or None
+# Para usar GPU NVIDIA T4 (requiere método de pago en Modal), cambia a _GPU_TYPE = "T4".
+_GPU_TYPE: Optional[str] = None
 _USE_GPU = _GPU_TYPE is not None
-_SECRET_NAME = os.environ.get("MODAL_SECRET_NAME", "").strip()
-_SECRETS = [modal.Secret.from_name(_SECRET_NAME)] if _SECRET_NAME else []
+
+# Declarado sin condicionales de entorno local para que la hidratación local y remota en Modal
+# tengan exactamente las mismas dependencias.
+_SECRETS = [modal.Secret.from_name("tkd-worker-secrets")]
 
 # Imagen ligera para el webhook FastAPI
 web_image = modal.Image.debian_slim(python_version="3.11").pip_install("fastapi[standard]")
 
-# Imagen del worker con Ultralytics, OpenCV headless, yt-dlp y pesos pre-descargados
+# Imagen del worker con Ultralytics, OpenCV headless, yt-dlp[default], Deno (EJS) y pesos pre-descargados
 worker_image = (
     modal.Image.debian_slim(python_version="3.11")
-    .apt_install("libgl1", "libglib2.0-0", "ffmpeg")
+    .apt_install("libgl1", "libglib2.0-0", "ffmpeg", "curl", "unzip")
+    .run_commands("curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh")
     .pip_install(
         "ultralytics>=8.2.0",
         "opencv-python-headless>=4.9.0",
-        "yt-dlp>=2024.8.0",
+        "yt-dlp[default]>=2025.11.0",
         "requests>=2.31.0",
         "numpy>=1.26.0",
     )
@@ -88,10 +86,10 @@ def analyze_combat_cloud(
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(cookies_raw)
 
-    # En GPU T4: skip=1, imgsz=640 con zoom; en 4 vCPU nube: skip=2, imgsz=480 sin doble zoom (>2x tiempo real)
+    # En GPU T4: skip=1, imgsz=640 con zoom; en 4 vCPU nube: skip=2, imgsz=640 con zoom para detectar bien en plano abierto
     effective_skip = int(skip) if skip is not None else (1 if _USE_GPU else 2)
-    effective_imgsz = 640 if _USE_GPU else 480
-    effective_no_zoom = not _USE_GPU
+    effective_imgsz = 640
+    effective_no_zoom = False
 
     try:
         return detector.analyze_video_once(
