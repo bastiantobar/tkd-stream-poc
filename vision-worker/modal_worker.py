@@ -54,6 +54,8 @@ worker_image = (
         "numpy>=1.26.0",
     )
     .run_commands('python -c "from ultralytics import YOLO; YOLO(\'/root/yolov8n-pose.pt\')"')
+    .apt_install("tesseract-ocr")
+    .pip_install("pytesseract>=0.3.10")
     .add_local_file(
         local_path=Path(__file__).parent / "detector.py",
         remote_path="/root/detector.py",
@@ -455,6 +457,9 @@ def video_api():
                     start = int(match.group(1))
                 if match.group(2):
                     end = int(match.group(2))
+                else:
+                    # Limitar respuestas Range abiertas a 8 MB para evitar timeouts de 300s en videos largos
+                    end = min(file_size - 1, start + (8 * 1024 * 1024) - 1)
                 if start >= file_size:
                     raise HTTPException(status_code=416, detail="Range not satisfiable")
                 end = min(end, file_size - 1)

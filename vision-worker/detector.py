@@ -26,6 +26,11 @@ import requests
 import yt_dlp
 from ultralytics import YOLO
 
+try:
+    import pytesseract
+except ImportError:
+    pytesseract = None
+
 # Índices COCO Pose (17 keypoints)
 KP_LEFT_SHOULDER = 5
 KP_RIGHT_SHOULDER = 6
@@ -538,6 +543,503 @@ class TechniqueDetectorEngine:
         }
 
 
+SCORE_DELTA_TECHNIQUES: Dict[int, Dict[str, object]] = {
+    1: {
+        "tecnica": "Puño al peto / Gam-jeom",
+        "puntos": 1,
+        "explicacion": (
+            "Punto oficial confirmado (+1 pt): golpe válido de puño al peto "
+            "o penalización (Gam-jeom) otorgada por falta del rival."
+        ),
+    },
+    2: {
+        "tecnica": "Patada al peto",
+        "puntos": 2,
+        "explicacion": (
+            "Impacto válido al peto (+2 pts) confirmado por el marcador oficial "
+            "del sistema electrónico."
+        ),
+    },
+    3: {
+        "tecnica": "Patada a la cabeza",
+        "puntos": 3,
+        "explicacion": (
+            "Impacto válido al casco (+3 pts) confirmado por el marcador oficial "
+            "del sistema electrónico."
+        ),
+    },
+    4: {
+        "tecnica": "Patada con giro al peto",
+        "puntos": 4,
+        "explicacion": (
+            "Patada giratoria válida al peto (+4 pts) confirmada por el marcador oficial."
+        ),
+    },
+    5: {
+        "tecnica": "Patada con giro a la cabeza",
+        "puntos": 5,
+        "explicacion": (
+            "Patada giratoria válida al casco (+5 pts) confirmada por el marcador oficial."
+        ),
+    },
+}
+
+
+def _find_color_digit_boxes(
+    hsv_region: np.ndarray,
+    mask: np.ndarray,
+    w_img: int,
+    h_img: int,
+    y_offset: int = 0,
+    x_offset: int = 0,
+) -> List[Tuple[int, int, int, int, float]]:
+    """Encuentra casillas rectangulares de marcador con dígitos blancos sobre fondo de color."""
+    kernel = np.ones((3, 3), np.uint8)
+    clean = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_OPEN, kernel, iterations=1)
+    contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    min_w = max(18, int(w_img * 0.025))
+    max_w = int(w_img * 0.16)
+    min_h = max(14, int(h_img * 0.025))
+    max_h = int(h_img * 0.13)
+
+    boxes: List[Tuple[int, int, int, int, float]] = []
+    for cnt in contours:
+        x, y, w, h = cv2.boundingRect(cnt)
+        if not (min_w <= w <= max_w and min_h <= h <= max_h):
+            continue
+        aspect = w / float(max(1, h))
+        if not (0.55 <= aspect <= 3.4):
+            continue
+        area = cv2.contourArea(cnt)
+        fill = area / float(max(1, w * h))
+        if fill < 0.42:
+            continue
+
+        # Verificar presencia de píxeles blancos (el dígito del marcador) en el interior
+        px1 = x + max(1, int(w * 0.12))
+        px2 = max(px1 + 1, x + int(w * 0.88))
+        py1 = y + max(1, int(h * 0.10))
+        py2 = max(py1 + 1, y + int(h * 0.90))
+        inner_hsv = hsv_region[py1:py2, px1:px2]
+        if inner_hsv.size == 0:
+            continue
+        white_mask = (inner_hsv[:, :, 1] <= 105) & (inner_hsv[:, :, 2] >= 155)
+        white_ratio = float(np.count_nonzero(white_mask)) / float(white_mask.size)
+        if not (0.015 <= white_ratio <= 0.55):
+            continue
+
+        boxes.append((x + x_offset, y + y_offset, w, h, fill))
+
+    return boxes
+
+
+def locate_scoreboard_boxes(
+    frame: np.ndarray,
+) -> Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]]:
+    """
+    Localiza automáticamente las casillas de puntaje azul (CHUNG) y roja (HONG)
+    del marcador oficial de TV World Taekwondo (apiladas verticalmente arriba-izq
+    o alineadas horizontalmente arriba/abajo).
+    Retorna ((bx, by, bw, bh), (rx, ry, rw, rh)) o None si no detecta marcador TV.
+    """
+    h_img, w_img = frame.shape[:2]
+    if h_img < 120 or w_img < 200:
+        return None
+
+    # Buscar primero en el tercio superior (Grand Prix / Mundiales / JJOO), luego banda inferior
+    search_bands = [
+        (0, int(h_img * 0.36), 0, int(w_img * 0.65)),
+        (0, int(h_img * 0.36), 0, w_img),
+        (int(h_img * 0.72), h_img, 0, w_img),
+    ]
+
+    for y1, y2, x1, x2 in search_bands:
+        region = frame[y1:y2, x1:x2]
+        if region.size == 0:
+            continue
+        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+
+        # Azul/cian saturado de marcador WT (CHUNG)
+        mask_blue = cv2.inRange(hsv, np.array([85, 95, 90]), np.array([135, 255, 255]))
+        # Rojo saturado de marcador WT (HONG)
+        mask_red1 = cv2.inRange(hsv, np.array([0, 100, 90]), np.array([12, 255, 255]))
+        mask_red2 = cv2.inRange(hsv, np.array([166, 100, 90]), np.array([179, 255, 255]))
+        mask_red = cv2.bitwise_or(mask_red1, mask_red2)
+
+        blue_boxes = _find_color_digit_boxes(hsv, mask_blue, w_img, h_img, y_offset=y1, x_offset=x1)
+        red_boxes = _find_color_digit_boxes(hsv, mask_red, w_img, h_img, y_offset=y1, x_offset=x1)
+
+        best_pair: Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]] = None
+        best_score = -1.0
+
+        for bx, by, bw, bh, bfill in blue_boxes:
+            bcx = bx + bw * 0.5
+            bcy = by + bh * 0.5
+            b_area = bw * bh
+            for rx, ry, rw, rh, rfill in red_boxes:
+                rcx = rx + rw * 0.5
+                rcy = ry + rh * 0.5
+                r_area = rw * rh
+                area_ratio = b_area / float(max(1, r_area))
+                if not (0.45 <= area_ratio <= 2.2):
+                    continue
+
+                # Caso A: apilados verticalmente (CHUNG arriba, HONG abajo — estándar WT Grand Prix)
+                dx = abs(bcx - rcx)
+                dy = rcy - bcy
+                vert_ok = dx <= (0.05 * w_img) and (0.55 * bh) <= dy <= (2.4 * bh)
+
+                # Caso B: alineados horizontalmente (misma fila, lado a lado)
+                horiz_ok = (
+                    abs(bcy - rcy) <= (0.04 * h_img)
+                    and (0.65 * bw) <= abs(rcx - bcx) <= (5.0 * bw)
+                )
+
+                if not (vert_ok or horiz_ok):
+                    continue
+
+                top_left_bonus = 1.25 if (bcx < 0.45 * w_img and bcy < 0.30 * h_img) else 1.0
+                pair_score = (bfill + rfill) * (b_area + r_area) * top_left_bonus
+                if pair_score > best_score:
+                    best_score = pair_score
+                    best_pair = ((bx, by, bw, bh), (rx, ry, rw, rh))
+
+        # Respaldo espejo: si una casilla (ej. azul) se fusionó con un fondo del mismo color,
+        # proyectamos la casilla compañera exactamente arriba/abajo y medimos relleno + dígito blanco.
+        if best_pair is None:
+            reg_h, reg_w = hsv.shape[:2]
+
+            def _check_mirror(
+                mx: int, my: int, mw: int, mh: int, color_mask: np.ndarray
+            ) -> Optional[float]:
+                if mx < 0 or my < 0 or (mx + mw) > reg_w or (my + mh) > reg_h:
+                    return None
+                c_fill = float(np.count_nonzero(color_mask[my : my + mh, mx : mx + mw])) / float(
+                    max(1, mw * mh)
+                )
+                if c_fill < 0.45:
+                    return None
+                px1 = mx + max(1, int(mw * 0.12))
+                px2 = max(px1 + 1, mx + int(mw * 0.88))
+                py1 = my + max(1, int(mh * 0.10))
+                py2 = max(py1 + 1, my + int(mh * 0.90))
+                inner = hsv[py1:py2, px1:px2]
+                if inner.size == 0:
+                    return None
+                w_ratio = float(
+                    np.count_nonzero((inner[:, :, 1] <= 105) & (inner[:, :, 2] >= 155))
+                ) / float(inner.shape[0] * inner.shape[1])
+                if not (0.015 <= w_ratio <= 0.55):
+                    return None
+                return c_fill
+
+            for rx, ry, rw, rh, rfill in red_boxes:
+                lx, ly = rx - x1, ry - y1
+                for gap in (1, 3, 5):
+                    by_local = ly - rh - gap
+                    bfill = _check_mirror(lx, by_local, rw, rh, mask_blue)
+                    if bfill is not None:
+                        top_left_bonus = 1.25 if (rx < 0.45 * w_img and ry < 0.30 * h_img) else 1.0
+                        pair_score = (bfill + rfill) * (2 * rw * rh) * top_left_bonus
+                        if pair_score > best_score:
+                            best_score = pair_score
+                            best_pair = ((rx, y1 + by_local, rw, rh), (rx, ry, rw, rh))
+
+            for bx, by, bw, bh, bfill in blue_boxes:
+                lx, ly = bx - x1, by - y1
+                for gap in (1, 3, 5):
+                    ry_local = ly + bh + gap
+                    rfill = _check_mirror(lx, ry_local, bw, bh, mask_red)
+                    if rfill is not None:
+                        top_left_bonus = 1.25 if (bx < 0.45 * w_img and by < 0.30 * h_img) else 1.0
+                        pair_score = (bfill + rfill) * (2 * bw * bh) * top_left_bonus
+                        if pair_score > best_score:
+                            best_score = pair_score
+                            best_pair = ((bx, by, bw, bh), (bx, y1 + ry_local, bw, bh))
+
+        if best_pair is not None:
+            return best_pair
+
+    return None
+
+
+def read_score_digit(roi_bgr: np.ndarray) -> Optional[int]:
+    """
+    Lee el número entero (0..60) de una casilla de marcador (texto blanco sobre fondo azul/rojo)
+    usando máscara HSV de blancos + Tesseract OCR.
+    """
+    if pytesseract is None or roi_bgr is None or roi_bgr.size == 0:
+        return None
+
+    h, w = roi_bgr.shape[:2]
+    if h < 8 or w < 8:
+        return None
+
+    # Recortar márgenes laterales para evitar bordes inclinados del trapezoide del marcador
+    mx = max(1, int(w * 0.11))
+    my = max(1, int(h * 0.08))
+    crop = roi_bgr[my : max(my + 1, h - my), mx : max(mx + 1, w - mx)]
+    if crop.size == 0:
+        return None
+
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    # Píxeles blancos del número: baja saturación y alto brillo
+    white_mask = ((hsv[:, :, 1] <= 105) & (hsv[:, :, 2] >= 155)).astype(np.uint8) * 255
+
+    # Limpiar ruido aislado y escalar x3 para máxima precisión en Tesseract
+    if int(np.count_nonzero(white_mask)) < 8:
+        return None
+
+    up = cv2.resize(white_mask, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+    _, thresh = cv2.threshold(up, 127, 255, cv2.THRESH_BINARY)
+    # Invertir a texto negro sobre fondo blanco con margen blanco
+    inv = 255 - thresh
+    padded = cv2.copyMakeBorder(inv, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
+
+    for psm in (7, 8, 10):
+        cfg = f"--oem 1 --psm {psm} -c tessedit_char_whitelist=0123456789"
+        try:
+            raw = pytesseract.image_to_string(padded, config=cfg).strip()
+        except Exception:
+            return None
+        digits = re.sub(r"[^0-9]", "", raw)
+        if digits:
+            val = int(digits)
+            if 0 <= val <= 60:
+                return val
+
+    return None
+
+
+class ScoreboardEventEngine:
+    """
+    Máquina de estados del marcador oficial: requiere lecturas estables consecutivas,
+    mantiene un techo por round (high_water_mark) para evitar duplicados por parpadeos OCR
+    y solo emite eventos cuando el marcador oficial suma puntos válidos (1..5 pts).
+    """
+
+    def __init__(self, stable_frames: int = 3):
+        self.stable_frames = max(2, int(stable_frames))
+        self.confirmed_score: Optional[Tuple[int, int]] = None
+        self.high_water_score: Optional[Tuple[int, int]] = None
+        self._candidate_score: Optional[Tuple[int, int]] = None
+        self._candidate_count: int = 0
+        self._recent_pose_kicks: Dict[str, Tuple[float, str]] = {}
+
+    def reset(self) -> None:
+        self.confirmed_score = None
+        self.high_water_score = None
+        self._candidate_score = None
+        self._candidate_count = 0
+        self._recent_pose_kicks.clear()
+
+    def record_pose_context(self, competitor: str, technique_name: str, video_ts: float) -> None:
+        """Guarda la última acción detectada por YOLOv8-pose para enriquecer el evento oficial."""
+        self._recent_pose_kicks[competitor] = (float(video_ts), technique_name)
+
+    def update(
+        self,
+        chung_score: int,
+        hong_score: int,
+        video_ts: float,
+    ) -> List[Dict[str, object]]:
+        current = (int(chung_score), int(hong_score))
+        if current == self._candidate_score:
+            self._candidate_count += 1
+        else:
+            self._candidate_score = current
+            self._candidate_count = 1
+
+        if self._candidate_count < self.stable_frames:
+            return []
+
+        if self.confirmed_score is None or self.high_water_score is None:
+            self.confirmed_score = current
+            self.high_water_score = current
+            return []
+
+        if current == self.confirmed_score:
+            return []
+
+        hw_c, hw_h = self.high_water_score
+        new_c, new_h = current
+
+        # Reinicio limpio de round: ambos marcadores vuelven exactamente a (0, 0)
+        if new_c == 0 and new_h == 0 and (hw_c > 0 or hw_h > 0):
+            self.confirmed_score = (0, 0)
+            self.high_water_score = (0, 0)
+            return []
+
+        # Ignorar saltos imposibles de OCR (ej. 15 -> 41 por dígito mal leído)
+        if (new_c - hw_c) > 5 or (new_h - hw_h) > 5:
+            return []
+
+        self.confirmed_score = current
+        events: List[Dict[str, object]] = []
+        next_hw_c, next_hw_h = hw_c, hw_h
+
+        if 1 <= (new_c - hw_c) <= 5:
+            delta_c = new_c - hw_c
+            next_hw_c = new_c
+            events.append(self._build_score_event("CHUNG", delta_c, new_c, video_ts))
+
+        if 1 <= (new_h - hw_h) <= 5:
+            delta_h = new_h - hw_h
+            next_hw_h = new_h
+            events.append(self._build_score_event("HONG", delta_h, new_h, video_ts))
+
+        self.high_water_score = (next_hw_c, next_hw_h)
+        return events
+
+    def _build_score_event(
+        self,
+        competitor: str,
+        delta: int,
+        new_total: int,
+        video_ts: float,
+    ) -> Dict[str, object]:
+        meta = SCORE_DELTA_TECHNIQUES.get(delta)
+        if meta is not None:
+            tecnica = str(meta["tecnica"])
+            puntos = int(meta["puntos"])
+            explicacion = str(meta["explicacion"])
+        else:
+            tecnica = "Combinación puntuable"
+            puntos = int(delta)
+            explicacion = (
+                f"Acciones válidas consecutivas (+{delta} pts) confirmadas por el marcador oficial."
+            )
+
+        pose_ctx = self._recent_pose_kicks.get(competitor)
+        if pose_ctx is not None and 0.0 <= (video_ts - pose_ctx[0]) <= 3.5:
+            explicacion = f"{explicacion} Confirmado en video con {pose_ctx[1].lower()} (marcador: {new_total})."
+        else:
+            explicacion = f"{explicacion} (Marcador oficial: {new_total})."
+
+        return {
+            "timestampVideo": round(float(video_ts), 2),
+            "competidor": competitor,
+            "tecnica": tecnica,
+            "puntos": puntos,
+            "explicacion": explicacion,
+        }
+
+
+class BroadcastScoreboardTracker:
+    """
+    Rastrea el marcador oficial TV frame a frame con bloqueo de ROI,
+    tolerancia a repeticiones (cuando el marcador desaparece) y OCR optimizado
+    por diferencia de píxeles (solo invoca Tesseract cuando el dígito cambia).
+    """
+
+    def __init__(self, stable_frames: int = 3):
+        self.engine = ScoreboardEventEngine(stable_frames=stable_frames)
+        self.blue_box: Optional[Tuple[int, int, int, int]] = None
+        self.red_box: Optional[Tuple[int, int, int, int]] = None
+        self.ever_locked: bool = False
+        self._miss_streak: int = 0
+        self._last_locate_ts: float = -999.0
+        self._last_blue_gray: Optional[np.ndarray] = None
+        self._last_red_gray: Optional[np.ndarray] = None
+        self._last_blue_val: Optional[int] = None
+        self._last_red_val: Optional[int] = None
+        self._last_full_ocr_ts: float = -999.0
+
+    @property
+    def available(self) -> bool:
+        return pytesseract is not None
+
+    def reset(self) -> None:
+        self.engine.reset()
+        self.blue_box = None
+        self.red_box = None
+        self.ever_locked = False
+        self._miss_streak = 0
+        self._last_locate_ts = -999.0
+        self._last_blue_gray = None
+        self._last_red_gray = None
+        self._last_blue_val = None
+        self._last_red_val = None
+        self._last_full_ocr_ts = -999.0
+
+    @staticmethod
+    def _crop_changed(prev_gray: Optional[np.ndarray], cur_gray: np.ndarray) -> bool:
+        if prev_gray is None or prev_gray.shape != cur_gray.shape:
+            return True
+        diff = float(np.mean(cv2.absdiff(prev_gray, cur_gray)))
+        return diff >= 4.0
+
+    def process_frame(self, frame: np.ndarray, video_ts: float) -> List[Dict[str, object]]:
+        if not self.available:
+            return []
+
+        if self.blue_box is None or self.red_box is None:
+            if (video_ts - self._last_locate_ts) < 0.4:
+                return []
+            self._last_locate_ts = video_ts
+            found = locate_scoreboard_boxes(frame)
+            if found is None:
+                return []
+            self.blue_box, self.red_box = found
+            self._last_blue_gray = None
+            self._last_red_gray = None
+            self._last_blue_val = None
+            self._last_red_val = None
+
+        bx, by, bw, bh = self.blue_box
+        rx, ry, rw, rh = self.red_box
+        blue_roi = frame[by : by + bh, bx : bx + bw]
+        red_roi = frame[ry : ry + rh, rx : rx + rw]
+        if blue_roi.size == 0 or red_roi.size == 0:
+            return []
+
+        blue_gray = cv2.cvtColor(blue_roi, cv2.COLOR_BGR2GRAY)
+        red_gray = cv2.cvtColor(red_roi, cv2.COLOR_BGR2GRAY)
+        force_refresh = (not self.ever_locked) or ((video_ts - self._last_full_ocr_ts) >= 2.0)
+
+        if force_refresh or self._last_blue_val is None or self._crop_changed(self._last_blue_gray, blue_gray):
+            c_val = read_score_digit(blue_roi)
+            if c_val is not None:
+                self._last_blue_val = c_val
+                self._last_blue_gray = blue_gray
+        else:
+            c_val = self._last_blue_val
+
+        if force_refresh or self._last_red_val is None or self._crop_changed(self._last_red_gray, red_gray):
+            r_val = read_score_digit(red_roi)
+            if r_val is not None:
+                self._last_red_val = r_val
+                self._last_red_gray = red_gray
+        else:
+            r_val = self._last_red_val
+
+        if force_refresh:
+            self._last_full_ocr_ts = video_ts
+
+        if c_val is None or r_val is None:
+            self._miss_streak += 1
+            if self._miss_streak >= 15:
+                self.blue_box = None
+                self.red_box = None
+                self._miss_streak = 0
+            return []
+
+        self._miss_streak = 0
+        was_none = self.engine.confirmed_score is None
+        events = self.engine.update(c_val, r_val, video_ts)
+        if was_none and self.engine.confirmed_score is not None:
+            self.ever_locked = True
+            print(
+                f"[SCOREBOARD] Marcador oficial detectado en t={video_ts:.2f}s | "
+                f"CHUNG={self.engine.confirmed_score[0]} HONG={self.engine.confirmed_score[1]} | "
+                f"blue={self.blue_box} red={self.red_box}",
+                flush=True,
+            )
+        return events
+
+
 _HTTP_SESSION = requests.Session()
 
 
@@ -977,6 +1479,9 @@ def analyze_video_once(
             min_head_frames=effective_head,
             min_body_frames=effective_body,
         )
+        scoreboard = BroadcastScoreboardTracker(stable_frames=3)
+        last_ocr_video_ts = -999.0
+        combat_frames_without_scoreboard = 0
 
         cap, is_live, fps = open_video_source(url, start_sec, cookies_path=cookies_path)
         if cap is None:
@@ -1050,34 +1555,67 @@ def analyze_video_once(
                 )
                 break
 
-            results = model.predict(frame, conf=conf, imgsz=imgsz, device=device, verbose=False)
-            if results and len(results) > 0:
-                res = results[0]
-                if res.boxes is not None and res.keypoints is not None and len(res.boxes) > 0:
-                    boxes_xyxy = res.boxes.xyxy.cpu().numpy()
-                    keypoints_data = res.keypoints.data.cpu().numpy()
-                    competitors = select_and_classify_competitors(
-                        frame, boxes_xyxy, keypoints_data, kp_conf=kp_conf
-                    )
-                    if not no_zoom:
-                        refine_wide_angle_keypoints(
-                            model, frame, competitors, conf=conf, device=device
+            # 1) Lectura del marcador oficial TV (OCR cada ~0.25s de video; salta Tesseract si no cambia)
+            if scoreboard.available and (video_ts - last_ocr_video_ts) >= 0.25:
+                last_ocr_video_ts = video_ts
+                score_events = scoreboard.process_frame(frame, video_ts)
+                for ev in score_events:
+                    if offset != 0.0:
+                        ev["timestampVideo"] = round(
+                            max(0.0, float(ev["timestampVideo"]) + offset), 2
                         )
+                    send_event_async(endpoint, ev, video_id=vid)
+                    events_sent += 1
 
-                    for comp in competitors:
-                        event_payload = engine.update(comp.label, comp.keypoints, video_ts)
-                        if event_payload is not None:
-                            if offset != 0.0:
-                                event_payload["timestampVideo"] = round(
-                                    max(0.0, float(event_payload["timestampVideo"]) + offset), 2
+            # 2) Inferencia YOLOv8-pose:
+            #    - Si el marcador TV está bloqueado, corre ligero cada 6 frames procesados solo para
+            #      enriquecer la explicación biomecánica (>3x tiempo real) sin emitir patadas no puntuadas.
+            #    - Si el video no tiene marcador TV (ej. grabación en gimnasio tras ~30s), activa fallback pose.
+            run_pose = (not scoreboard.ever_locked) or (processed_idx % 6 == 0)
+            if run_pose:
+                pose_imgsz = 480 if scoreboard.ever_locked else imgsz
+                results = model.predict(frame, conf=conf, imgsz=pose_imgsz, device=device, verbose=False)
+                if results and len(results) > 0:
+                    res = results[0]
+                    if res.boxes is not None and res.keypoints is not None and len(res.boxes) > 0:
+                        boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+                        keypoints_data = res.keypoints.data.cpu().numpy()
+                        competitors = select_and_classify_competitors(
+                            frame, boxes_xyxy, keypoints_data, kp_conf=kp_conf
+                        )
+                        if not scoreboard.ever_locked and len(competitors) >= 2:
+                            combat_frames_without_scoreboard += 1
+                        if not no_zoom and not scoreboard.ever_locked:
+                            refine_wide_angle_keypoints(
+                                model, frame, competitors, conf=conf, device=device
+                            )
+
+                        allow_pose_emit = (not scoreboard.available) or (
+                            not scoreboard.ever_locked and combat_frames_without_scoreboard >= 450
+                        )
+                        for comp in competitors:
+                            event_payload = engine.update(comp.label, comp.keypoints, video_ts)
+                            if event_payload is not None:
+                                scoreboard.engine.record_pose_context(
+                                    comp.label, str(event_payload["tecnica"]), video_ts
                                 )
-                            send_event_async(endpoint, event_payload, video_id=vid)
-                            events_sent += 1
+                                if allow_pose_emit:
+                                    if offset != 0.0:
+                                        event_payload["timestampVideo"] = round(
+                                            max(0.0, float(event_payload["timestampVideo"]) + offset), 2
+                                        )
+                                    send_event_async(endpoint, event_payload, video_id=vid)
+                                    events_sent += 1
 
             if (now_wall - last_log_wall) >= 5.0:
                 eff_fps = processed_idx / max(0.1, now_wall - start_wall)
+                mode_tag = (
+                    f"score={scoreboard.engine.confirmed_score}"
+                    if scoreboard.ever_locked
+                    else "mode=buscando-marcador"
+                )
                 print(
-                    f"[CLOUD HEARTBEAT] vid={vid} | t={video_ts:.1f}s | {eff_fps:.1f} fps | eventos={events_sent}",
+                    f"[CLOUD HEARTBEAT] vid={vid} | t={video_ts:.1f}s | {eff_fps:.1f} fps | eventos={events_sent} | {mode_tag}",
                     flush=True,
                 )
                 last_log_wall = now_wall

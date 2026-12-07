@@ -121,8 +121,75 @@ def test_session_helpers_and_engine_reset() -> None:
     assert ev_after_rewind is not None
 
 
+def test_scoreboard_locator_and_event_engine() -> None:
+    # 1) Frame sintético 1280x720 con marcador WT arriba-izquierda (CHUNG azul arriba, HONG rojo abajo)
+    frame = np.full((720, 1280, 3), 25, dtype=np.uint8)
+    cv2.rectangle(frame, (320, 95), (388, 138), (220, 140, 20), -1)
+    cv2.putText(frame, "3", (342, 129), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 3)
+    cv2.rectangle(frame, (320, 144), (388, 187), (35, 35, 225), -1)
+    cv2.putText(frame, "0", (342, 178), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 3)
+
+    boxes = detector.locate_scoreboard_boxes(frame)
+    assert boxes is not None, "Debería localizar las casillas del marcador oficial"
+    b_box, r_box = boxes
+    assert abs(b_box[0] - 320) <= 6 and abs(r_box[0] - 320) <= 6
+    assert r_box[1] > b_box[1]
+
+    # 1b) Respaldo espejo: fondo azulado pegado a la casilla azul (fusión de contorno)
+    frame_merged = frame.copy()
+    cv2.rectangle(frame_merged, (370, 50), (470, 140), (220, 140, 20), -1)
+    boxes_merged = detector.locate_scoreboard_boxes(frame_merged)
+    assert boxes_merged is not None, "El respaldo espejo debe localizar ambas casillas pese al fondo azul"
+    assert boxes_merged[1][1] > boxes_merged[0][1]
+
+    # 2) Máquina de estados del marcador: 0-0 -> 3-0 (+3 CHUNG) -> 3-2 (+2 HONG) -> 0-0 (fin round)
+    sb = detector.ScoreboardEventEngine(stable_frames=3)
+    for idx in range(3):
+        assert sb.update(0, 0, video_ts=10.0 + idx * 0.2) == []
+    assert sb.confirmed_score == (0, 0)
+
+    # Ruido aislado de 1 frame no dispara evento
+    assert sb.update(9, 0, video_ts=11.0) == []
+
+    # Punto real +3 CHUNG con contexto previo de pose
+    sb.record_pose_context("CHUNG", "Patada a la cabeza", video_ts=14.2)
+    assert sb.update(3, 0, video_ts=15.0) == []
+    assert sb.update(3, 0, video_ts=15.2) == []
+    evs = sb.update(3, 0, video_ts=15.4)
+    assert len(evs) == 1
+    assert evs[0]["competidor"] == "CHUNG"
+    assert evs[0]["puntos"] == 3
+    assert evs[0]["tecnica"] == "Patada a la cabeza"
+
+    # Punto real +2 HONG
+    for idx in range(2):
+        assert sb.update(3, 2, video_ts=20.0 + idx * 0.2) == []
+    evs_h = sb.update(3, 2, video_ts=20.4)
+    assert len(evs_h) == 1
+    assert evs_h[0]["competidor"] == "HONG"
+    assert evs_h[0]["puntos"] == 2
+    assert evs_h[0]["tecnica"] == "Patada al peto"
+
+    # Parpadeo OCR hacia abajo (3-2 -> 2-2 -> 3-2) NO debe re-emitir puntos duplicados
+    for idx in range(3):
+        assert sb.update(2, 2, video_ts=25.0 + idx * 0.2) == []
+    for idx in range(3):
+        assert sb.update(3, 2, video_ts=26.0 + idx * 0.2) == []
+
+    # Salto OCR imposible (3-2 -> 41-2) debe ignorarse por completo
+    for idx in range(3):
+        assert sb.update(41, 2, video_ts=28.0 + idx * 0.2) == []
+
+    # Reinicio de round 3-2 -> 0-0 no emite puntos falsos y reinicia high_water_score
+    for idx in range(3):
+        assert sb.update(0, 0, video_ts=130.0 + idx * 0.2) == []
+    assert sb.confirmed_score == (0, 0)
+    assert sb.high_water_score == (0, 0)
+
+
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
     test_body_and_head_kick_rules_and_cooldown()
     test_session_helpers_and_engine_reset()
+    test_scoreboard_locator_and_event_engine()
     print("[OK] Todas las pruebas de vision-worker pasaron correctamente.")
