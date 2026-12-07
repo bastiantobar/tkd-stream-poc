@@ -1,0 +1,12 @@
+# Python
+**/venv/
+**/__pycache__/
+**/*.pt
+
+# Java / Maven
+**/target/
+
+# Angular / Node
+**/node_modules/
+**/dist/
+**/.angular/

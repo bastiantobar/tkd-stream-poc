@@ -1,0 +1,67 @@
+package com.tkd.poc.controller;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@WebMvcTest(EventController.class)
+class EventControllerTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Test
+    void postEventoRetornaContratoExacto() throws Exception {
+        String payload = """
+                {
+                  "timestampVideo": 14.52,
+                  "competidor": "CHUNG",
+                  "tecnica": "Patada a la cabeza",
+                  "puntos": 3,
+                  "explicacion": "Impacto válido al casco (+3 pts). Requiere contacto limpio sin agarrar."
+                }
+                """;
+
+        mockMvc.perform(post("/api/eventos")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.timestampVideo").value(14.52))
+                .andExpect(jsonPath("$.competidor").value("CHUNG"))
+                .andExpect(jsonPath("$.tecnica").value("Patada a la cabeza"))
+                .andExpect(jsonPath("$.puntos").value(3));
+    }
+
+    @Test
+    void postEventoTestDisparaEventoSimulado() throws Exception {
+        mockMvc.perform(post("/api/eventos/test"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.competidor").exists())
+                .andExpect(jsonPath("$.tecnica").exists())
+                .andExpect(jsonPath("$.puntos").exists())
+                .andExpect(jsonPath("$.explicacion").exists());
+    }
+
+    @Test
+    void getHealthRetornaUp() throws Exception {
+        mockMvc.perform(get("/api/eventos/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UP"));
+    }
+
+    @Test
+    void getStreamIniciaAsyncSse() throws Exception {
+        mockMvc.perform(get("/api/eventos/stream")
+                        .accept(MediaType.TEXT_EVENT_STREAM))
+                .andExpect(request().asyncStarted())
+                .andExpect(status().isOk());
+    }
+}

@@ -1,0 +1,198 @@
+<div class="broadcast-shell">
+  <!-- Barra superior de control de transmisión -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">WT</div>
+      <div class="brand-text">
+        <h1>TKD STREAM HUD</h1>
+        <span>TAEKWONDO LIVE EXPLAINER · POC</span>
+      </div>
+    </div>
+
+    <form class="url-controls" (ngSubmit)="loadBroadcast()">
+      <input
+        type="text"
+        name="videoInput"
+        [(ngModel)]="videoInput"
+        placeholder="Pega una URL o ID de YouTube (ej. https://www.youtube.com/watch?v=...)"
+        autocomplete="off"
+      />
+      <button type="submit" class="btn-primary">Cargar Transmisión</button>
+    </form>
+
+    <div class="status-actions">
+      <button
+        type="button"
+        class="btn-mode"
+        [class.mode-live]="liveTestMode()"
+        (click)="toggleSyncMode()"
+        title="Alternar entre sincronización con el tiempo del video (VOD) y disparo inmediato (Live/Test)"
+      >
+        {{ liveTestMode() ? 'Modo: Live / Inmediato' : 'Modo: Sync VOD' }}
+      </button>
+
+      <button type="button" class="btn-sim" (click)="simulateEvent()">
+        Simular Evento
+      </button>
+
+      <div
+        class="sse-pill"
+        [class.sse-ok]="sseStatus() === 'connected'"
+        [class.sse-warn]="sseStatus() === 'connecting'"
+        [class.sse-err]="sseStatus() === 'error'"
+      >
+        <span class="dot"></span>
+        <span>
+          @switch (sseStatus()) {
+            @case ('connected') { SSE ACTIVO }
+            @case ('connecting') { CONECTANDO... }
+            @default { RECONECTANDO }
+          }
+        </span>
+      </div>
+    </div>
+  </header>
+
+  @if (inputError()) {
+    <div class="error-banner">{{ inputError() }}</div>
+  }
+
+  <!-- Cuerpo principal: Reproductor + HUD Overlay | Historial lateral -->
+  <main class="broadcast-grid">
+    <section class="stage-column">
+      <!-- Marcador deportivo superior -->
+      <div class="scoreboard-bar">
+        <div class="competitor-score chung-side">
+          <span class="side-tag">CHUNG · AZUL</span>
+          <strong class="score-value">{{ chungScore() }}</strong>
+        </div>
+
+        <div class="match-clock">
+          <span class="clock-label">TIEMPO VIDEO</span>
+          <strong class="clock-value">{{ formatSeconds(currentTime()) }}</strong>
+          @if (pendingQueue().length > 0) {
+            <span class="queue-pill">
+              {{ pendingQueue().length }} en cola sync
+            </span>
+          }
+        </div>
+
+        <div class="competitor-score hong-side">
+          <strong class="score-value">{{ hongScore() }}</strong>
+          <span class="side-tag">HONG · ROJO</span>
+        </div>
+      </div>
+
+      <!-- Contenedor relativo del reproductor YouTube + capa HUD superpuesta -->
+      <div class="player-stage">
+        <div #ytPlayerContainer class="yt-player-host"></div>
+
+        @if (!currentVideoId()) {
+          <div class="player-placeholder">
+            <div class="placeholder-inner">
+              <div class="placeholder-kicker">WORLD TAEKWONDO BROADCAST OVERLAY</div>
+              <h2>Pega un combate de YouTube arriba para comenzar</h2>
+              <p>
+                El HUD explicará cada patada detectada en tiempo real sobre el reproductor.
+                También puedes pulsar <strong>Simular Evento</strong> o enviar un
+                <code>POST /api/eventos/test</code> para probar la tarjeta HUD al instante.
+              </p>
+            </div>
+          </div>
+        }
+
+        <!-- Capa HUD: position: absolute; pointer-events: none; -->
+        <div class="hud-overlay">
+          <div class="hud-top-badge">
+            <span class="live-chip">AI POSE HUD</span>
+            @if (currentVideoId()) {
+              <span class="time-chip">{{ formatSeconds(currentTime()) }}</span>
+            }
+          </div>
+
+          @for (ev of activeHudEvent() ? [activeHudEvent()!] : []; track hudRenderKey()) {
+            <div
+              class="hud-card"
+              [class.hud-chung]="ev.competidor === 'CHUNG'"
+              [class.hud-hong]="ev.competidor === 'HONG'"
+              [class.hud-fading]="hudFadingOut()"
+            >
+              <div class="hud-accent"></div>
+
+              <div class="hud-content">
+                <div class="hud-header-row">
+                  <span class="hud-competitor-pill">
+                    {{ ev.competidor === 'CHUNG' ? 'CHUNG · AZUL' : 'HONG · ROJO' }}
+                  </span>
+                  @if (ev.timestampVideo > 0) {
+                    <span class="hud-ts">t={{ formatSeconds(ev.timestampVideo) }}</span>
+                  }
+                </div>
+
+                <div class="hud-main-row">
+                  <div class="hud-technique-name">{{ ev.tecnica }}</div>
+                  <div class="hud-points-badge">+{{ ev.puntos }} PTS</div>
+                </div>
+
+                <p class="hud-explanation">{{ ev.explicacion }}</p>
+
+                <div class="hud-timer-track">
+                  <div class="hud-timer-fill"></div>
+                </div>
+              </div>
+            </div>
+          }
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel lateral: Historial de acciones detectadas -->
+    <aside class="history-panel">
+      <div class="history-header">
+        <div>
+          <h2>Acciones Detectadas</h2>
+          <span class="history-subtitle">Historial en tiempo real</span>
+        </div>
+        @if (history().length > 0) {
+          <button type="button" class="btn-ghost" (click)="clearHistory()">
+            Limpiar
+          </button>
+        }
+      </div>
+
+      @if (pendingQueue().length > 0) {
+        <div class="pending-box">
+          <strong>Cola sincronizada ({{ pendingQueue().length }}):</strong>
+          próximo evento en <code>{{ formatSeconds(pendingQueue()[0].timestampVideo) }}</code>
+        </div>
+      }
+
+      <div class="history-list">
+        @if (history().length === 0) {
+          <div class="history-empty">
+            <p>Esperando técnicas desde el <code>event-broker</code>...</p>
+            <span>Usa el worker de Python o el botón <strong>Simular Evento</strong>.</span>
+          </div>
+        } @else {
+          @for (item of history(); track item.id) {
+            <article
+              class="history-item"
+              [class.item-chung]="item.competidor === 'CHUNG'"
+              [class.item-hong]="item.competidor === 'HONG'"
+            >
+              <div class="item-top">
+                <span class="item-comp">{{ item.competidor }}</span>
+                <span class="item-meta">
+                  {{ item.timestampVideo > 0 ? formatSeconds(item.timestampVideo) : item.recibidoEn }}
+                </span>
+                <span class="item-pts">+{{ item.puntos }}</span>
+              </div>
+              <div class="item-tech">{{ item.tecnica }}</div>
+              <p class="item-exp">{{ item.explicacion }}</p>
+            </article>
+          }
+        }
+      </div>
+    </aside>
+  </main>
+</div>

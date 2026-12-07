@@ -1,0 +1,832 @@
+#!/usr/bin/env python3
+"""
+tkd-stream-poc | Fase 1: Worker de Visión Artificial (Taekwondo WT)
+Detecta técnicas básicas (patada al peto y patada a la cabeza) en videos o
+transmisiones de YouTube usando YOLOv8-Pose, clasifica competidores CHUNG/HONG
+por color de peto en espacio HSV y emite eventos JSON al event-broker.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+import cv2
+import numpy as np
+import requests
+import yt_dlp
+from ultralytics import YOLO
+
+# Índices COCO Pose (17 keypoints)
+KP_LEFT_SHOULDER = 5
+KP_RIGHT_SHOULDER = 6
+KP_LEFT_HIP = 11
+KP_RIGHT_HIP = 12
+KP_LEFT_KNEE = 13
+KP_RIGHT_KNEE = 14
+KP_LEFT_ANKLE = 15
+KP_RIGHT_ANKLE = 16
+
+# Reglas de detección (frames consecutivos mínimos)
+MIN_FRAMES_HEAD_KICK = 3      # DOLYO_HEAD (+3 pts)
+MIN_FRAMES_BODY_KICK = 4      # BANDAL_CHAGUI (+2 pts)
+DEFAULT_COOLDOWN_SEC = 1.5
+DEFAULT_ENDPOINT = "http://localhost:8080/api/eventos"
+DEFAULT_MODEL = "yolov8n-pose.pt"
+
+# Definición de técnicas WT y mensajes para espectadores principiantes
+TECHNIQUES = {
+    "BANDAL_CHAGUI": {
+        "tecnica": "Patada al peto",
+        "puntos": 2,
+        "explicacion": (
+            "Impacto válido al peto (+2 pts). Golpe limpio con el pie "
+            "sobre la zona puntuable del torso."
+        ),
+    },
+    "DOLYO_HEAD": {
+        "tecnica": "Patada a la cabeza",
+        "puntos": 3,
+        "explicacion": (
+            "Impacto válido al casco (+3 pts). Requiere contacto limpio sin agarrar."
+        ),
+    },
+}
+
+
+@dataclass
+class CompetitorCandidate:
+    bbox: Tuple[float, float, float, float]  # (x1, y1, x2, y2)
+    area: float
+    keypoints: np.ndarray  # shape (17, 3) -> [x, y, conf]
+    blue_ratio: float = 0.0
+    red_ratio: float = 0.0
+    dark_pants_ratio: float = 0.0
+    label: str = "UNKNOWN"
+
+
+@dataclass
+class CompetitorTrackerState:
+    head_kick_frames: int = 0
+    body_kick_frames: int = 0
+    last_event_ts: float = -999.0
+    last_banner_text: str = ""
+    last_banner_until: float = 0.0
+
+
+def parse_start_seconds(url: str, override: Optional[float] = None) -> float:
+    """Extrae el segundo inicial desde ?t=7508s / ?t=2h5m8s / ?start=120 o usa --start."""
+    if override is not None and override >= 0:
+        return float(override)
+
+    try:
+        qs = parse_qs(urlparse(url).query)
+        raw = (qs.get("t") or qs.get("start") or [None])[0]
+        if not raw:
+            return 0.0
+        raw = raw.strip().lower()
+        if raw.isdigit():
+            return float(raw)
+        if raw.endswith("s") and raw[:-1].isdigit():
+            return float(raw[:-1])
+        match = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?", raw)
+        if match and any(match.groups()):
+            h = int(match.group(1) or 0)
+            m = int(match.group(2) or 0)
+            s = int(match.group(3) or 0)
+            return float(h * 3600 + m * 60 + s)
+    except Exception:
+        return 0.0
+    return 0.0
+
+
+def extract_stream_url(url_or_path: str) -> Tuple[str, bool]:
+    """
+    Extrae la URL directa del stream (máximo 720p) usando yt-dlp sin descargar
+    el video completo. Si se pasa una ruta local existente, la devuelve directa.
+    Retorna (stream_url, is_live).
+    """
+    if os.path.exists(url_or_path):
+        return url_or_path, False
+
+    ydl_opts = {
+        "format": (
+            "best[height<=720][vcodec!=none][acodec!=none][ext=mp4]/"
+            "best[height<=720][vcodec!=none][protocol^=http]/"
+            "bestvideo[height<=720][ext=mp4]/"
+            "best[height<=720]/best"
+        ),
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url_or_path, download=False)
+        if not info:
+            raise RuntimeError("No se pudo obtener información del video con yt-dlp.")
+
+        is_live = bool(info.get("is_live", False))
+        stream_url = info.get("url")
+        if not stream_url and "formats" in info:
+            candidates = [
+                f
+                for f in info["formats"]
+                if f.get("url")
+                and f.get("vcodec") != "none"
+                and (f.get("height") or 0) <= 720
+            ]
+            if candidates:
+                candidates.sort(key=lambda f: f.get("height") or 0, reverse=True)
+                stream_url = candidates[0]["url"]
+
+        if not stream_url:
+            raise RuntimeError("yt-dlp no devolvió una URL directa reproducible.")
+
+        return stream_url, is_live
+
+
+def get_valid_point(keypoints: np.ndarray, idx: int, kp_conf: float) -> Optional[Tuple[float, float]]:
+    """Devuelve (x, y) si el keypoint supera el umbral de confianza y es válido."""
+    if keypoints is None or idx >= len(keypoints):
+        return None
+    x, y, conf = float(keypoints[idx][0]), float(keypoints[idx][1]), float(keypoints[idx][2])
+    if conf >= kp_conf and (x > 1.0 or y > 1.0):
+        return (x, y)
+    return None
+
+
+def compute_dark_pants_ratio(
+    frame: np.ndarray,
+    bbox: Tuple[float, float, float, float],
+) -> float:
+    """
+    Calcula la proporción de píxeles oscuros en las piernas (mitad inferior del box).
+    Permite distinguir al árbitro (pantalón azul marino/negro) de los competidores
+    con dobok blanco.
+    """
+    h_img, w_img = frame.shape[:2]
+    bx1, by1, bx2, by2 = bbox
+    bw = bx2 - bx1
+    bh = by2 - by1
+    px1 = int(max(0, bx1 + bw * 0.18))
+    px2 = int(min(w_img, bx2 - bw * 0.18))
+    py1 = int(max(0, by1 + bh * 0.52))
+    py2 = int(min(h_img, by2 - bh * 0.05))
+    if px2 <= px1 + 2 or py2 <= py1 + 2:
+        return 0.0
+    roi = frame[py1:py2, px1:px2]
+    if roi.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mask_dark = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([179, 255, 75]))
+    return float(np.count_nonzero(mask_dark)) / float(hsv.shape[0] * hsv.shape[1])
+
+
+def compute_torso_hsv_scores(
+    frame: np.ndarray,
+    bbox: Tuple[float, float, float, float],
+    keypoints: np.ndarray,
+    kp_conf: float = 0.30,
+) -> Tuple[float, float]:
+    """
+    Calcula la proporción de píxeles azules (CHUNG) y rojos (HONG) en la región
+    del torso (hombros-caderas) y casco en espacio HSV de alta saturación para
+    evitar contaminación por camisa celeste del árbitro o tatami azul claro.
+    """
+    h_img, w_img = frame.shape[:2]
+    torso_pts = [
+        pt
+        for idx in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER, KP_LEFT_HIP, KP_RIGHT_HIP)
+        if (pt := get_valid_point(keypoints, idx, kp_conf)) is not None
+    ]
+
+    bx1, by1, bx2, by2 = bbox
+    bw = bx2 - bx1
+    bh = by2 - by1
+
+    if len(torso_pts) >= 2:
+        xs = [p[0] for p in torso_pts]
+        ys = [p[1] for p in torso_pts]
+        pad_x = max(4.0, (max(xs) - min(xs)) * 0.08)
+        x1 = int(max(0, min(xs) - pad_x))
+        x2 = int(min(w_img, max(xs) + pad_x))
+        # Incluir parte superior (casco/hombros) hasta la cadera
+        y1 = int(max(0, min(by1, min(ys))))
+        y2 = int(min(h_img, max(ys)))
+    else:
+        x1 = int(max(0, bx1 + bw * 0.20))
+        x2 = int(min(w_img, bx2 - bw * 0.20))
+        y1 = int(max(0, by1))
+        y2 = int(min(h_img, by1 + bh * 0.55))
+
+    if x2 <= x1 + 2 or y2 <= y1 + 2:
+        return 0.0, 0.0
+
+    roi = frame[y1:y2, x1:x2]
+    if roi.size == 0:
+        return 0.0, 0.0
+
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    total_pixels = float(hsv.shape[0] * hsv.shape[1])
+
+    # Azul rey CHUNG (peto + casco saturado; excluye camisa celeste y tatami cian)
+    mask_blue = cv2.inRange(hsv, np.array([102, 115, 35]), np.array([135, 255, 225]))
+
+    # Rojo HONG (peto + casco saturado)
+    mask_red_low = cv2.inRange(hsv, np.array([0, 115, 45]), np.array([11, 255, 255]))
+    mask_red_high = cv2.inRange(hsv, np.array([166, 115, 45]), np.array([179, 255, 255]))
+    mask_red = cv2.bitwise_or(mask_red_low, mask_red_high)
+
+    blue_ratio = float(np.count_nonzero(mask_blue)) / total_pixels
+    red_ratio = float(np.count_nonzero(mask_red)) / total_pixels
+    return blue_ratio, red_ratio
+
+
+def select_and_classify_competitors(
+    frame: np.ndarray,
+    boxes_xyxy: np.ndarray,
+    keypoints_data: np.ndarray,
+    kp_conf: float = 0.30,
+) -> List[CompetitorCandidate]:
+    """
+    Filtra las detecciones para quedarse con los 2 competidores más grandes
+    ubicados en la zona central del tatami (excluyendo al árbitro con pantalón
+    oscuro y al público) y los clasifica como CHUNG (Azul) o HONG (Rojo) en HSV.
+    """
+    h_img, w_img = frame.shape[:2]
+    frame_area = float(h_img * w_img)
+
+    central_candidates: List[CompetitorCandidate] = []
+    fallback_candidates: List[CompetitorCandidate] = []
+
+    for i in range(len(boxes_xyxy)):
+        x1, y1, x2, y2 = [float(v) for v in boxes_xyxy[i]]
+        bw = max(0.0, x2 - x1)
+        bh = max(0.0, y2 - y1)
+        area = bw * bh
+        if area < frame_area * 0.008:
+            continue
+
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+        kps = keypoints_data[i]
+        cand = CompetitorCandidate(bbox=(x1, y1, x2, y2), area=area, keypoints=kps)
+        cand.blue_ratio, cand.red_ratio = compute_torso_hsv_scores(
+            frame, cand.bbox, cand.keypoints, kp_conf
+        )
+        cand.dark_pants_ratio = compute_dark_pants_ratio(frame, cand.bbox)
+
+        # Zona central del tatami (evita gradas superiores/inferiores y bordes laterales)
+        in_center_x = (0.12 * w_img) <= cx <= (0.88 * w_img)
+        in_center_y = (0.15 * h_img) <= cy <= (0.92 * h_img)
+        if in_center_x and in_center_y:
+            central_candidates.append(cand)
+        else:
+            fallback_candidates.append(cand)
+
+    # Si hay más de 2 personas en el centro (p. ej. 2 competidores + árbitro),
+    # filtrar primero al árbitro (pantalón oscuro > 30% y sin peto rojo/azul dominante)
+    if len(central_candidates) > 2:
+        non_ref = [
+            c
+            for c in central_candidates
+            if not (c.dark_pants_ratio > 0.30 and max(c.blue_ratio, c.red_ratio) < 0.18)
+        ]
+        if len(non_ref) >= 2:
+            central_candidates = non_ref
+
+    central_candidates.sort(key=lambda c: c.area, reverse=True)
+    selected = central_candidates[:2]
+
+    # Si no se hallaron 2 en la zona estricta, completar con los mayores del resto
+    if len(selected) < 2 and fallback_candidates:
+        fallback_candidates.sort(key=lambda c: c.area, reverse=True)
+        selected.extend(fallback_candidates[: 2 - len(selected)])
+
+    for cand in selected:
+        cand.label = "CHUNG" if cand.blue_ratio >= cand.red_ratio else "HONG"
+
+    # Si hay 2 competidores y ambos cayeron en el mismo color, desempatar por dominancia relativa
+    if len(selected) == 2 and selected[0].label == selected[1].label:
+        c0, c1 = selected[0], selected[1]
+        score0 = c0.blue_ratio - c0.red_ratio
+        score1 = c1.blue_ratio - c1.red_ratio
+        if score0 >= score1:
+            c0.label = "CHUNG"
+            c1.label = "HONG"
+        else:
+            c0.label = "HONG"
+            c1.label = "CHUNG"
+
+    return selected
+
+
+def evaluate_kick_geometry(
+    keypoints: np.ndarray,
+    kp_conf: float = 0.30,
+) -> Tuple[bool, bool]:
+    """
+    Evalúa reglas geométricas COCO sobre un competidor:
+    - head_kick (DOLYO_HEAD): tobillo (15 o 16) por encima del hombro (5 o 6) -> y_ankle < y_shoulder
+    - body_kick (BANDAL_CHAGUI):
+      1) Regla principal: tobillo (15 o 16) por encima de la cadera (11 o 12) -> y_ankle < y_hip
+      2) Refuerzo para cámaras de plano abierto: rodilla (13 o 14) elevada a la altura de la
+         cadera con clara separación asimétrica entre ambas rodillas/tobillos (cámara de patada).
+    Retorna (is_head_kick_frame, is_body_kick_frame).
+    """
+    shoulders = [
+        pt[1]
+        for idx in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER)
+        if (pt := get_valid_point(keypoints, idx, kp_conf)) is not None
+    ]
+    hips = [
+        pt[1]
+        for idx in (KP_LEFT_HIP, KP_RIGHT_HIP)
+        if (pt := get_valid_point(keypoints, idx, kp_conf)) is not None
+    ]
+    knees = [
+        pt[1]
+        for idx in (KP_LEFT_KNEE, KP_RIGHT_KNEE)
+        if (pt := get_valid_point(keypoints, idx, kp_conf)) is not None
+    ]
+    ankles = [
+        pt[1]
+        for idx in (KP_LEFT_ANKLE, KP_RIGHT_ANKLE)
+        if (pt := get_valid_point(keypoints, idx, kp_conf)) is not None
+    ]
+
+    if not ankles and not knees:
+        return False, False
+
+    min_ankle_y = min(ankles) if ankles else 99999.0
+    shoulder_ref_y = float(np.mean(shoulders)) if shoulders else None
+    hip_ref_y = float(np.mean(hips)) if hips else None
+
+    is_head = False
+    if shoulder_ref_y is not None and ankles:
+        if min_ankle_y < shoulder_ref_y:
+            is_head = True
+        elif hip_ref_y is not None and len(knees) >= 1:
+            torso_h = max(20.0, hip_ref_y - shoulder_ref_y)
+            # Refuerzo de patada alta en plano abierto: tobillo sobre cadera y rodilla muy alta
+            if min_ankle_y < hip_ref_y and min(knees) <= (hip_ref_y + 0.10 * torso_h):
+                is_head = True
+
+    is_body = False
+    if hip_ref_y is not None:
+        if ankles and min_ankle_y < hip_ref_y:
+            is_body = True
+        elif len(knees) == 2 and len(ankles) == 2 and shoulder_ref_y is not None:
+            torso_h = max(15.0, hip_ref_y - shoulder_ref_y)
+            dk = (min(knees) - hip_ref_y) / torso_h
+            da = (min(ankles) - hip_ref_y) / torso_h
+            ans = abs(ankles[0] - ankles[1]) / torso_h
+            # Patada al peto en plano abierto: rodilla elevada hacia cadera + pie
+            # claramente despegado del suelo respecto a la pierna de apoyo
+            if dk <= 0.48 and da <= 1.18 and ans >= 0.30:
+                is_body = True
+
+    return is_head, is_body
+
+
+class TechniqueDetectorEngine:
+    """
+    Mantiene contadores de frames consecutivos y cooldown por competidor
+    para detectar BANDAL_CHAGUI y DOLYO_HEAD sin disparar duplicados.
+    """
+
+    def __init__(
+        self,
+        cooldown_sec: float = DEFAULT_COOLDOWN_SEC,
+        kp_conf: float = 0.30,
+        min_head_frames: int = MIN_FRAMES_HEAD_KICK,
+        min_body_frames: int = MIN_FRAMES_BODY_KICK,
+    ):
+        self.cooldown_sec = cooldown_sec
+        self.kp_conf = kp_conf
+        self.min_head_frames = min_head_frames
+        self.min_body_frames = min_body_frames
+        self.states: Dict[str, CompetitorTrackerState] = {
+            "CHUNG": CompetitorTrackerState(),
+            "HONG": CompetitorTrackerState(),
+        }
+
+    def update(
+        self,
+        competitor: str,
+        keypoints: np.ndarray,
+        video_ts: float,
+    ) -> Optional[Dict[str, object]]:
+        if competitor not in self.states:
+            return None
+
+        state = self.states[competitor]
+
+        # Durante el cooldown por competidor no acumulamos frames de la patada anterior
+        if (video_ts - state.last_event_ts) < self.cooldown_sec:
+            state.head_kick_frames = 0
+            state.body_kick_frames = 0
+            return None
+
+        is_head, is_body = evaluate_kick_geometry(keypoints, self.kp_conf)
+
+        if is_head:
+            state.head_kick_frames += 1
+        else:
+            state.head_kick_frames = 0
+
+        if is_body:
+            state.body_kick_frames += 1
+        else:
+            state.body_kick_frames = 0
+
+        detected_code: Optional[str] = None
+        if state.head_kick_frames >= self.min_head_frames:
+            detected_code = "DOLYO_HEAD"
+        elif state.body_kick_frames >= self.min_body_frames:
+            detected_code = "BANDAL_CHAGUI"
+
+        if not detected_code:
+            return None
+
+        # Registrar evento y reiniciar contadores para evitar disparos duplicados
+        state.last_event_ts = video_ts
+        state.head_kick_frames = 0
+        state.body_kick_frames = 0
+
+        tech_meta = TECHNIQUES[detected_code]
+        state.last_banner_text = f"{competitor}: {tech_meta['tecnica']} (+{tech_meta['puntos']})"
+        state.last_banner_until = time.monotonic() + 2.5
+
+        return {
+            "timestampVideo": round(float(video_ts), 2),
+            "competidor": competitor,
+            "tecnica": tech_meta["tecnica"],
+            "puntos": tech_meta["puntos"],
+            "explicacion": tech_meta["explicacion"],
+        }
+
+
+def send_event_async(endpoint: str, payload: Dict[str, object]) -> None:
+    """Envía el evento JSON por HTTP POST en segundo plano para no bloquear el video."""
+
+    def _post() -> None:
+        try:
+            resp = requests.post(endpoint, json=payload, timeout=2.5)
+            status = resp.status_code
+            print(
+                f"[EVENTO -> {status}] {json.dumps(payload, ensure_ascii=False)}",
+                flush=True,
+            )
+        except requests.RequestException as exc:
+            print(
+                f"[WARN] No se pudo enviar evento a {endpoint}: {exc} | "
+                f"Payload: {json.dumps(payload, ensure_ascii=False)}",
+                flush=True,
+            )
+
+    threading.Thread(target=_post, daemon=True).start()
+
+
+def draw_debug_overlay(
+    frame: np.ndarray,
+    competitors: List[CompetitorCandidate],
+    engine: TechniqueDetectorEngine,
+    video_ts: float,
+    kp_conf: float,
+) -> np.ndarray:
+    """Dibuja cajas CHUNG/HONG, keypoints clave y estado de detección sobre el frame."""
+    annotated = frame.copy()
+    now_mono = time.monotonic()
+
+    for comp in competitors:
+        x1, y1, x2, y2 = [int(v) for v in comp.bbox]
+        color = (255, 110, 30) if comp.label == "CHUNG" else (45, 55, 240)
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+
+        state = engine.states.get(comp.label)
+        counters = (
+            f" H:{state.head_kick_frames}/{MIN_FRAMES_HEAD_KICK} "
+            f"B:{state.body_kick_frames}/{MIN_FRAMES_BODY_KICK}"
+            if state
+            else ""
+        )
+        tag = f"{comp.label} (B:{comp.blue_ratio:.2f} R:{comp.red_ratio:.2f}){counters}"
+        cv2.putText(
+            annotated,
+            tag,
+            (x1, max(24, y1 - 10)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+
+        # Resaltar hombros, caderas y tobillos
+        for idx, pt_color in (
+            (KP_LEFT_SHOULDER, (0, 255, 255)),
+            (KP_RIGHT_SHOULDER, (0, 255, 255)),
+            (KP_LEFT_HIP, (0, 220, 120)),
+            (KP_RIGHT_HIP, (0, 220, 120)),
+            (KP_LEFT_ANKLE, (255, 255, 255)),
+            (KP_RIGHT_ANKLE, (255, 255, 255)),
+        ):
+            pt = get_valid_point(comp.keypoints, idx, kp_conf)
+            if pt is not None:
+                cv2.circle(annotated, (int(pt[0]), int(pt[1])), 5, pt_color, -1)
+
+    # Banner superior con tiempo de video y alertas recientes
+    cv2.rectangle(annotated, (0, 0), (annotated.shape[1], 36), (15, 18, 28), -1)
+    cv2.putText(
+        annotated,
+        f"TKD Vision Worker | t={video_ts:.2f}s | Presiona 'q' para salir",
+        (12, 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (235, 240, 255),
+        1,
+        cv2.LINE_AA,
+    )
+
+    banner_y = 66
+    for label, state in engine.states.items():
+        if state.last_banner_text and now_mono < state.last_banner_until:
+            bg = (210, 90, 20) if label == "CHUNG" else (35, 45, 215)
+            cv2.rectangle(annotated, (12, banner_y - 24), (480, banner_y + 10), bg, -1)
+            cv2.putText(
+                annotated,
+                state.last_banner_text,
+                (20, banner_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            banner_y += 42
+
+    return annotated
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Worker de visión artificial para detectar técnicas de Taekwondo WT en YouTube."
+    )
+    parser.add_argument(
+        "--url",
+        required=True,
+        help="URL de YouTube (video o directo) o ruta a un archivo de video local.",
+    )
+    parser.add_argument(
+        "--show",
+        action="store_true",
+        help="Muestra la ventana de OpenCV con esqueletos y detecciones en tiempo real.",
+    )
+    parser.add_argument(
+        "--endpoint",
+        default=DEFAULT_ENDPOINT,
+        help=f"URL del event-broker para POST de eventos (default: {DEFAULT_ENDPOINT}).",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Modelo YOLOv8 Pose a utilizar (default: {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--crop-model",
+        default=None,
+        help="Modelo Pose opcional de mayor precisión para el zoom en plano abierto (ej. yolo11s-pose.pt).",
+    )
+    parser.add_argument(
+        "--cooldown",
+        type=float,
+        default=DEFAULT_COOLDOWN_SEC,
+        help=f"Cooldown en segundos por competidor (default: {DEFAULT_COOLDOWN_SEC}).",
+    )
+    parser.add_argument(
+        "--conf",
+        type=float,
+        default=0.35,
+        help="Umbral de confianza para detección de personas en YOLO (default: 0.35).",
+    )
+    parser.add_argument(
+        "--kp-conf",
+        type=float,
+        default=0.28,
+        help="Umbral de confianza mínimo para keypoints COCO (default: 0.28).",
+    )
+    parser.add_argument(
+        "--start",
+        type=float,
+        default=None,
+        help="Segundo inicial del video (si se omite, intenta leer ?t= de la URL de YouTube).",
+    )
+    parser.add_argument(
+        "--skip",
+        type=int,
+        default=0,
+        help="Número de frames a saltar entre inferencias para acelerar en CPU (default: 0).",
+    )
+    parser.add_argument(
+        "--min-body-frames",
+        type=int,
+        default=MIN_FRAMES_BODY_KICK,
+        help=f"Frames consecutivos mínimos para BANDAL_CHAGUI (default: {MIN_FRAMES_BODY_KICK}).",
+    )
+    parser.add_argument(
+        "--min-head-frames",
+        type=int,
+        default=MIN_FRAMES_HEAD_KICK,
+        help=f"Frames consecutivos mínimos para DOLYO_HEAD (default: {MIN_FRAMES_HEAD_KICK}).",
+    )
+    parser.add_argument(
+        "--offset",
+        type=float,
+        default=0.0,
+        help="Desplazamiento en segundos sumado a timestampVideo para calibrar sincronismo (default: 0.0).",
+    )
+    return parser.parse_args()
+
+
+def refine_wide_angle_keypoints(
+    model: YOLO,
+    frame: np.ndarray,
+    competitors: List[CompetitorCandidate],
+    conf: float,
+) -> None:
+    """
+    Si los competidores ocupan poca altura en cámara de plano abierto (<42% de la
+    altura del frame), hace un zoom dinámico sobre su zona conjunta para obtener
+    keypoints de piernas/rodillas/tobillos mucho más precisos.
+    """
+    if not competitors:
+        return
+    h_img, w_img = frame.shape[:2]
+    avg_h = float(np.mean([c.bbox[3] - c.bbox[1] for c in competitors]))
+    if avg_h >= h_img * 0.42:
+        return
+
+    x1 = int(max(0, min(c.bbox[0] for c in competitors) - 70))
+    y1 = int(max(0, min(c.bbox[1] for c in competitors) - 50))
+    x2 = int(min(w_img, max(c.bbox[2] for c in competitors) + 70))
+    y2 = int(min(h_img, max(c.bbox[3] for c in competitors) + 50))
+    if (x2 - x1) < 120 or (y2 - y1) < 120:
+        return
+
+    crop = frame[y1:y2, x1:x2]
+    z_results = model.predict(crop, conf=conf, imgsz=640, verbose=False)
+    if not z_results or z_results[0].boxes is None or z_results[0].keypoints is None:
+        return
+
+    z_boxes = z_results[0].boxes.xyxy.cpu().numpy()
+    z_kps = z_results[0].keypoints.data.cpu().numpy()
+    if len(z_boxes) == 0:
+        return
+
+    # Mapear coordenadas del recorte de vuelta al frame original
+    z_boxes[:, [0, 2]] += x1
+    z_boxes[:, [1, 3]] += y1
+    z_kps[:, :, 0] += x1
+    z_kps[:, :, 1] += y1
+
+    for comp in competitors:
+        cx = (comp.bbox[0] + comp.bbox[2]) * 0.5
+        cy = (comp.bbox[1] + comp.bbox[3]) * 0.5
+        best_idx = -1
+        best_dist = 1e9
+        for j in range(len(z_boxes)):
+            zcx = (z_boxes[j][0] + z_boxes[j][2]) * 0.5
+            zcy = (z_boxes[j][1] + z_boxes[j][3]) * 0.5
+            dist = ((cx - zcx) ** 2 + (cy - zcy) ** 2) ** 0.5
+            if dist < best_dist and dist < (comp.bbox[2] - comp.bbox[0]) * 0.85:
+                best_dist = dist
+                best_idx = j
+        if best_idx >= 0:
+            comp.keypoints = z_kps[best_idx]
+
+
+def main() -> int:
+    args = parse_args()
+    start_sec = parse_start_seconds(args.url, args.start)
+
+    print(f"[INFO] Extrayendo stream <= 720p desde: {args.url}", flush=True)
+    stream_url, is_live = extract_stream_url(args.url)
+    print(f"[INFO] Stream obtenido (live={is_live}). Cargando modelo {args.model}...", flush=True)
+
+    model = YOLO(args.model)
+    crop_model = YOLO(args.crop_model) if args.crop_model else model
+    engine = TechniqueDetectorEngine(
+        cooldown_sec=args.cooldown,
+        kp_conf=args.kp_conf,
+        min_head_frames=args.min_head_frames,
+        min_body_frames=args.min_body_frames,
+    )
+
+    cap = cv2.VideoCapture(stream_url)
+    if not cap.isOpened():
+        print("[ERROR] No se pudo abrir el stream de video con OpenCV.", file=sys.stderr)
+        return 1
+
+    if not is_live and start_sec > 0:
+        print(f"[INFO] Posicionando video en t={start_sec:.2f}s...", flush=True)
+        cap.set(cv2.CAP_PROP_POS_MSEC, start_sec * 1000.0)
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or fps <= 1.0 or fps > 120.0:
+        fps = 30.0
+
+    print(
+        f"[INFO] Procesando video (FPS estimado: {fps:.1f}, inicio={start_sec:.2f}s, skip={args.skip}). "
+        f"Enviando eventos a {args.endpoint}",
+        flush=True,
+    )
+
+    frame_idx = 0
+    processed_idx = 0
+    start_wall = time.monotonic()
+    last_log_wall = start_wall
+
+    try:
+        while True:
+            if args.skip > 0:
+                for _ in range(args.skip):
+                    if not cap.grab():
+                        break
+                    frame_idx += 1
+
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                print("[INFO] Fin del stream de video.", flush=True)
+                break
+
+            frame_idx += 1
+            processed_idx += 1
+            if is_live:
+                video_ts = time.monotonic() - start_wall
+            else:
+                pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
+                if pos_msec and pos_msec > 0:
+                    video_ts = pos_msec / 1000.0
+                else:
+                    video_ts = start_sec + (frame_idx / fps)
+
+            results = model.predict(frame, conf=args.conf, verbose=False)
+            competitors: List[CompetitorCandidate] = []
+
+            if results and len(results) > 0:
+                res = results[0]
+                if res.boxes is not None and res.keypoints is not None and len(res.boxes) > 0:
+                    boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+                    keypoints_data = res.keypoints.data.cpu().numpy()
+                    competitors = select_and_classify_competitors(
+                        frame, boxes_xyxy, keypoints_data, kp_conf=args.kp_conf
+                    )
+                    refine_wide_angle_keypoints(crop_model, frame, competitors, conf=args.conf)
+
+                    for comp in competitors:
+                        event_payload = engine.update(comp.label, comp.keypoints, video_ts)
+                        if event_payload is not None:
+                            if args.offset != 0.0:
+                                event_payload["timestampVideo"] = round(
+                                    max(0.0, float(event_payload["timestampVideo"]) + args.offset), 2
+                                )
+                            send_event_async(args.endpoint, event_payload)
+
+            now_wall = time.monotonic()
+            if (now_wall - last_log_wall) >= 5.0:
+                labels = ",".join(c.label for c in competitors) or "ninguno"
+                eff_fps = processed_idx / max(0.1, now_wall - start_wall)
+                print(
+                    f"[HEARTBEAT] t={video_ts:.1f}s | {eff_fps:.1f} fps | competidores=[{labels}]",
+                    flush=True,
+                )
+                last_log_wall = now_wall
+
+            if args.show:
+                annotated = draw_debug_overlay(frame, competitors, engine, video_ts, args.kp_conf)
+                cv2.imshow("TKD Stream PoC - Vision Worker", annotated)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    print("[INFO] Ventana cerrada por el usuario.", flush=True)
+                    break
+    except KeyboardInterrupt:
+        print("\n[INFO] Detenido por el usuario (Ctrl+C).", flush=True)
+    finally:
+        cap.release()
+        if args.show:
+            cv2.destroyAllWindows()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
