@@ -1568,12 +1568,23 @@ def analyze_video_once(
                     events_sent += 1
 
             # 2) Inferencia YOLOv8-pose:
-            #    - Si el marcador TV está bloqueado, corre ligero cada 6 frames procesados solo para
-            #      enriquecer la explicación biomecánica (>3x tiempo real) sin emitir patadas no puntuadas.
-            #    - Si el video no tiene marcador TV (ej. grabación en gimnasio tras ~30s), activa fallback pose.
-            run_pose = (not scoreboard.ever_locked) or (processed_idx % 6 == 0)
+            #    - Mientras busca marcador TV: YOLO ligero cada 4 frames (480px sin zoom) para
+            #      cruzar intros de transmisión a >3x tiempo real sin quedarse atrás del reproductor.
+            #    - Cuando el marcador TV está bloqueado: YOLO ligero cada 6 frames solo para contexto.
+            #    - Si tras ~25s de combate real (100 muestras con 2 peleadores) no existe marcador TV,
+            #      activa modo completo de solo-pose (640px + zoom) para videos caseros sin gráfico TV.
+            pose_fallback_active = (not scoreboard.available) or (
+                not scoreboard.ever_locked and combat_frames_without_scoreboard >= 100
+            )
+            if pose_fallback_active:
+                run_pose = True
+            elif scoreboard.ever_locked:
+                run_pose = processed_idx % 6 == 0
+            else:
+                run_pose = processed_idx % 4 == 0
+
             if run_pose:
-                pose_imgsz = 480 if scoreboard.ever_locked else imgsz
+                pose_imgsz = imgsz if pose_fallback_active else 480
                 results = model.predict(frame, conf=conf, imgsz=pose_imgsz, device=device, verbose=False)
                 if results and len(results) > 0:
                     res = results[0]
@@ -1584,15 +1595,16 @@ def analyze_video_once(
                             frame, boxes_xyxy, keypoints_data, kp_conf=kp_conf
                         )
                         if not scoreboard.ever_locked and len(competitors) >= 2:
-                            combat_frames_without_scoreboard += 1
-                        if not no_zoom and not scoreboard.ever_locked:
+                            has_blue = any(c.blue_ratio >= 0.12 for c in competitors)
+                            has_red = any(c.red_ratio >= 0.12 for c in competitors)
+                            if has_blue and has_red:
+                                combat_frames_without_scoreboard += 1
+                        if not no_zoom and pose_fallback_active:
                             refine_wide_angle_keypoints(
                                 model, frame, competitors, conf=conf, device=device
                             )
 
-                        allow_pose_emit = (not scoreboard.available) or (
-                            not scoreboard.ever_locked and combat_frames_without_scoreboard >= 450
-                        )
+                        allow_pose_emit = pose_fallback_active
                         for comp in competitors:
                             event_payload = engine.update(comp.label, comp.keypoints, video_ts)
                             if event_payload is not None:
