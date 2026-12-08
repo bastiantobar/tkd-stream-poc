@@ -777,9 +777,9 @@ def read_score_digit(roi_bgr: np.ndarray) -> Optional[int]:
     if h < 8 or w < 8:
         return None
 
-    # Recortar márgenes laterales para evitar bordes inclinados del trapezoide del marcador
-    mx = max(1, int(w * 0.11))
-    my = max(1, int(h * 0.08))
+    # Recortar apenas el borde exterior (5%) para no cortar puntajes de 2 dígitos (ej. 13, 18, 24)
+    mx = max(1, int(w * 0.05))
+    my = max(1, int(h * 0.06))
     crop = roi_bgr[my : max(my + 1, h - my), mx : max(mx + 1, w - mx)]
     if crop.size == 0:
         return None

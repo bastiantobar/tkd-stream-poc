@@ -10,6 +10,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -199,6 +200,18 @@ public class EventController {
                 .sorted(Comparator.comparingDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0))
                 .toList();
         return ResponseEntity.ok(sorted);
+    }
+
+    @DeleteMapping("/cache/{videoId}")
+    public ResponseEntity<Map<String, Object>> limpiarCacheVideo(@PathVariable("videoId") String videoId) {
+        if (videoId == null || videoId.isBlank()) {
+            return ResponseEntity.badRequest().build();
+        }
+        String key = videoId.trim();
+        vodCache.remove(key);
+        analysisWindows.remove(key);
+        log.info("[TKD CACHE] Caché eliminada para videoId={}", key);
+        return ResponseEntity.ok(Map.of("cleared", true, "videoId", key));
     }
 
     @PostMapping("/worker/status")

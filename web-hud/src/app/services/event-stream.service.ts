@@ -114,6 +114,12 @@ export class EventStreamService {
     );
   }
 
+  clearCachedEvents(videoId: string): Observable<{ cleared: boolean; videoId: string }> {
+    return this.http.delete<{ cleared: boolean; videoId: string }>(
+      `${this.brokerBaseUrl}/cache/${encodeURIComponent(videoId)}`
+    );
+  }
+
   listCloudVideos(): Observable<CloudVideoItem[]> {
     return this.http.get<CloudVideoItem[]>(`${this.videoApiBaseUrl}/videos`);
   }

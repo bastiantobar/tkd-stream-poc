@@ -880,3 +880,9 @@
 .mp4-player-host[hidden] {
   display: none !important;
 }
+
+.history-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

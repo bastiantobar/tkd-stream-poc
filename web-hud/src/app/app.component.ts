@@ -347,6 +347,24 @@ export class AppComponent implements OnInit, OnDestroy {
     this.pendingQueue.set([]);
   }
 
+  reanalyzeCurrentVideo(): void {
+    const videoId = this.currentVideoId();
+    if (!videoId) {
+      return;
+    }
+    const startSec = this.safeGetPlayerTime();
+    this.history.set([]);
+    this.pendingQueue.set([]);
+    this.clearHudTimers();
+    this.activeHudEvent.set(null);
+    this.hudFadingOut.set(false);
+
+    this.eventStream.clearCachedEvents(videoId).subscribe({
+      next: () => this.notifyWorkerSession(videoId, startSec, this.activeWorkerUrl() || undefined),
+      error: () => this.notifyWorkerSession(videoId, startSec, this.activeWorkerUrl() || undefined),
+    });
+  }
+
   formatSeconds(seconds: number | null | undefined): string {
     if (seconds === null || seconds === undefined || Number.isNaN(seconds) || seconds < 0) {
       return '00:00.00';

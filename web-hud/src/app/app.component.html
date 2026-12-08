@@ -236,11 +236,23 @@
           <h2>Acciones Detectadas</h2>
           <span class="history-subtitle">Historial en tiempo real</span>
         </div>
-        @if (history().length > 0) {
-          <button type="button" class="btn-ghost" (click)="clearHistory()">
-            Limpiar
-          </button>
-        }
+        <div class="history-actions">
+          @if (currentVideoId()) {
+            <button
+              type="button"
+              class="btn-ghost"
+              (click)="reanalyzeCurrentVideo()"
+              title="Limpiar caché de este video y volver a analizar en Modal desde el segundo actual"
+            >
+              Re-analizar
+            </button>
+          }
+          @if (history().length > 0) {
+            <button type="button" class="btn-ghost" (click)="clearHistory()">
+              Limpiar
+            </button>
+          }
+        </div>
       </div>
 
       @if (pendingQueue().length > 0) {
