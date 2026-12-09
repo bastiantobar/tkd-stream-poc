@@ -453,15 +453,18 @@ class ActionNetInference:
             candidates.append(Path(env_path))
         candidates.extend(
             [
-                Path("/root/models/tkd_action_net.onnx"),
-                Path("/root/models/tkd_action_net.pt"),
                 DEFAULT_MODEL_PATH.with_suffix(".onnx"),
                 DEFAULT_MODEL_PATH,
+                Path("/root/models/tkd_action_net.onnx"),
+                Path("/root/models/tkd_action_net.pt"),
             ]
         )
 
         for cand in candidates:
-            if not cand.is_file():
+            try:
+                if not cand.is_file():
+                    continue
+            except OSError:
                 continue
             if cand.suffix.lower() == ".onnx":
                 try:
