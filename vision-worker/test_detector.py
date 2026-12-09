@@ -327,6 +327,211 @@ def test_action_net_and_spin_disambiguation() -> None:
     )
     assert tech_spin == "Patada con giro a la cabeza", f"Esperado giro a la cabeza, obtenido {tech_spin}"
 
+    # 4) Taxonomía completa WT: Gam-jeom (+1 con alertas 4/5 y 5/5), Puño real vs ambiguo, y combinaciones con falta
+    punch_kin = action_net.KinematicsAnalysis(
+        impact_ts=12.0,
+        impact_frame_idx=5,
+        has_real_spin=False,
+        spin_score=0.05,
+        peak_zone="PUNCH",
+        distinct_kicks=0,
+        valid_frames=8,
+        max_ankle_above_hip=-0.45,
+        max_ankle_above_shoulder=-0.95,
+        max_wrist_ext=0.92,
+    )
+    idle_kin = action_net.KinematicsAnalysis(
+        impact_ts=15.0,
+        impact_frame_idx=5,
+        has_real_spin=False,
+        spin_score=0.02,
+        peak_zone="UNKNOWN",
+        distinct_kicks=0,
+        valid_frames=8,
+        max_ankle_above_hip=-0.50,
+        max_ankle_above_shoulder=-1.00,
+        max_wrist_ext=0.35,
+    )
+    body_kin = action_net.KinematicsAnalysis(
+        impact_ts=20.0,
+        impact_frame_idx=5,
+        has_real_spin=False,
+        spin_score=0.10,
+        peak_zone="BODY",
+        distinct_kicks=1,
+        valid_frames=8,
+        max_ankle_above_hip=0.18,
+        max_ankle_above_shoulder=-0.35,
+        max_wrist_ext=0.40,
+    )
+    head_kin = action_net.KinematicsAnalysis(
+        impact_ts=25.0,
+        impact_frame_idx=5,
+        has_real_spin=False,
+        spin_score=0.10,
+        peak_zone="HEAD",
+        distinct_kicks=1,
+        valid_frames=8,
+        max_ankle_above_hip=0.55,
+        max_ankle_above_shoulder=0.12,
+        max_wrist_ext=0.35,
+    )
+
+    # +1 con Gam-jeom 4/5 y 5/5
+    t_gj4, exp_gj4 = action_net.resolve_technique_classification(
+        delta=1, new_total=5, competitor="CHUNG", kinematics=idle_kin, neural_pred=None,
+        gamjeom_delta=1, opponent_gamjeom_total=4,
+    )
+    assert t_gj4 == "Gam-jeom del rival" and "4/5" in exp_gj4
+    t_gj5, exp_gj5 = action_net.resolve_technique_classification(
+        delta=1, new_total=6, competitor="CHUNG", kinematics=idle_kin, neural_pred=None,
+        gamjeom_delta=1, opponent_gamjeom_total=5,
+    )
+    assert t_gj5 == "Gam-jeom del rival" and "descalificación" in exp_gj5
+
+    # +1 Puño confirmado vs +1 ambiguo sin golpe ni contador Gam-jeom
+    t_punch, _ = action_net.resolve_technique_classification(
+        delta=1, new_total=7, competitor="HONG", kinematics=punch_kin, neural_pred=None,
+    )
+    assert t_punch == "Puño al peto"
+    t_ambig, _ = action_net.resolve_technique_classification(
+        delta=1, new_total=8, competitor="HONG", kinematics=idle_kin, neural_pred=None,
+    )
+    assert t_ambig == "Falta (Gam-jeom) o puño"
+
+    # +2 Doble Gam-jeom y Puño + Gam-jeom
+    t_dgj, _ = action_net.resolve_technique_classification(
+        delta=2, new_total=10, competitor="CHUNG", kinematics=idle_kin, neural_pred=None,
+        gamjeom_delta=2, opponent_gamjeom_total=3,
+    )
+    assert t_dgj == "Doble Gam-jeom del rival"
+    t_pgj, _ = action_net.resolve_technique_classification(
+        delta=2, new_total=11, competitor="CHUNG", kinematics=punch_kin, neural_pred=None,
+        gamjeom_delta=1, opponent_gamjeom_total=2,
+    )
+    assert t_pgj == "Puño + Gam-jeom"
+
+    # +3 Peto + Gam-jeom vs +4 Cabeza + Gam-jeom vs +5 Giro al peto + Gam-jeom
+    t_3gj, _ = action_net.resolve_technique_classification(
+        delta=3, new_total=14, competitor="CHUNG", kinematics=body_kin, neural_pred=None,
+        gamjeom_delta=1, opponent_gamjeom_total=2,
+    )
+    assert t_3gj == "Patada al peto + Gam-jeom"
+    t_4gj, _ = action_net.resolve_technique_classification(
+        delta=4, new_total=18, competitor="CHUNG", kinematics=head_kin, neural_pred=None,
+        gamjeom_delta=1, opponent_gamjeom_total=3,
+    )
+    assert t_4gj == "Cabeza + Gam-jeom"
+    t_5gj, _ = action_net.resolve_technique_classification(
+        delta=5, new_total=23, competitor="CHUNG", kinematics=kin_spin, neural_pred=pred_sh,
+        gamjeom_delta=1, opponent_gamjeom_total=4,
+    )
+    assert t_5gj == "Giro al peto + Gam-jeom"
+
+    # 5) ScoreboardEventEngine no debe reutilizar un Gam-jeom ya consumido en una patada posterior
+    sb_gj = detector.ScoreboardEventEngine(stable_frames=2)
+    sb_gj.update(0, 0, video_ts=1.0)
+    sb_gj.update(0, 0, video_ts=1.2)
+    sb_gj.record_gamjeom(0, 0, video_ts=1.2)
+    sb_gj.record_gamjeom(0, 1, video_ts=5.0)
+    sb_gj.update(1, 0, video_ts=5.2)
+    evs1 = sb_gj.update(1, 0, video_ts=5.4)
+    assert len(evs1) == 1 and evs1[0]["tecnica"] == "Gam-jeom del rival"
+    assert sb_gj.get_event_gamjeom("CHUNG", 5.4) == (1, 1)
+    # 1.5s después CHUNG marca +2 limpio: el Gam-jeom anterior ya fue consumido -> delta_gj debe ser 0
+    sb_gj.update(3, 0, video_ts=6.8)
+    evs2 = sb_gj.update(3, 0, video_ts=7.0)
+    assert len(evs2) == 1 and evs2[0]["tecnica"] == "Patada al peto"
+    assert sb_gj.get_event_gamjeom("CHUNG", 7.0) == (0, 1)
+
+
+def test_referee_gamjeom_signal_detection() -> None:
+    import action_net
+
+    def _make_ref_pose(wrist_y: float, wrist_x: float, elbow_y: float, elbow_x: float) -> np.ndarray:
+        kps = np.zeros((17, 3), dtype=np.float32)
+        # Árbitro de pie centrado en x=500, hombros y=220, caderas y=320 (torso_h=100), pies y=480
+        kps[5] = [480.0, 220.0, 0.95]
+        kps[6] = [520.0, 220.0, 0.95]
+        kps[7] = [470.0, 270.0, 0.95]
+        kps[9] = [465.0, 315.0, 0.95]
+        kps[8] = [elbow_x, elbow_y, 0.95]
+        kps[10] = [wrist_x, wrist_y, 0.95]
+        kps[11] = [485.0, 320.0, 0.95]
+        kps[12] = [515.0, 320.0, 0.95]
+        kps[15] = [485.0, 480.0, 0.95]
+        kps[16] = [515.0, 480.0, 0.95]
+        return kps
+
+    ts = [10.0 + i * 0.25 for i in range(6)]
+    # 1) Árbitro con brazo levantado por encima de la cabeza (señal oficial de Gam-jeom)
+    raised_seq = np.stack([_make_ref_pose(150.0, 535.0, 185.0, 528.0) for _ in range(6)], axis=0)
+    sig_raised = action_net.analyze_referee_gamjeom_signal(raised_seq, ts)
+    assert sig_raised.detected is True and sig_raised.gamjeom_signal is True
+    assert sig_raised.signal_type == "RAISED_ARM"
+
+    # 2) Árbitro con brazos abajo (combate normal / puño): NO debe disparar señal de falta
+    down_seq = np.stack([_make_ref_pose(315.0, 530.0, 270.0, 525.0) for _ in range(6)], axis=0)
+    sig_down = action_net.analyze_referee_gamjeom_signal(down_seq, ts)
+    assert sig_down.detected is True and sig_down.gamjeom_signal is False
+
+    # 3) Sin contador GAM-JEOM en marcador (gamjeom_delta=0), la señal del árbitro confirma Gam-jeom en +1
+    idle_kin = action_net.KinematicsAnalysis(
+        impact_ts=11.0,
+        impact_frame_idx=3,
+        has_real_spin=False,
+        spin_score=0.0,
+        peak_zone="UNKNOWN",
+        distinct_kicks=0,
+        valid_frames=6,
+        max_ankle_above_hip=-0.50,
+        max_ankle_above_shoulder=-1.00,
+        max_wrist_ext=0.30,
+    )
+    tech_ref_only, exp_ref_only = action_net.resolve_technique_classification(
+        delta=1,
+        new_total=4,
+        competitor="CHUNG",
+        kinematics=idle_kin,
+        neural_pred=None,
+        gamjeom_delta=0,
+        referee_signal=sig_raised,
+    )
+    assert tech_ref_only == "Gam-jeom del rival"
+    assert "brazo levantado del árbitro" in exp_ref_only
+
+    # 4) Detección del árbitro central en frame sintético con camisa azul + pantalón oscuro (estilo Chile)
+    frame = np.full((720, 1280, 3), 230, dtype=np.uint8)
+    # HONG izq (rojo + dobok blanco)
+    cv2.rectangle(frame, (260, 240), (360, 400), (20, 30, 235), -1)
+    # CHUNG der (azul + dobok blanco)
+    cv2.rectangle(frame, (760, 240), (860, 400), (220, 60, 20), -1)
+    # ÁRBITRO centro (camisa azul + pantalón negro oscuro)
+    cv2.rectangle(frame, (500, 230), (610, 380), (210, 90, 30), -1)
+    cv2.rectangle(frame, (500, 380), (610, 600), (20, 20, 20), -1)
+
+    boxes = np.array(
+        [
+            [240, 200, 380, 600],
+            [740, 200, 880, 600],
+            [490, 190, 620, 610],
+        ],
+        dtype=np.float32,
+    )
+    kps = np.stack(
+        [
+            _make_keypoints(250, 390, 560, x_center=310.0),
+            _make_keypoints(250, 390, 560, x_center=810.0),
+            _make_ref_pose(150.0, 580.0, 185.0, 565.0),
+        ],
+        axis=0,
+    )
+    comps = detector.select_and_classify_competitors(frame, boxes, kps)
+    assert len(comps) == 2 and {c.label for c in comps} == {"CHUNG", "HONG"}
+    ref = detector.detect_referee_candidate(frame, boxes, kps, comps)
+    assert ref is not None and ref.label == "REFEREE"
+    assert ref.dark_pants_ratio >= 0.25
+
 
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
@@ -335,4 +540,5 @@ if __name__ == "__main__":
     test_scoreboard_locator_and_event_engine()
     test_youtube_cookies_and_live_reconnect()
     test_action_net_and_spin_disambiguation()
+    test_referee_gamjeom_signal_detection()
     print("[OK] Todas las pruebas de vision-worker pasaron correctamente.")

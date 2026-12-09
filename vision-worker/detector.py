@@ -409,12 +409,13 @@ def select_and_classify_competitors(
             fallback_candidates.append(cand)
 
     # Si hay más de 2 personas en el centro (p. ej. 2 competidores + árbitro),
-    # filtrar primero al árbitro (pantalón oscuro > 30% y sin peto rojo/azul dominante)
+    # filtrar primero al árbitro (pantalón oscuro >= 28% incluso si usa camisa celeste/corbata azul;
+    # los atletas siempre visten dobok con pantalón blanco).
     if len(central_candidates) > 2:
         non_ref = [
             c
             for c in central_candidates
-            if not (c.dark_pants_ratio > 0.30 and max(c.blue_ratio, c.red_ratio) < 0.18)
+            if not (c.dark_pants_ratio >= 0.28 and c.red_ratio < 0.22)
         ]
         if len(non_ref) >= 2:
             central_candidates = non_ref
@@ -443,6 +444,79 @@ def select_and_classify_competitors(
             c1.label = "CHUNG"
 
     return selected
+
+
+def detect_referee_candidate(
+    frame: np.ndarray,
+    boxes_xyxy: np.ndarray,
+    keypoints_data: np.ndarray,
+    competitors: List[CompetitorCandidate],
+    kp_conf: float = 0.30,
+) -> Optional[CompetitorCandidate]:
+    """
+    Identifica al árbitro central del tatami (excluyendo a los 2 competidores seleccionados):
+      1) Prioridad 1: pantalón oscuro (>= 25% en zona inferior, uniforme clásico Chile / WT) sin peto rojo.
+      2) Prioridad 2: uniforme blanco WT (Grand Prix / JJ.OO.): persona grande en el tatami sin peto
+         azul ni rojo (max(blue, red) < 0.10) y tamaño comparable a los competidores.
+    """
+    if boxes_xyxy is None or len(boxes_xyxy) == 0:
+        return None
+    h_img, w_img = frame.shape[:2]
+    frame_area = float(h_img * w_img)
+    min_comp_area = min((c.area for c in competitors), default=frame_area * 0.015)
+
+    def _is_same_box(b1: Tuple[float, float, float, float], b2: Tuple[float, float, float, float]) -> bool:
+        ix1 = max(b1[0], b2[0])
+        iy1 = max(b1[1], b2[1])
+        ix2 = min(b1[2], b2[2])
+        iy2 = min(b1[3], b2[3])
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0.0:
+            return False
+        a1 = max(1.0, (b1[2] - b1[0]) * (b1[3] - b1[1]))
+        a2 = max(1.0, (b2[2] - b2[0]) * (b2[3] - b2[1]))
+        return (inter / (a1 + a2 - inter)) >= 0.55
+
+    dark_ref_cands: List[CompetitorCandidate] = []
+    white_ref_cands: List[CompetitorCandidate] = []
+
+    for i in range(len(boxes_xyxy)):
+        box = tuple(float(v) for v in boxes_xyxy[i])
+        x1, y1, x2, y2 = box
+        area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        if area < max(frame_area * 0.008, min_comp_area * 0.30):
+            continue
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+        if not ((0.10 * w_img) <= cx <= (0.90 * w_img) and (0.15 * h_img) <= cy <= (0.92 * h_img)):
+            continue
+        if any(_is_same_box(box, c.bbox) for c in competitors):
+            continue
+
+        kps = keypoints_data[i]
+        b_ratio, r_ratio = compute_torso_hsv_scores(frame, box, kps, kp_conf)
+        dp_ratio = compute_dark_pants_ratio(frame, box)
+        cand = CompetitorCandidate(
+            bbox=box,
+            area=area,
+            keypoints=kps,
+            label="REFEREE",
+            blue_ratio=b_ratio,
+            red_ratio=r_ratio,
+            dark_pants_ratio=dp_ratio,
+        )
+        if dp_ratio >= 0.25 and r_ratio < 0.22:
+            dark_ref_cands.append(cand)
+        elif max(b_ratio, r_ratio) < 0.10 and area >= min_comp_area * 0.45:
+            white_ref_cands.append(cand)
+
+    if dark_ref_cands:
+        dark_ref_cands.sort(key=lambda c: c.area, reverse=True)
+        return dark_ref_cands[0]
+    if white_ref_cands:
+        white_ref_cands.sort(key=lambda c: c.area, reverse=True)
+        return white_ref_cands[0]
+    return None
 
 
 def evaluate_kick_geometry(
@@ -1232,15 +1306,61 @@ def read_score_digit(roi_bgr: np.ndarray, expected_val: Optional[int] = None) ->
     return None
 
 
-def read_gamjeom_counts(frame: np.ndarray) -> Tuple[Optional[int], Optional[int]]:
+def read_gamjeom_counts(
+    frame: np.ndarray,
+    blue_box: Optional[Tuple[int, int, int, int]] = None,
+    red_box: Optional[Tuple[int, int, int, int]] = None,
+) -> Tuple[Optional[int], Optional[int]]:
     """
-    Intenta leer los contadores 'Gam-Jeom X/5' en las esquinas inferiores (izq=CHUNG, der=HONG)
-    de las transmisiones World Taekwondo para distinguir +1 por falta vs +1 por puño.
+    Lee los contadores de penalizaciones (Gam-jeom 0..5) tanto en:
+      1) Marcador Daedo Chile / horizontal grande (GAM-JEOM rojo y azul bajo el marcador arriba-derecha),
+         compatible con tesserocr (Modal/Linux) y ScoreDigitCNN (Windows sin Tesseract).
+      2) Marcador World Taekwondo broadcast ('Gam-Jeom X/5' en las esquinas inferiores).
+    Retorna (chung_gamjeom, hong_gamjeom).
     """
-    if (tesserocr is None and pytesseract is None) or frame is None or frame.size == 0:
+    if frame is None or frame.size == 0:
         return None, None
     h_img, w_img = frame.shape[:2]
     if h_img < 200 or w_img < 320:
+        return None, None
+
+    # 1) Rama Daedo Chile / paneles horizontales grandes (bw, rw >= 40 y separados horizontalmente)
+    if blue_box is not None and red_box is not None:
+        bx, by, bw, bh = blue_box
+        rx, ry, rw, rh = red_box
+        if (
+            bw >= 40
+            and rw >= 40
+            and abs(bx - rx) >= 50
+            and abs(by - ry) <= max(bw, rw) * 0.5
+        ):
+            gj_y1 = min(h_img - 1, max(0, by + int(bw * 1.32)))
+            gj_y2 = min(h_img, by + int(bw * 1.66))
+            if gj_y2 > gj_y1 + 8:
+                if bx > rx:
+                    # Estándar Daedo Chile: HONG (rojo) a la izquierda, CHUNG (azul) a la derecha
+                    red_x1 = max(0, rx - int(rw * 0.40))
+                    red_x2 = max(red_x1 + 1, rx - int(rw * 0.02))
+                    blue_x1 = min(w_img - 1, bx + int(bw * 1.00))
+                    blue_x2 = min(w_img, bx + int(bw * 1.44))
+                else:
+                    # Espejo: CHUNG (azul) a la izquierda, HONG (rojo) a la derecha
+                    blue_x1 = max(0, bx - int(bw * 0.40))
+                    blue_x2 = max(blue_x1 + 1, bx - int(bw * 0.02))
+                    red_x1 = min(w_img - 1, rx + int(rw * 1.00))
+                    red_x2 = min(w_img, rx + int(rw * 1.44))
+
+                chung_roi = frame[gj_y1:gj_y2, blue_x1:blue_x2]
+                hong_roi = frame[gj_y1:gj_y2, red_x1:red_x2]
+                raw_c = read_score_digit(chung_roi) if chung_roi.size > 0 else None
+                raw_h = read_score_digit(hong_roi) if hong_roi.size > 0 else None
+                chung_gj = raw_c if (raw_c is not None and 0 <= raw_c <= 5) else None
+                hong_gj = raw_h if (raw_h is not None and 0 <= raw_h <= 5) else None
+                if chung_gj is not None or hong_gj is not None:
+                    return chung_gj, hong_gj
+
+    # 2) Rama World Taekwondo ('Gam-Jeom X/5' en esquinas inferiores)
+    if tesserocr is None and pytesseract is None:
         return None, None
 
     def _parse_corner(y1: int, y2: int, x1: int, x2: int) -> Optional[int]:
@@ -1270,7 +1390,8 @@ class ScoreboardEventEngine:
     """
     Máquina de estados del marcador oficial: requiere lecturas estables consecutivas,
     mantiene un techo por round (high_water_mark) para evitar duplicados por parpadeos OCR,
-    alinea el timestamp al impacto real visto por YOLO-pose y distingue +1 Puño vs +1 Gam-jeom.
+    alinea el timestamp al impacto real visto por YOLO-pose y rastrea Gam-jeom (0..5)
+    para distinguir todas las formas oficiales de sumar puntos (faltas, puños, patadas, combos).
     """
 
     def __init__(self, stable_frames: int = 3):
@@ -1281,7 +1402,10 @@ class ScoreboardEventEngine:
         self._candidate_count: int = 0
         self._pose_history: Deque[Tuple[float, str, str]] = deque(maxlen=24)
         self._gamjeom_counts: Dict[str, int] = {}
+        self._gamjeom_high_water: Dict[str, int] = {}
         self._gamjeom_increase_ts: Dict[str, float] = {}
+        self._gamjeom_last_delta: Dict[str, int] = {}
+        self._last_event_gamjeom: Dict[str, Tuple[float, int, Optional[int]]] = {}
         self._zero_streak_c: int = 0
         self._zero_streak_h: int = 0
 
@@ -1292,7 +1416,10 @@ class ScoreboardEventEngine:
         self._candidate_count = 0
         self._pose_history.clear()
         self._gamjeom_counts.clear()
+        self._gamjeom_high_water.clear()
         self._gamjeom_increase_ts.clear()
+        self._gamjeom_last_delta.clear()
+        self._last_event_gamjeom.clear()
         self._zero_streak_c = 0
         self._zero_streak_h = 0
 
@@ -1306,14 +1433,39 @@ class ScoreboardEventEngine:
         hong_gj: Optional[int],
         video_ts: float,
     ) -> None:
-        """Registra incrementos de Gam-jeom (0..5) para identificar puntos +1 por falta del rival."""
+        """
+        Registra incrementos de Gam-jeom (0..5) usando techo por round (high-water) para evitar
+        re-disparos por parpadeos OCR y detectar +1 o +2 faltas simultáneas.
+        """
         for label, val in (("CHUNG", chung_gj), ("HONG", hong_gj)):
             if val is None or not (0 <= val <= 5):
                 continue
-            prev = self._gamjeom_counts.get(label)
-            if prev is not None and val == prev + 1:
+            hw = self._gamjeom_high_water.get(label)
+            if hw is None:
+                self._gamjeom_high_water[label] = val
+                self._gamjeom_counts[label] = val
+                continue
+            diff = val - hw
+            if 1 <= diff <= 2:
+                prev_ts = self._gamjeom_increase_ts.get(label, -999.0)
+                if 0.0 <= (float(video_ts) - prev_ts) <= 2.0:
+                    self._gamjeom_last_delta[label] = min(2, self._gamjeom_last_delta.get(label, 0) + diff)
+                else:
+                    self._gamjeom_last_delta[label] = diff
                 self._gamjeom_increase_ts[label] = float(video_ts)
-            self._gamjeom_counts[label] = val
+                self._gamjeom_high_water[label] = val
+                self._gamjeom_counts[label] = val
+
+    def get_event_gamjeom(self, competitor: str, video_ts: float) -> Tuple[int, Optional[int]]:
+        """
+        Devuelve (gamjeom_delta_consumido, total_faltas_rival) asociado al último evento emitido
+        para `competitor` cerca de `video_ts`.
+        """
+        opponent = "HONG" if competitor == "CHUNG" else "CHUNG"
+        entry = self._last_event_gamjeom.get(competitor)
+        if entry is not None and abs(float(video_ts) - entry[0]) <= 1.5:
+            return entry[1], entry[2]
+        return 0, self._gamjeom_high_water.get(opponent)
 
     def update(
         self,
@@ -1367,7 +1519,10 @@ class ScoreboardEventEngine:
             self.confirmed_score = (0, 0)
             self.high_water_score = (0, 0)
             self._gamjeom_counts.clear()
+            self._gamjeom_high_water.clear()
             self._gamjeom_increase_ts.clear()
+            self._gamjeom_last_delta.clear()
+            self._last_event_gamjeom.clear()
             return []
 
         # Ignorar saltos imposibles de OCR (ej. 15 -> 41 por dígito mal leído)
@@ -1415,22 +1570,37 @@ class ScoreboardEventEngine:
         opponent = "HONG" if competitor == "CHUNG" else "CHUNG"
         event_ts = float(video_ts)
 
-        if delta == 1:
-            opp_gj_ts = self._gamjeom_increase_ts.get(opponent, -999.0)
-            if 0.0 <= (video_ts - opp_gj_ts) <= 3.5:
-                tecnica = "Gam-jeom del rival"
-                puntos = 1
-                explicacion = (
-                    f"Penalización (Gam-jeom) a {opponent}: suma +1 punto oficial para {competitor} "
-                    f"(marcador oficial: {new_total})."
-                )
-                return {
-                    "timestampVideo": round(event_ts, 2),
-                    "competidor": competitor,
-                    "tecnica": tecnica,
-                    "puntos": puntos,
-                    "explicacion": explicacion,
-                }
+        opp_gj_ts = self._gamjeom_increase_ts.get(opponent, -999.0)
+        gj_delta = 0
+        gj_total = self._gamjeom_high_water.get(opponent)
+        if 0.0 <= (video_ts - opp_gj_ts) <= 4.0:
+            gj_delta = max(1, int(self._gamjeom_last_delta.get(opponent, 1)))
+            # Consumir el incremento de falta para no atribuirlo dos veces a una patada posterior
+            self._gamjeom_increase_ts[opponent] = -999.0
+            self._gamjeom_last_delta[opponent] = 0
+        self._last_event_gamjeom[competitor] = (float(video_ts), gj_delta, gj_total)
+
+        if delta == 1 and gj_delta >= 1:
+            alert = ""
+            if gj_total is not None and gj_total >= 5:
+                alert = f" ¡5ª falta ({opponent} 5/5): descalificación y round ganado por {competitor}!"
+            elif gj_total == 4:
+                alert = f" ¡Alerta: {opponent} suma 4/5 faltas, una más y pierde el round!"
+            elif gj_total is not None and gj_total >= 1:
+                alert = f" ({opponent} acumula {gj_total}/5 faltas)."
+            tecnica = "Gam-jeom del rival"
+            puntos = 1
+            explicacion = (
+                f"Penalización (Gam-jeom) a {opponent}: suma +1 punto oficial para {competitor} "
+                f"(marcador oficial: {new_total}).{alert}"
+            )
+            return {
+                "timestampVideo": round(event_ts, 2),
+                "competidor": competitor,
+                "tecnica": tecnica,
+                "puntos": puntos,
+                "explicacion": explicacion,
+            }
 
         meta = SCORE_DELTA_TECHNIQUES.get(delta)
         if meta is not None:
@@ -1596,13 +1766,15 @@ class BroadcastScoreboardTracker:
         if force_refresh:
             self._last_full_ocr_ts = video_ts
 
-        # Leer Gam-jeom 0/5 solo bajo demanda (+1 en proceso) o cada 5s para mantener línea base sin costo
+        # Leer contador Gam-jeom en cada incremento pendiente de marcador (+1..+5) o cada ~1.0s
         if self.ever_locked and c_val is not None and r_val is not None:
             hw = self.engine.high_water_score
-            delta_one_pending = hw is not None and ((c_val - hw[0]) == 1 or (r_val - hw[1]) == 1)
-            if delta_one_pending or (video_ts - self._last_gamjeom_ts) >= 5.0:
+            score_increase_pending = hw is not None and (c_val > hw[0] or r_val > hw[1])
+            if score_increase_pending or (video_ts - self._last_gamjeom_ts) >= 1.0:
                 self._last_gamjeom_ts = video_ts
-                c_gj, h_gj = read_gamjeom_counts(frame)
+                c_gj, h_gj = read_gamjeom_counts(
+                    frame, blue_box=self.blue_box, red_box=self.red_box
+                )
                 self.engine.record_gamjeom(c_gj, h_gj, video_ts)
 
         if c_val is None or r_val is None:
@@ -1618,10 +1790,26 @@ class BroadcastScoreboardTracker:
         events = self.engine.update(c_val, r_val, video_ts)
         if was_none and self.engine.confirmed_score is not None:
             self.ever_locked = True
-            ocr_backend = "tesserocr" if tesserocr is not None else "pytesseract"
+            # Capturar línea base de Gam-jeom inmediatamente al bloquear el marcador (ej. 0 / 0)
+            c_gj_init, h_gj_init = read_gamjeom_counts(
+                frame, blue_box=self.blue_box, red_box=self.red_box
+            )
+            self.engine.record_gamjeom(c_gj_init, h_gj_init, video_ts)
+            self._last_gamjeom_ts = video_ts
+            has_cnn = digit_ocr is not None and digit_ocr.get_digit_reader() is not None
+            ocr_backend = (
+                "tesserocr"
+                if tesserocr is not None
+                else ("digit_cnn" if (pytesseract is None and has_cnn) else "pytesseract")
+            )
+            gj_str = (
+                f" | GJ CHUNG={c_gj_init} HONG={h_gj_init}"
+                if (c_gj_init is not None or h_gj_init is not None)
+                else ""
+            )
             print(
                 f"[SCOREBOARD] Marcador oficial detectado ({ocr_backend}) en t={video_ts:.2f}s | "
-                f"CHUNG={self.engine.confirmed_score[0]} HONG={self.engine.confirmed_score[1]} | "
+                f"CHUNG={self.engine.confirmed_score[0]} HONG={self.engine.confirmed_score[1]}{gj_str} | "
                 f"blue={self.blue_box} red={self.red_box}",
                 flush=True,
             )
@@ -2309,6 +2497,8 @@ def refine_score_events_with_retro_window(
     save_clips_dir: Optional[str] = None,
     cloud_dataset_api: Optional[str] = None,
     video_id: str = "",
+    scoreboard_engine: Optional[ScoreboardEventEngine] = None,
+    scoreboard_ts: Optional[float] = None,
 ) -> int:
     """
     Análisis retroactivo de alta frecuencia sobre los últimos ~2.6s previos a un punto oficial:
@@ -2330,7 +2520,7 @@ def refine_score_events_with_retro_window(
 
     used_ts: List[float] = []
     used_frames: List[np.ndarray] = []
-    kps_by_label: Dict[str, List[np.ndarray]] = {"CHUNG": [], "HONG": []}
+    kps_by_label: Dict[str, List[np.ndarray]] = {"CHUNG": [], "HONG": [], "REFEREE": []}
 
     for f_ts, fr in sampled:
         results = model.predict(fr, conf=conf, imgsz=pose_imgsz, device=device, verbose=False)
@@ -2346,24 +2536,43 @@ def refine_score_events_with_retro_window(
                 for comp in competitors:
                     if comp.label in ("CHUNG", "HONG") and comp.label not in found_map:
                         found_map[comp.label] = comp.keypoints
+                ref_cand = detect_referee_candidate(
+                    fr, boxes_xyxy, keypoints_data, competitors, kp_conf=kp_conf
+                )
+                if ref_cand is not None:
+                    found_map["REFEREE"] = ref_cand.keypoints
 
         used_ts.append(float(f_ts))
         used_frames.append(fr)
         zeros = np.zeros((17, 3), dtype=np.float32)
         kps_by_label["CHUNG"].append(found_map.get("CHUNG", zeros))
         kps_by_label["HONG"].append(found_map.get("HONG", zeros))
+        kps_by_label["REFEREE"].append(found_map.get("REFEREE", zeros))
 
     if not used_ts:
         return 0
 
     chung_seq = np.stack(kps_by_label["CHUNG"], axis=0)
     hong_seq = np.stack(kps_by_label["HONG"], axis=0)
+    ref_seq = np.stack(kps_by_label["REFEREE"], axis=0)
+    ref_sig = action_net.analyze_referee_gamjeom_signal(
+        ref_seq, used_ts, chung_seq=chung_seq, hong_seq=hong_seq, kp_conf=kp_conf
+    )
     clips_saved = 0
 
     for ev in score_events:
         comp_label = str(ev.get("competidor") or "CHUNG")
         delta = int(ev.get("puntos") or 0)
         gamjeom_active = str(ev.get("tecnica") or "") == "Gam-jeom del rival"
+        gj_delta = 1 if gamjeom_active else 0
+        opp_gj_total: Optional[int] = None
+        if scoreboard_engine is not None:
+            ref_ts = float(scoreboard_ts) if scoreboard_ts is not None else float(ev.get("timestampVideo") or 0.0)
+            eng_gj_delta, eng_gj_total = scoreboard_engine.get_event_gamjeom(comp_label, ref_ts)
+            gj_delta = max(gj_delta, eng_gj_delta)
+            opp_gj_total = eng_gj_total
+            if gj_delta >= 1 and delta == 1:
+                gamjeom_active = True
         if confirmed_score is not None:
             new_total = int(confirmed_score[0] if comp_label == "CHUNG" else confirmed_score[1])
         else:
@@ -2382,30 +2591,41 @@ def refine_score_events_with_retro_window(
             kinematics=kin,
             neural_pred=nn_pred,
             gamjeom_active=gamjeom_active,
+            gamjeom_delta=gj_delta,
+            opponent_gamjeom_total=opp_gj_total,
+            referee_signal=ref_sig,
         )
         ev["tecnica"] = tecnica
         ev["explicacion"] = explicacion
-        # Alinear timestampVideo al impacto real detectado en la ventana retroactiva
-        if delta >= 2 and kin.valid_frames >= 3:
+        # Alinear timestampVideo al impacto real detectado en la ventana retroactiva (excepto faltas puras)
+        is_pure_gamjeom = tecnica in ("Gam-jeom del rival", "Doble Gam-jeom del rival")
+        if delta >= 2 and not is_pure_gamjeom and kin.valid_frames >= 3:
             ev["timestampVideo"] = round(max(0.0, kin.impact_ts), 2)
 
-        if (save_clips_dir or cloud_dataset_api) and kin.valid_frames >= 4 and not gamjeom_active:
+        if (
+            (save_clips_dir or cloud_dataset_api)
+            and kin.valid_frames >= 4
+            and not is_pure_gamjeom
+            and tecnica != "Falta (Gam-jeom) o puño"
+        ):
             auto_label = (
                 "SPIN_HEAD" if tecnica == "Patada con giro a la cabeza"
-                else "SPIN_BODY" if tecnica == "Patada con giro al peto"
-                else "COMBO" if (delta >= 4 or tecnica == "Combinación peto + puño")
-                else "DIRECT_HEAD" if delta == 3
-                else "DIRECT_BODY" if delta == 2
-                else "PUNCH"
+                else "SPIN_BODY" if tecnica in ("Patada con giro al peto", "Giro al peto + Gam-jeom")
+                else "DIRECT_HEAD" if tecnica in ("Patada a la cabeza", "Cabeza + Gam-jeom")
+                else "DIRECT_BODY" if tecnica in ("Patada al peto", "Patada al peto + Gam-jeom")
+                else "PUNCH" if tecnica in ("Puño al peto", "Puño + Gam-jeom")
+                else "COMBO"
             )
             # Auto-verificación de alta confianza para Self-Training automático en Modal
             auto_verified = bool(
                 kin.valid_frames >= 6
+                and gj_delta == 0
                 and (
-                    (delta == 2 and kin.peak_zone == "BODY")
-                    or (delta == 3 and kin.peak_zone == "HEAD" and kin.max_ankle_above_shoulder >= 0.0)
-                    or (delta in (4, 5) and kin.has_real_spin)
-                    or (delta in (4, 5) and not kin.has_real_spin and kin.distinct_kicks >= 2)
+                    (auto_label == "DIRECT_BODY" and kin.peak_zone == "BODY")
+                    or (auto_label == "DIRECT_HEAD" and kin.peak_zone == "HEAD" and kin.max_ankle_above_shoulder >= 0.0)
+                    or (auto_label == "PUNCH" and kin.max_wrist_ext >= 0.85 and kin.max_ankle_above_hip < 0.08)
+                    or (auto_label in ("SPIN_BODY", "SPIN_HEAD") and kin.has_real_spin)
+                    or (auto_label == "COMBO" and not kin.has_real_spin and kin.distinct_kicks >= 2)
                 )
             )
             if save_clips_dir:
@@ -2515,7 +2735,7 @@ def analyze_video_once(
             min_body_frames=effective_body,
         )
         scoreboard = BroadcastScoreboardTracker(stable_frames=3, profile=scoreboard_profile)
-        frame_buffer: Deque[Tuple[float, np.ndarray]] = deque(maxlen=55)
+        frame_buffer: Deque[Tuple[float, np.ndarray]] = deque(maxlen=95)
         last_ocr_video_ts = -999.0
         combat_frames_without_scoreboard = 0
 
@@ -2619,11 +2839,12 @@ def analyze_video_once(
                 last_ocr_video_ts = video_ts
                 score_events = scoreboard.process_frame(frame, video_ts)
                 if score_events:
-                    # Análisis retroactivo de alta frecuencia (2.6s previos) con YOLO + TkdTemporalNet
+                    # Para +1 ampliamos ventana a 5.2s para captar el gesto del árbitro (Gam-jeom / Kal-yeo)
+                    lookback_sec = 5.2 if any(int(e.get("puntos") or 0) == 1 for e in score_events) else 2.65
                     retro_window = [
                         (ts_f, fr_f)
                         for ts_f, fr_f in frame_buffer
-                        if (video_ts - 2.65) <= ts_f <= (video_ts - 0.10)
+                        if (video_ts - lookback_sec) <= ts_f <= (video_ts - 0.10)
                     ]
                     retro_imgsz = 480 if is_openvino_model else min(imgsz, 480)
                     clips_saved_total += refine_score_events_with_retro_window(
@@ -2638,6 +2859,8 @@ def analyze_video_once(
                         pose_imgsz=retro_imgsz,
                         save_clips_dir=save_clips_dir,
                         video_id=vid,
+                        scoreboard_engine=scoreboard.engine,
+                        scoreboard_ts=video_ts,
                     )
                 for ev in score_events:
                     if offset != 0.0:
@@ -2784,7 +3007,7 @@ def main() -> int:
         min_body_frames=effective_body_frames,
     )
     scoreboard = BroadcastScoreboardTracker(stable_frames=3, profile="AUTO")
-    frame_buffer: Deque[Tuple[float, np.ndarray]] = deque(maxlen=55)
+    frame_buffer: Deque[Tuple[float, np.ndarray]] = deque(maxlen=95)
     last_ocr_video_ts = -999.0
     combat_frames_without_scoreboard = 0
     local_events_sent = 0
@@ -3016,10 +3239,11 @@ def main() -> int:
                 last_ocr_video_ts = video_ts
                 score_events = scoreboard.process_frame(frame, video_ts)
                 if score_events:
+                    lookback_sec = 5.2 if any(int(e.get("puntos") or 0) == 1 for e in score_events) else 2.65
                     retro_window = [
                         (ts_f, fr_f)
                         for ts_f, fr_f in frame_buffer
-                        if (video_ts - 2.65) <= ts_f <= (video_ts - 0.10)
+                        if (video_ts - lookback_sec) <= ts_f <= (video_ts - 0.10)
                     ]
                     refine_score_events_with_retro_window(
                         model=model,
@@ -3034,6 +3258,8 @@ def main() -> int:
                         save_clips_dir=None,
                         cloud_dataset_api=DEFAULT_CLOUD_DATASET_API,
                         video_id=current_vid,
+                        scoreboard_engine=scoreboard.engine,
+                        scoreboard_ts=video_ts,
                     )
                 for ev in score_events:
                     if args.offset != 0.0:

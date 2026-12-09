@@ -66,6 +66,23 @@ class KinematicsAnalysis:
     valid_frames: int
     max_ankle_above_hip: float
     max_ankle_above_shoulder: float
+    max_wrist_ext: float = 0.0
+
+
+@dataclass
+class RefereeSignalAnalysis:
+    """Análisis biomecánico del árbitro central para detectar gestos oficiales de Gam-jeom (falta)."""
+
+    detected: bool = False
+    gamjeom_signal: bool = False
+    signal_type: str = "NONE"  # "RAISED_ARM" | "EXTENDED_POINT" | "NONE"
+    signal_ts: float = 0.0
+    pointed_competitor: Optional[str] = None
+    max_wrist_above_shoulder: float = -1.0
+    max_wrist_side_ext: float = 0.0
+    raised_frames: int = 0
+    extended_frames: int = 0
+    valid_frames: int = 0
 
 
 def _resample_sequence(kps_seq: np.ndarray, target_len: int = SEQ_LEN) -> np.ndarray:
@@ -353,11 +370,12 @@ def analyze_sequence_kinematics(
     # Exigir inversión confirmada en hombros Y respaldo de caderas (o giro muy amplio de hombros >= 0.90)
     has_real_spin = bool((sh_flip and (hip_flip or hip_score >= 0.35)) or (sh_flip and sh_score >= 0.80))
 
+    max_wrist = float(np.max(wrist_exts)) if len(wrist_exts) > 0 else 0.0
     if max_sh >= -0.05:
         peak_zone = "HEAD"
     elif max_hip >= 0.02:
         peak_zone = "BODY"
-    elif float(np.max(wrist_exts)) >= 0.85:
+    elif max_wrist >= 0.85:
         peak_zone = "PUNCH"
     else:
         peak_zone = "UNKNOWN"
@@ -372,6 +390,141 @@ def analyze_sequence_kinematics(
         valid_frames=valid_frames,
         max_ankle_above_hip=round(max_hip, 3),
         max_ankle_above_shoulder=round(max_sh, 3),
+        max_wrist_ext=round(max_wrist, 3),
+    )
+
+
+def analyze_referee_gamjeom_signal(
+    ref_seq: np.ndarray,
+    timestamps: List[float],
+    chung_seq: Optional[np.ndarray] = None,
+    hong_seq: Optional[np.ndarray] = None,
+    kp_conf: float = 0.25,
+) -> RefereeSignalAnalysis:
+    """
+    Analiza la postura del árbitro central sobre la ventana previa al punto para detectar
+    gestos oficiales de penalización (Gam-jeom / Kal-yeo):
+      - RAISED_ARM: muñeca claramente por encima de la línea de los hombros (señal clásica de Gam-jeom).
+      - EXTENDED_POINT: brazo estirado lateralmente señalando al infractor / deteniendo el combate.
+    Exige que el árbitro esté de pie (pies abajo, no pateando) para evitar falsos positivos.
+    """
+    n = len(timestamps)
+    if n == 0 or ref_seq is None or len(ref_seq) != n:
+        return RefereeSignalAnalysis()
+
+    valid_frames = 0
+    raised_frames = 0
+    extended_frames = 0
+    max_w_up = -1.0
+    max_w_side = 0.0
+    best_ts = float(timestamps[-1])
+    best_signal_score = -1.0
+    point_votes: Dict[str, int] = {"CHUNG": 0, "HONG": 0}
+
+    def _mean_x(seq_arr: Optional[np.ndarray], idx: int) -> Optional[float]:
+        if seq_arr is None or idx >= len(seq_arr):
+            return None
+        k = seq_arr[idx]
+        xs = [float(k[j, 0]) for j in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER, KP_LEFT_HIP, KP_RIGHT_HIP) if k[j, 2] >= kp_conf]
+        return float(np.mean(xs)) if xs else None
+
+    for i in range(n):
+        kps = ref_seq[i]
+        sh_pts = [kps[j, :2] for j in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER) if kps[j, 2] >= kp_conf]
+        hip_pts = [kps[j, :2] for j in (KP_LEFT_HIP, KP_RIGHT_HIP) if kps[j, 2] >= kp_conf]
+        if not sh_pts or not hip_pts:
+            continue
+
+        sh_x = float(np.mean([p[0] for p in sh_pts]))
+        sh_y = float(np.mean([p[1] for p in sh_pts]))
+        hip_y = float(np.mean([p[1] for p in hip_pts]))
+        torso_h = max(12.0, abs(hip_y - sh_y))
+
+        # Asegurar postura de pie (descarta por seguridad si por error se coló un atleta pateando)
+        ankle_ys = [float(kps[j, 1]) for j in (KP_LEFT_ANKLE, KP_RIGHT_ANKLE) if kps[j, 2] >= kp_conf]
+        if ankle_ys and ((hip_y - min(ankle_ys)) / torso_h) > -0.05:
+            continue
+
+        valid_frames += 1
+
+        frame_w_up = -2.0
+        frame_w_side = 0.0
+        point_dx = 0.0
+        for wi, ei in ((KP_LEFT_WRIST, KP_LEFT_ELBOW), (KP_RIGHT_WRIST, KP_RIGHT_ELBOW)):
+            if kps[wi, 2] < kp_conf:
+                continue
+            wx, wy = float(kps[wi, 0]), float(kps[wi, 1])
+            w_up = (sh_y - wy) / torso_h
+            w_side = abs(wx - sh_x) / torso_h
+            # Si hay codo visible, verificar extensión real del brazo (evitar mano doblada junto al rostro)
+            elbow_ok = True
+            if kps[ei, 2] >= kp_conf:
+                ex, ey = float(kps[ei, 0]), float(kps[ei, 1])
+                arm_reach = float(np.hypot(wx - sh_x, wy - sh_y)) / torso_h
+                forearm_len = float(np.hypot(wx - ex, wy - ey)) / torso_h
+                elbow_ok = arm_reach >= 0.55 and forearm_len >= 0.18
+            if not elbow_ok:
+                continue
+            if w_up > frame_w_up:
+                frame_w_up = w_up
+            if w_side > frame_w_side:
+                frame_w_side = w_side
+                point_dx = wx - sh_x
+
+        if frame_w_up > max_w_up:
+            max_w_up = frame_w_up
+        if frame_w_side > max_w_side:
+            max_w_side = frame_w_side
+
+        is_raised = frame_w_up >= 0.15
+        is_extended = frame_w_side >= 0.90 and frame_w_up >= -0.45
+        if is_raised:
+            raised_frames += 1
+        if is_extended:
+            extended_frames += 1
+
+        if is_raised or is_extended:
+            sig_score = (frame_w_up + 1.0) + 0.5 * frame_w_side
+            if sig_score > best_signal_score:
+                best_signal_score = sig_score
+                best_ts = float(timestamps[i])
+            if abs(point_dx) >= 0.45 * torso_h:
+                cx_chung = _mean_x(chung_seq, i)
+                cx_hong = _mean_x(hong_seq, i)
+                if cx_chung is not None and cx_hong is not None:
+                    d_chung = cx_chung - sh_x
+                    d_hong = cx_hong - sh_x
+                    # Si un competidor está en el mismo lado al que apunta la muñeca y el otro no
+                    if (point_dx * d_chung) > 0 and (point_dx * d_hong) <= 0:
+                        point_votes["CHUNG"] += 1
+                    elif (point_dx * d_hong) > 0 and (point_dx * d_chung) <= 0:
+                        point_votes["HONG"] += 1
+
+    if valid_frames == 0:
+        return RefereeSignalAnalysis()
+
+    raised_confirmed = raised_frames >= 2 or max_w_up >= 0.45
+    extended_confirmed = extended_frames >= 2 and max_w_side >= 0.92
+    gamjeom_signal = bool(raised_confirmed or extended_confirmed)
+    signal_type = "RAISED_ARM" if raised_confirmed else ("EXTENDED_POINT" if extended_confirmed else "NONE")
+
+    pointed: Optional[str] = None
+    if point_votes["CHUNG"] > point_votes["HONG"] and point_votes["CHUNG"] >= 2:
+        pointed = "CHUNG"
+    elif point_votes["HONG"] > point_votes["CHUNG"] and point_votes["HONG"] >= 2:
+        pointed = "HONG"
+
+    return RefereeSignalAnalysis(
+        detected=True,
+        gamjeom_signal=gamjeom_signal,
+        signal_type=signal_type,
+        signal_ts=round(best_ts, 2),
+        pointed_competitor=pointed,
+        max_wrist_above_shoulder=round(max_w_up, 3),
+        max_wrist_side_ext=round(max_w_side, 3),
+        raised_frames=raised_frames,
+        extended_frames=extended_frames,
+        valid_frames=valid_frames,
     )
 
 
@@ -532,11 +685,19 @@ def resolve_technique_classification(
     kinematics: Optional[KinematicsAnalysis],
     neural_pred: Optional[Tuple[str, float, Dict[str, float]]],
     gamjeom_active: bool = False,
+    gamjeom_delta: int = 0,
+    opponent_gamjeom_total: Optional[int] = None,
+    referee_signal: Optional[RefereeSignalAnalysis] = None,
 ) -> Tuple[str, str]:
     """
-    Fusión inteligente entre marcador oficial WT (delta 1..5), red neuronal temporal (TkdTemporalNet)
-    y verificación cinemática estricta de giro real de torso.
-    Evita etiquetar combinaciones de patadas directas (+2/+3 o +2/+2) como patadas con giro.
+    Fusión completa entre marcador oficial WT/Daedo (delta 1..5), contador Gam-jeom del rival,
+    señal gestual del árbitro central, red neuronal temporal (TkdTemporalNet) y cinemática estricta.
+    Distingue todas las formas oficiales de sumar puntos:
+      +1: Gam-jeom del rival (con señal del árbitro y/o alertas 4/5 y 5/5), Puño al peto o Falta/Puño.
+      +2: Patada al peto, Doble Gam-jeom o Puño + Gam-jeom.
+      +3: Patada a la cabeza, Patada al peto + Gam-jeom o Combinación peto + puño.
+      +4: Patada con giro al peto, Patada a la cabeza + Gam-jeom o Doble patada al peto.
+      +5: Patada con giro a la cabeza, Giro al peto + Gam-jeom o Combinación peto + cabeza.
     """
     opponent = "HONG" if competitor == "CHUNG" else "CHUNG"
     probs_map = neural_pred[2] if neural_pred is not None else {}
@@ -544,6 +705,23 @@ def resolve_technique_classification(
     has_kin_spin = bool(kinematics is not None and kinematics.has_real_spin)
     spin_score = kinematics.spin_score if kinematics is not None else 0.0
     valid_pose = bool(kinematics is not None and kinematics.valid_frames >= 4)
+    gj_delta = max(int(gamjeom_delta), 1 if gamjeom_active else 0)
+    gj_total = opponent_gamjeom_total
+    ref_gamjeom = bool(referee_signal is not None and referee_signal.gamjeom_signal)
+    ref_tag = (
+        "brazo levantado del árbitro"
+        if (referee_signal is not None and referee_signal.signal_type == "RAISED_ARM")
+        else "señal del árbitro"
+    )
+
+    def _gj_alert_suffix() -> str:
+        if gj_total is not None and gj_total >= 5:
+            return f" ¡5ª falta ({opponent} 5/5): descalificación y round ganado por {competitor}!"
+        if gj_total == 4:
+            return f" ¡Alerta: {opponent} suma 4/5 faltas, una más y pierde el round!"
+        if gj_total is not None and gj_total >= 1:
+            return f" ({opponent} acumula {gj_total}/5 faltas)."
+        return ""
 
     # Probabilidad condicional de giro vs combinación/directo usando la red neuronal temporal
     p_spin = float(probs_map.get("SPIN_HEAD", 0.0) + probs_map.get("SPIN_BODY", 0.0))
@@ -553,24 +731,67 @@ def resolve_technique_classification(
         + probs_map.get("DIRECT_BODY", 0.0)
     )
     nn_spin_ratio = p_spin / (p_spin + p_non_spin) if (p_spin + p_non_spin) > 1e-6 else 0.0
-
-    # Confirmación estricta de giro: exige giro cinemático real O alta probabilidad condicional de giro con rotación parcial
     spin_confirmed = has_kin_spin or (nn_spin_ratio >= 0.72 and spin_score >= 0.35)
 
+    p_head = float(probs_map.get("DIRECT_HEAD", 0.0) + probs_map.get("SPIN_HEAD", 0.0))
+    p_body_combo = float(
+        probs_map.get("DIRECT_BODY", 0.0)
+        + probs_map.get("COMBO", 0.0)
+        + probs_map.get("PUNCH", 0.0)
+    )
+    nn_head_ratio = p_head / (p_head + p_body_combo) if (p_head + p_body_combo) > 1e-6 else 0.5
+    ankle_near_head = bool(
+        kinematics is not None
+        and (kinematics.peak_zone == "HEAD" or kinematics.max_ankle_above_shoulder >= -0.15)
+    )
+    clear_punch_motion = bool(
+        kinematics is not None
+        and kinematics.valid_frames >= 4
+        and kinematics.max_wrist_ext >= 0.78
+        and kinematics.max_ankle_above_hip < 0.12
+    )
+
     if delta == 1:
-        if gamjeom_active:
+        if gj_delta >= 1:
+            ref_confirm = f" confirmada por {ref_tag} y marcador oficial" if ref_gamjeom else ""
             return (
                 "Gam-jeom del rival",
-                f"Penalización (Gam-jeom) a {opponent}: suma +1 punto oficial para {competitor} "
-                f"(marcador oficial: {new_total}).",
+                f"Penalización (Gam-jeom) a {opponent}{ref_confirm}: suma +1 punto oficial para {competitor} "
+                f"(marcador: {new_total}).{_gj_alert_suffix()}",
+            )
+        if ref_gamjeom and not clear_punch_motion:
+            return (
+                "Gam-jeom del rival",
+                f"Penalización (Gam-jeom) a {opponent} detectada por {ref_tag} en video: suma +1 punto oficial "
+                f"para {competitor} (marcador: {new_total}).{_gj_alert_suffix()}",
+            )
+        if clear_punch_motion:
+            return (
+                "Puño al peto",
+                f"Golpe recto de puño al protector (+1 pt) confirmado en video y marcador oficial "
+                f"(marcador: {new_total}).",
             )
         return (
-            "Puño al peto",
-            f"Golpe recto de puño al protector (+1 pt) confirmado por el marcador oficial "
-            f"(marcador: {new_total}).",
+            "Falta (Gam-jeom) o puño",
+            f"Suma +1 punto oficial para {competitor} por penalización al rival (Gam-jeom) o "
+            f"golpe de puño al peto (marcador: {new_total}).",
         )
 
     if delta == 2:
+        if gj_delta >= 2:
+            ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
+            return (
+                "Doble Gam-jeom del rival",
+                f"Dos penalizaciones consecutivas a {opponent}{ref_confirm}: suman +2 puntos oficiales para "
+                f"{competitor} (marcador: {new_total}).{_gj_alert_suffix()}",
+            )
+        if gj_delta == 1:
+            ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
+            return (
+                "Puño + Gam-jeom",
+                f"Golpe de puño (+1) combinado con penalización a {opponent} (+1){ref_confirm} = +2 puntos "
+                f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
+            )
         return (
             "Patada al peto",
             f"Patada directa válida al peto (+2 pts) confirmada en el impacto y marcador oficial "
@@ -578,19 +799,13 @@ def resolve_technique_classification(
         )
 
     if delta == 3:
-        p_head = float(probs_map.get("DIRECT_HEAD", 0.0) + probs_map.get("SPIN_HEAD", 0.0))
-        p_body_combo = float(
-            probs_map.get("DIRECT_BODY", 0.0)
-            + probs_map.get("COMBO", 0.0)
-            + probs_map.get("PUNCH", 0.0)
-        )
-        nn_head_ratio = p_head / (p_head + p_body_combo) if (p_head + p_body_combo) > 1e-6 else 0.5
-        ankle_near_head = bool(
-            kinematics is not None
-            and (kinematics.peak_zone == "HEAD" or kinematics.max_ankle_above_shoulder >= -0.15)
-        )
-        # Si tenemos pose clara del atacante y el pie NUNCA subió a zona de cabeza,
-        # el +3 oficial corresponde a una combinación rápida (peto +2 + puño/falta +1), NO a cabeza.
+        if (gj_delta == 1 or ref_gamjeom) and not ankle_near_head:
+            ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
+            return (
+                "Patada al peto + Gam-jeom",
+                f"Patada al peto (+2) más penalización (Gam-jeom) a {opponent} (+1){ref_confirm} = +3 puntos "
+                f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
+            )
         if valid_pose and not ankle_near_head and nn_head_ratio < 0.72:
             return (
                 "Combinación peto + puño",
@@ -604,6 +819,13 @@ def resolve_technique_classification(
         )
 
     if delta == 4:
+        if gj_delta == 1 and ankle_near_head:
+            ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
+            return (
+                "Cabeza + Gam-jeom",
+                f"Patada directa al casco (+3) más penalización a {opponent} (+1){ref_confirm} = +4 puntos "
+                f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
+            )
         if spin_confirmed:
             return (
                 "Patada con giro al peto",
@@ -622,6 +844,13 @@ def resolve_technique_classification(
         )
 
     if delta == 5:
+        if gj_delta == 1 and spin_confirmed:
+            ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
+            return (
+                "Giro al peto + Gam-jeom",
+                f"Patada con giro al peto (+4) más penalización a {opponent} (+1){ref_confirm} = +5 puntos "
+                f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
+            )
         if spin_confirmed:
             return (
                 "Patada con giro a la cabeza",
