@@ -28,9 +28,31 @@
           }
         </span>
       </div>
+      <div class="view-switcher" role="tablist" aria-label="Selector de vista">
+        <button
+          type="button"
+          role="tab"
+          class="view-tab"
+          [class.view-tab-active]="activeView() === 'hud'"
+          [attr.aria-selected]="activeView() === 'hud'"
+          (click)="setActiveView('hud')"
+        >
+          Combate HUD
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="view-tab"
+          [class.view-tab-active]="activeView() === 'dashboard'"
+          [attr.aria-selected]="activeView() === 'dashboard'"
+          (click)="setActiveView('dashboard')"
+        >
+          Dashboard &amp; Logs
+        </button>
+      </div>
     </div>
 
-    <form class="url-controls" (ngSubmit)="loadBroadcast()">
+    <form class="url-controls" [hidden]="activeView() !== 'hud'" (ngSubmit)="loadBroadcast()">
       <div class="input-wrap">
         <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
@@ -110,7 +132,7 @@
     </div>
   }
 
-  @if (uploadingVideo() || cloudVideos().length > 0) {
+  @if (activeView() === 'hud' && (uploadingVideo() || cloudVideos().length > 0)) {
     <section class="cloud-library-bar" aria-label="Biblioteca de combates en la nube">
       <div class="cloud-lib-header">
         <div class="cloud-lib-title">
@@ -175,8 +197,8 @@
     </section>
   }
 
-  <!-- Cuerpo principal: Escenario Broadcast + Feed lateral -->
-  <main class="broadcast-grid">
+  <!-- Cuerpo principal: Escenario Broadcast + Feed lateral (se mantiene montado para no cortar video ni SSE) -->
+  <main class="broadcast-grid" [hidden]="activeView() !== 'hud'">
     <section class="stage-column">
       <!-- Marcador deportivo olímpico -->
       <div class="scoreboard-bar">
@@ -410,4 +432,16 @@
       </div>
     </aside>
   </main>
+
+  @if (activeView() === 'dashboard') {
+    <app-system-dashboard
+      [sseStatus]="sseStatus()"
+      [workerStatus]="workerStatus()"
+      [currentVideoId]="currentVideoId()"
+      [cloudVideos]="cloudVideos()"
+      [hudEventsCount]="history().length"
+      (simulateRequested)="simulateEvent()"
+      (videosRefreshRequested)="refreshCloudVideos()"
+    ></app-system-dashboard>
+  }
 </div>

@@ -37,6 +37,45 @@ export interface CloudVideoItem {
   volumeUrl: string;
 }
 
+export interface SystemLogEntry {
+  id: number;
+  timestamp: string;
+  layer: 'HUD' | 'BROKER' | 'WORKER' | 'AI' | 'STORAGE' | 'CACHE' | 'SSE' | string;
+  level: 'INFO' | 'OK' | 'WARN' | 'ERROR' | string;
+  message: string;
+  detail?: string;
+}
+
+export interface BrokerTelemetry {
+  status: string;
+  engine: string;
+  uptimeSeconds: number;
+  cloudWorkerConfigured: boolean;
+  activeSseClients: number;
+  replayBufferSize: number;
+  totalEventsIngested: number;
+  cachedVideos: Record<string, number>;
+  currentSession: SesionVideo | null;
+  workerStatus: WorkerStatus | null;
+}
+
+export interface StorageHealth {
+  status: string;
+  storage: string;
+}
+
+export interface DatasetClipItem {
+  clipId: string;
+  npzUrl: string;
+  thumbUrl: string | null;
+  sizeBytes: number;
+}
+
+export interface DatasetResponse {
+  count: number;
+  clips: DatasetClipItem[];
+}
+
 export interface YtPlayerInstance {
   loadVideoById(videoId: string | { videoId: string; startSeconds?: number }): void;
   getCurrentTime(): number;

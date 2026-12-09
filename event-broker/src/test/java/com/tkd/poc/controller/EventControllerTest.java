@@ -230,4 +230,30 @@ class EventControllerTest {
                 .thenCancel()
                 .verify(Duration.ofSeconds(5));
     }
+
+    @Test
+    void getTelemetryYLogsRetornanObservabilidadEnVivo() {
+        webTestClient.post()
+                .uri("/api/eventos/test?timestampVideo=33.0")
+                .exchange()
+                .expectStatus().isOk();
+
+        webTestClient.get()
+                .uri("/api/eventos/telemetry")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.status").isEqualTo("UP")
+                .jsonPath("$.engine").isEqualTo("webflux-netty")
+                .jsonPath("$.totalEventsIngested").isNumber();
+
+        webTestClient.get()
+                .uri("/api/eventos/logs")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$[0].id").isNumber()
+                .jsonPath("$[0].layer").isNotEmpty()
+                .jsonPath("$[0].message").isNotEmpty();
+    }
 }

@@ -3,9 +3,13 @@ import { HttpClient, HttpEvent } from '@angular/common/http';
 import { BehaviorSubject, Observable, Subject } from 'rxjs';
 import { environment } from '../../environments/environment';
 import {
+  BrokerTelemetry,
   CloudVideoItem,
+  DatasetResponse,
   EventoTecnica,
   SesionVideo,
+  StorageHealth,
+  SystemLogEntry,
   WorkerStatus,
 } from '../models/evento-tecnica.model';
 
@@ -30,11 +34,14 @@ export class EventStreamService {
   private readonly statusSubject = new BehaviorSubject<SseConnectionState>('connecting');
   private readonly workerStatusSubject = new BehaviorSubject<WorkerStatus | null>(null);
   private readonly reconnectedSubject = new Subject<void>();
+  private readonly sysLogSubject = new Subject<SystemLogEntry>();
+  private localLogSeq = 1_000_000;
 
   readonly eventos$: Observable<EventoTecnica> = this.eventosSubject.asObservable();
   readonly status$: Observable<SseConnectionState> = this.statusSubject.asObservable();
   readonly workerStatus$: Observable<WorkerStatus | null> = this.workerStatusSubject.asObservable();
   readonly reconnected$: Observable<void> = this.reconnectedSubject.asObservable();
+  readonly sysLog$: Observable<SystemLogEntry> = this.sysLogSubject.asObservable();
 
   connect(): void {
     this.clearReconnectTimer();
@@ -88,10 +95,22 @@ export class EventStreamService {
       });
     });
 
+    source.addEventListener('sys_log', (event: MessageEvent<string>) => {
+      this.ngZone.run(() => {
+        try {
+          const parsed = JSON.parse(event.data) as SystemLogEntry;
+          this.sysLogSubject.next(parsed);
+        } catch (err) {
+          console.error('[SSE] Error parseando sys_log:', err);
+        }
+      });
+    });
+
     source.onerror = () => {
       this.ngZone.run(() => {
         this.disconnectedSinceLastOpen = true;
         this.statusSubject.next('error');
+        this.emitLocalLog('SSE', 'WARN', 'Conexión SSE interrumpida; reintentando con backoff exponencial');
         if (source.readyState === EventSource.CLOSED) {
           this.scheduleReconnectWithBackoff();
         }
@@ -255,6 +274,49 @@ export class EventStreamService {
     return this.http.delete<{ deleted: boolean; videoId: string }>(
       `${this.videoApiBaseUrl}/videos/${encodeURIComponent(videoId)}`
     );
+  }
+
+  getBrokerTelemetry(): Observable<BrokerTelemetry> {
+    return this.http.get<BrokerTelemetry>(`${this.brokerBaseUrl}/telemetry`);
+  }
+
+  getBrokerHealth(): Observable<Record<string, string>> {
+    return this.http.get<Record<string, string>>(`${this.brokerBaseUrl}/health`);
+  }
+
+  getBrokerLogs(): Observable<SystemLogEntry[]> {
+    return this.http.get<SystemLogEntry[]>(`${this.brokerBaseUrl}/logs`);
+  }
+
+  getStorageHealth(): Observable<StorageHealth> {
+    return this.http.get<StorageHealth>(`${this.videoApiBaseUrl}/health`);
+  }
+
+  getDatasetClips(): Observable<DatasetResponse> {
+    return this.http.get<DatasetResponse>(`${this.videoApiBaseUrl}/dataset`);
+  }
+
+  getEndpointsInfo(): { brokerUrl: string; storageUrl: string } {
+    return {
+      brokerUrl: this.brokerBaseUrl,
+      storageUrl: this.videoApiBaseUrl,
+    };
+  }
+
+  emitLocalLog(
+    layer: SystemLogEntry['layer'],
+    level: SystemLogEntry['level'],
+    message: string,
+    detail = ''
+  ): void {
+    this.sysLogSubject.next({
+      id: ++this.localLogSeq,
+      timestamp: new Date().toISOString(),
+      layer,
+      level,
+      message,
+      detail,
+    });
   }
 
   private scheduleReconnectWithBackoff(): void {

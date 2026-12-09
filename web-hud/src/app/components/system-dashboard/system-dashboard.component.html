@@ -1,0 +1,353 @@
+<section class="dash-root" aria-label="Panel de observabilidad y logs del sistema">
+  <!-- Cabecera de control del Dashboard -->
+  <div class="dash-header">
+    <div class="dash-title-group">
+      <div class="dash-kicker">OBSERVABILIDAD EN VIVO · ARQUITECTURA 100% NUBE ($0/MES)</div>
+      <h2>Centro de Control &amp; Logs del Sistema</h2>
+      <p>
+        Monitorea en tiempo real el flujo entre <strong>Vercel HUD</strong>,
+        <strong>Render WebFlux</strong>, <strong>Modal Worker IA</strong> (OpenVINO + tesserocr + TkdTemporalNet)
+        y <strong>Modal Volume Storage</strong>.
+      </p>
+    </div>
+
+    <div class="dash-actions">
+      <button
+        type="button"
+        class="dash-btn dash-btn-primary"
+        [disabled]="loading()"
+        (click)="refreshAll()"
+      >
+        {{ loading() ? 'Consultando...' : 'Refrescar salud' }}
+      </button>
+
+      <button
+        type="button"
+        class="dash-btn"
+        [class.dash-btn-active]="autoRefresh()"
+        (click)="toggleAutoRefresh()"
+        title="Actualizar métricas automáticamente cada 12 segundos"
+      >
+        Auto 12s: {{ autoRefresh() ? 'ON' : 'OFF' }}
+      </button>
+
+      <button
+        type="button"
+        class="dash-btn"
+        (click)="simulateRequested.emit()"
+        title="Disparar un evento SSE de prueba para verificar todo el canal"
+      >
+        Probar SSE
+      </button>
+
+      <button
+        type="button"
+        class="dash-btn"
+        (click)="copyDiagnosticJson()"
+      >
+        {{ copiedDiag() ? 'Copiado ✓' : 'Copiar JSON' }}
+      </button>
+    </div>
+  </div>
+
+  <!-- Flujo interactivo de las 4 capas -->
+  <div class="pipeline-grid">
+    <!-- Capa 1: Frontend Vercel -->
+    <article class="layer-card" [class.layer-ok]="sseStatus === 'connected'" [class.layer-warn]="sseStatus !== 'connected'">
+      <div class="layer-top">
+        <span class="layer-step">CAPA 1 · FRONTEND</span>
+        <span class="status-badge" [class.badge-ok]="sseStatus === 'connected'" [class.badge-warn]="sseStatus !== 'connected'">
+          {{ sseStatus === 'connected' ? 'SSE ACTIVO' : sseStatus === 'connecting' ? 'CONECTANDO' : 'RECONECTANDO' }}
+        </span>
+      </div>
+      <h3>Vercel · Web HUD</h3>
+      <p class="layer-tech">Angular 18 · Signals · RxJS · Subida paralela 3x</p>
+      <div class="layer-metrics">
+        <div class="metric-row">
+          <span>Combate activo</span>
+          <strong>{{ currentVideoId || 'Ninguno' }}</strong>
+        </div>
+        <div class="metric-row">
+          <span>Eventos en HUD</span>
+          <strong>{{ hudEventsCount }}</strong>
+        </div>
+        <div class="metric-row">
+          <span>Último chequeo</span>
+          <strong>{{ lastUpdatedAt() }}</strong>
+        </div>
+      </div>
+    </article>
+
+    <!-- Capa 2: Event Broker Render -->
+    <article class="layer-card" [class.layer-ok]="brokerOnline()" [class.layer-err]="!brokerOnline()">
+      <div class="layer-top">
+        <span class="layer-step">CAPA 2 · BROKER</span>
+        <span class="status-badge" [class.badge-ok]="brokerOnline()" [class.badge-err]="!brokerOnline()">
+          {{ brokerOnline() ? 'UP · ' + (brokerLatencyMs() ?? 0) + ' ms' : 'DURMIENDO / ERROR' }}
+        </span>
+      </div>
+      <h3>Render · Event Broker</h3>
+      <p class="layer-tech">Spring Boot 3.3 WebFlux · Netty · Sinks SSE</p>
+      <div class="layer-metrics">
+        <div class="metric-row">
+          <span>Clientes SSE</span>
+          <strong>{{ brokerTelemetry()?.activeSseClients ?? 0 }}</strong>
+        </div>
+        <div class="metric-row">
+          <span>Eventos ingeridos / Replay</span>
+          <strong>{{ brokerTelemetry()?.totalEventsIngested ?? 0 }} / {{ brokerTelemetry()?.replayBufferSize ?? 0 }}</strong>
+        </div>
+        <div class="metric-row">
+          <span>Uptime / Webhook</span>
+          <strong>
+            {{ formatUptime(brokerTelemetry()?.uptimeSeconds) }} ·
+            {{ brokerTelemetry()?.cloudWorkerConfigured ? 'Modal OK' : 'Local' }}
+          </strong>
+        </div>
+      </div>
+    </article>
+
+    <!-- Capa 3: Worker IA Modal -->
+    <article
+      class="layer-card"
+      [class.layer-busy]="workerStatus?.status === 'ANALYZING' || workerStatus?.status === 'STARTING_GPU'"
+      [class.layer-ok]="workerStatus?.status === 'DONE' || workerStatus?.status === 'CACHED'"
+      [class.layer-err]="workerStatus?.status === 'ERROR'"
+    >
+      <div class="layer-top">
+        <span class="layer-step">CAPA 3 · WORKER IA</span>
+        <span
+          class="status-badge"
+          [class.badge-busy]="workerStatus?.status === 'ANALYZING' || workerStatus?.status === 'STARTING_GPU'"
+          [class.badge-ok]="workerStatus?.status === 'DONE' || workerStatus?.status === 'CACHED'"
+          [class.badge-err]="workerStatus?.status === 'ERROR'"
+        >
+          {{ workerStatus?.status || 'IDLE' }}
+        </span>
+      </div>
+      <h3>Modal · CombatAnalyzer</h3>
+      <p class="layer-tech">6 vCPU OpenVINO · tesserocr C++ · TkdTemporalNet</p>
+      <div class="layer-metrics">
+        <div class="metric-row">
+          <span>Estado actual</span>
+          <strong class="truncate" [title]="workerStatus?.message || 'En espera'">
+            {{ workerStatus?.message || 'En espera de combate' }}
+          </strong>
+        </div>
+        <div class="metric-row">
+          <span>Video / Revisión</span>
+          <strong>{{ workerStatus?.videoId || '-' }} · rev {{ workerStatus?.revision ?? 0 }}</strong>
+        </div>
+        <div class="metric-row">
+          <span>Pipeline IA</span>
+          <strong>Buffer 2.65s (15 FPS) + Red BiGRU</strong>
+        </div>
+      </div>
+    </article>
+
+    <!-- Capa 4: Storage & Dataset Modal -->
+    <article class="layer-card" [class.layer-ok]="storageOnline()" [class.layer-err]="!storageOnline()">
+      <div class="layer-top">
+        <span class="layer-step">CAPA 4 · STORAGE &amp; IA</span>
+        <span class="status-badge" [class.badge-ok]="storageOnline()" [class.badge-err]="!storageOnline()">
+          {{ storageOnline() ? 'UP · ' + (storageLatencyMs() ?? 0) + ' ms' : 'SIN RESPUESTA' }}
+        </span>
+      </div>
+      <h3>Modal · Volume &amp; Dataset</h3>
+      <p class="layer-tech">FastAPI · os.pwrite · ffmpeg +faststart · Range 206</p>
+      <div class="layer-metrics">
+        <div class="metric-row">
+          <span>Videos .mp4 en nube</span>
+          <strong>{{ cloudVideos.length }} ({{ formatBytes(totalStorageBytes()) }})</strong>
+        </div>
+        <div class="metric-row">
+          <span>Clips IA recolectados</span>
+          <strong>{{ datasetCount() }} clips (.npz + .jpg)</strong>
+        </div>
+        <div class="metric-row">
+          <span>Motor storage</span>
+          <strong>{{ storageHealth()?.storage || 'modal-volume' }}</strong>
+        </div>
+      </div>
+    </article>
+  </div>
+
+  <!-- Fila principal: Consola de Logs en vivo + Estado de Caché y Arquitectura -->
+  <div class="dash-main-grid">
+    <!-- Consola de Logs en vivo -->
+    <section class="panel console-panel">
+      <div class="panel-header">
+        <div>
+          <h3>Consola de Logs en Vivo</h3>
+          <span class="panel-sub">Eventos SSE, triggers a Modal, cambios de estado y acciones IA</span>
+        </div>
+        <div class="console-tools">
+          <span class="count-chip">{{ filteredLogs().length }} líneas</span>
+          <button type="button" class="mini-btn" (click)="clearVisibleLogs()">Limpiar</button>
+        </div>
+      </div>
+
+      <div class="filter-bar">
+        @for (layer of layerFilters; track layer) {
+          <button
+            type="button"
+            class="filter-pill"
+            [class.filter-active]="selectedLayer() === layer"
+            (click)="selectLayer(layer)"
+          >
+            {{ layer === 'ALL' ? 'TODOS' : layer }}
+          </button>
+        }
+      </div>
+
+      <div class="log-stream">
+        @if (filteredLogs().length === 0) {
+          <div class="empty-box">
+            Sin logs aún en esta categoría. Carga un video o pulsa <strong>Probar SSE</strong> para ver el flujo en tiempo real.
+          </div>
+        } @else {
+          @for (entry of filteredLogs(); track entry.id + '-' + entry.timestamp) {
+            <div class="log-line" [class]="'lvl-' + (entry.level || 'INFO').toLowerCase()">
+              <span class="log-time">{{ formatLogTime(entry.timestamp) }}</span>
+              <span class="log-layer" [class]="'layer-tag-' + (entry.layer || 'BROKER').toLowerCase()">
+                {{ entry.layer }}
+              </span>
+              <div class="log-body">
+                <div class="log-msg">{{ entry.message }}</div>
+                @if (entry.detail) {
+                  <div class="log-detail">{{ entry.detail }}</div>
+                }
+              </div>
+            </div>
+          }
+        }
+      </div>
+    </section>
+
+    <!-- Columna derecha: Cómo funciona cada pieza + Caché activa -->
+    <aside class="side-panels">
+      <!-- Caché VOD en Render -->
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h3>Caché VOD Activa (Render)</h3>
+            <span class="panel-sub">Puntos listos en RAM para sincronización instantánea</span>
+          </div>
+        </div>
+
+        @if (cachedVideosEntries().length === 0) {
+          <div class="empty-box compact">
+            No hay videos cacheados en memoria todavía (se llenan al analizar un combate).
+          </div>
+        } @else {
+          <div class="cache-list">
+            @for (item of cachedVideosEntries(); track item.videoId) {
+              <div class="cache-row">
+                <div>
+                  <strong class="mono">{{ item.videoId }}</strong>
+                  <span class="cache-count">{{ item.count }} técnicas</span>
+                </div>
+                <button
+                  type="button"
+                  class="mini-btn mini-btn-danger"
+                  (click)="clearVideoCache(item.videoId)"
+                >
+                  Limpiar
+                </button>
+              </div>
+            }
+          </div>
+        }
+      </section>
+
+      <!-- Guía rápida de arquitectura -->
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h3>Cómo fluye cada acción</h3>
+            <span class="panel-sub">Recorrido de un golpe desde el video hasta el HUD</span>
+          </div>
+        </div>
+        <ol class="flow-steps">
+          <li>
+            <strong>1. Subida rápida (+faststart):</strong> <code>web-hud</code> envía 3 bloques de 4 MB en paralelo a <code>video_api</code>, que escribe con <code>os.pwrite</code> y re-empaqueta con <code>ffmpeg</code>.
+          </li>
+          <li>
+            <strong>2. Sesión reactiva:</strong> al dar Play/Seek, <code>event-broker</code> (WebFlux/Netty) verifica caché y dispara el webhook asíncrono a Modal sin bloquear.
+          </li>
+          <li>
+            <strong>3. Lectura veloz + Buffer retroactivo:</strong> <code>tesserocr</code> C++ (~6 ms) detecta el cambio del marcador oficial y congela los últimos 2.65s a 15 FPS.
+          </li>
+          <li>
+            <strong>4. OpenVINO + TkdTemporalNet:</strong> solo sobre esa ventana corre YOLOv8-pose + la red neuronal <code>1D-CNN/BiGRU</code> (&lt;1 ms) para alinear el impacto y distinguir giro real vs. combinación.
+          </li>
+          <li>
+            <strong>5. Push SSE al HUD:</strong> el evento viaja por <code>Sinks.Many</code> al navegador y se sincroniza al segundo exacto del video.
+          </li>
+        </ol>
+        <div class="endpoints-box">
+          <div><span>Broker:</span> <code class="truncate">{{ endpoints.brokerUrl }}</code></div>
+          <div><span>Storage:</span> <code class="truncate">{{ endpoints.storageUrl }}</code></div>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <!-- Galería del Auto-Dataset de la Red Neuronal -->
+  <section class="panel dataset-panel">
+    <div class="panel-header">
+      <div>
+        <h3>Auto-Dataset de Entrenamiento (<code>TkdTemporalNet</code>)</h3>
+        <span class="panel-sub">
+          Clips reales capturados automáticamente en Modal Volume (tira de 3 frames: antes · impacto · después)
+        </span>
+      </div>
+      <span class="count-chip">{{ datasetCount() }} clips totales</span>
+    </div>
+
+    @if (parsedClips().length === 0) {
+      <div class="empty-box compact">
+        Aún no hay clips en <code>/dataset</code>. Analiza un combate en la vista <strong>Combate HUD</strong> para que el worker recolecte ejemplos reales automáticamente.
+      </div>
+    } @else {
+      <div class="clips-grid">
+        @for (item of parsedClips(); track item.clip.clipId) {
+          <article class="clip-card">
+            <div class="clip-head">
+              <span
+                class="clip-comp"
+                [class.comp-chung]="item.competitor === 'CHUNG'"
+                [class.comp-hong]="item.competitor === 'HONG'"
+              >
+                {{ item.competitor }}
+                @if (item.points > 0) { +{{ item.points }} }
+              </span>
+              <span class="mono clip-ts">{{ formatVideoSec(item.timestampSec) }}</span>
+            </div>
+
+            @if (item.clip.thumbUrl) {
+              <img
+                class="clip-thumb"
+                [src]="item.clip.thumbUrl"
+                [alt]="'Impacto ' + item.clip.clipId"
+                loading="lazy"
+              />
+            }
+
+            <div class="clip-foot">
+              <span class="truncate" [title]="item.clip.clipId">{{ item.videoTag }}</span>
+              <a
+                class="clip-link"
+                [href]="item.clip.npzUrl"
+                target="_blank"
+                rel="noopener"
+              >
+                .npz ({{ formatBytes(item.clip.sizeBytes) }})
+              </a>
+            </div>
+          </article>
+        }
+      </div>
+    }
+  </section>
+</section>

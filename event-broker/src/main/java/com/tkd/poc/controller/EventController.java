@@ -25,8 +25,11 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -44,6 +47,7 @@ public class EventController {
     private static final int MAX_CACHED_EVENTS_PER_VIDEO = 500;
     private static final int MAX_CACHED_VIDEOS = 25;
     private static final int MAX_REPLAY_EVENTS = 200;
+    private static final int MAX_SYSTEM_LOGS = 150;
     private static final long ACTIVE_ANALYSIS_TTL_MS = 240_000L;
     private static final double ANALYSIS_WINDOW_SECONDS = 890.0;
 
@@ -51,12 +55,25 @@ public class EventController {
 
     private record StoredSseEvent(long id, ServerSentEvent<Object> sse) {}
 
+    public record SystemLogEntry(
+            long id,
+            String timestamp,
+            String layer,
+            String level,
+            String message,
+            String detail
+    ) {}
+
     // Multicast reactivo no bloqueante: clientes lentos nunca frenan al worker ni al resto de clientes
     private final Sinks.Many<ServerSentEvent<Object>> eventSink =
             Sinks.many().multicast().directBestEffort();
     private final ConcurrentLinkedDeque<StoredSseEvent> replayBuffer = new ConcurrentLinkedDeque<>();
+    private final ConcurrentLinkedDeque<SystemLogEntry> systemLogs = new ConcurrentLinkedDeque<>();
     private final AtomicLong eventIdSeq = new AtomicLong(0);
+    private final AtomicLong logIdSeq = new AtomicLong(0);
+    private final AtomicLong totalEventsIngested = new AtomicLong(0);
     private final AtomicInteger activeSseClients = new AtomicInteger(0);
+    private final long startedAtMs = System.currentTimeMillis();
 
     private final AtomicInteger testCounter = new AtomicInteger(0);
     private final AtomicReference<SesionVideo> currentSession = new AtomicReference<>();
@@ -92,6 +109,32 @@ public class EventController {
                 "cloudWorkerConfigured", String.valueOf(!workerWebhookUrl.isEmpty()),
                 "activeSseClients", String.valueOf(activeSseClients.get())
         )));
+    }
+
+    @GetMapping("/telemetry")
+    public Mono<ResponseEntity<Map<String, Object>>> telemetry() {
+        Map<String, Integer> cachedCounts = new LinkedHashMap<>();
+        vodCache.forEach((vid, list) -> cachedCounts.put(vid, list.size()));
+
+        Map<String, Object> snapshot = new LinkedHashMap<>();
+        snapshot.put("status", "UP");
+        snapshot.put("engine", "webflux-netty");
+        snapshot.put("uptimeSeconds", Math.max(0L, (System.currentTimeMillis() - startedAtMs) / 1000L));
+        snapshot.put("cloudWorkerConfigured", !workerWebhookUrl.isEmpty());
+        snapshot.put("activeSseClients", activeSseClients.get());
+        snapshot.put("replayBufferSize", replayBuffer.size());
+        snapshot.put("totalEventsIngested", totalEventsIngested.get());
+        snapshot.put("cachedVideos", cachedCounts);
+        snapshot.put("currentSession", currentSession.get());
+        snapshot.put("workerStatus", currentWorkerStatus.get());
+        return Mono.just(ResponseEntity.ok(snapshot));
+    }
+
+    @GetMapping("/logs")
+    public Mono<ResponseEntity<List<SystemLogEntry>>> obtenerLogs() {
+        List<SystemLogEntry> latestFirst = new ArrayList<>(systemLogs);
+        latestFirst.sort(Comparator.comparingLong(SystemLogEntry::id).reversed());
+        return Mono.just(ResponseEntity.ok(latestFirst));
     }
 
     @PostMapping("/sesion")
@@ -151,6 +194,12 @@ public class EventController {
         currentSession.set(saved);
         log.info("[TKD SESSION] rev={} | videoId={} | t={}s | cached={} | active={} | url={}",
                 saved.revision(), saved.videoId(), saved.startSeconds(), coveredByCache, alreadyAnalyzingRange, saved.url());
+        recordSystemLog(
+                "BROKER",
+                "INFO",
+                "Sesión sincronizada rev=" + saved.revision() + " · " + saved.videoId() + " (t=" + Math.round(saved.startSeconds()) + "s)",
+                "cached=" + coveredByCache + ", active=" + alreadyAnalyzingRange
+        );
         broadcastEvent("sesion", saved, false);
 
         if (coveredByCache) {
@@ -218,6 +267,7 @@ public class EventController {
         vodCache.remove(key);
         analysisWindows.remove(key);
         log.info("[TKD CACHE] Caché eliminada para videoId={}", key);
+        recordSystemLog("CACHE", "WARN", "Caché eliminada para " + key, "Se reanalizará desde cero en el próximo play");
         return Mono.just(ResponseEntity.ok(Map.of("cleared", true, "videoId", key)));
     }
 
@@ -301,6 +351,13 @@ public class EventController {
             cacheEvent(targetVideoId, evento);
         }
 
+        totalEventsIngested.incrementAndGet();
+        recordSystemLog(
+                "AI",
+                "OK",
+                evento.competidor() + " +" + evento.puntos() + " · " + evento.tecnica() + " (t=" + evento.timestampVideo() + "s)",
+                evento.explicacion()
+        );
         broadcastEvent("tecnica", evento, true);
         return Mono.just(ResponseEntity.ok(evento));
     }
@@ -344,6 +401,13 @@ public class EventController {
         log.info("[TKD TEST EVENT] Emitiendo evento simulado: {} | {} (+{} pts) | t={}s",
                 simulado.competidor(), simulado.tecnica(), simulado.puntos(), simulado.timestampVideo());
 
+        totalEventsIngested.incrementAndGet();
+        recordSystemLog(
+                "BROKER",
+                "INFO",
+                "Evento simulado: " + simulado.competidor() + " +" + simulado.puntos() + " · " + simulado.tecnica(),
+                "t=" + simulado.timestampVideo() + "s"
+        );
         broadcastEvent("tecnica", simulado, true);
         return Mono.just(ResponseEntity.ok(simulado));
     }
@@ -393,6 +457,15 @@ public class EventController {
         currentWorkerStatus.set(status);
         log.info("[TKD WORKER] {} | rev={} | vid={} | {}",
                 status.status(), status.revision(), status.videoId(), status.message());
+        String lvl = "ERROR".equals(status.status())
+                ? "ERROR"
+                : ("DONE".equals(status.status()) || "CACHED".equals(status.status()) ? "OK" : "INFO");
+        recordSystemLog(
+                "WORKER",
+                lvl,
+                "[" + status.status() + "] " + status.message(),
+                "videoId=" + status.videoId() + " · rev=" + status.revision()
+        );
         broadcastEvent("worker_status", status, false);
     }
 
@@ -421,6 +494,12 @@ public class EventController {
                         result -> {
                             int statusCode = result.getKey();
                             log.info("[TKD MODAL WEBHOOK] status={} | body={}", statusCode, result.getValue());
+                            recordSystemLog(
+                                    "WORKER",
+                                    statusCode >= 400 ? "ERROR" : "OK",
+                                    "Modal trigger HTTP " + statusCode + " (" + session.videoId() + ")",
+                                    result.getValue()
+                            );
                             if (statusCode >= 400) {
                                 if (!session.videoId().isEmpty()) {
                                     analysisWindows.remove(session.videoId());
@@ -464,5 +543,22 @@ public class EventController {
         }
 
         eventSink.tryEmitNext(sse);
+    }
+
+    private void recordSystemLog(String layer, String level, String message, String detail) {
+        long id = logIdSeq.incrementAndGet();
+        SystemLogEntry entry = new SystemLogEntry(
+                id,
+                Instant.now().toString(),
+                layer,
+                level,
+                message != null ? message : "",
+                detail != null ? detail : ""
+        );
+        systemLogs.addLast(entry);
+        while (systemLogs.size() > MAX_SYSTEM_LOGS) {
+            systemLogs.pollFirst();
+        }
+        broadcastEvent("sys_log", entry, false);
     }
 }

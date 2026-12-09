@@ -35,6 +35,7 @@ import {
   EventStreamService,
   SseConnectionState,
 } from './services/event-stream.service';
+import { SystemDashboardComponent } from './components/system-dashboard/system-dashboard.component';
 
 interface SessionSyncRequest {
   videoId: string;
@@ -46,7 +47,7 @@ interface SessionSyncRequest {
 @Component({
   selector: 'app-root',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [CommonModule, FormsModule, SystemDashboardComponent],
   templateUrl: './app.component.html',
   styleUrl: './app.component.css',
 })
@@ -64,6 +65,9 @@ export class AppComponent implements OnInit, OnDestroy {
   mp4FileInputRef?: ElementRef<HTMLInputElement>;
 
   videoInput = 'https://www.youtube.com/watch?v=BrAVR_Zo3sQ&t=7508s';
+  readonly activeView = signal<'hud' | 'dashboard'>(
+    typeof window !== 'undefined' && window.location.hash === '#dashboard' ? 'dashboard' : 'hud'
+  );
   readonly inputError = signal<string | null>(null);
   readonly playerMode = signal<'youtube' | 'mp4'>('youtube');
   readonly mp4StreamUrl = signal<string | null>(null);
@@ -211,6 +215,16 @@ export class AppComponent implements OnInit, OnDestroy {
           // Silencioso si el almacenamiento cloud aún está en arranque en frío
         },
       });
+  }
+
+  setActiveView(view: 'hud' | 'dashboard'): void {
+    this.activeView.set(view);
+    if (typeof window !== 'undefined') {
+      const targetHash = view === 'dashboard' ? '#dashboard' : '#hud';
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(null, '', targetHash);
+      }
+    }
   }
 
   triggerMp4UploadPicker(): void {
