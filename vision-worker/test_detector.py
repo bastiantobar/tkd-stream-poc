@@ -187,9 +187,70 @@ def test_scoreboard_locator_and_event_engine() -> None:
     assert sb.high_water_score == (0, 0)
 
 
+def test_youtube_cookies_and_live_reconnect() -> None:
+    import os
+    import tempfile
+
+    # 1) Opciones por defecto: HLS/720p y player_client ['web', 'android']
+    base_opts = detector.build_ydl_opts()
+    assert "best[height<=720][protocol^=m3u8]" in str(base_opts["format"])
+    assert base_opts["extractor_args"] == {"youtube": {"player_client": ["web", "android"]}}
+    assert "cookiefile" not in base_opts
+    assert "cookiesfrombrowser" not in base_opts
+
+    # 2) --cookies-browser
+    browser_opts = detector.build_ydl_opts(cookies_browser="firefox")
+    assert browser_opts["cookiesfrombrowser"] == ("firefox",)
+    assert "cookiefile" not in browser_opts
+
+    # 3) --cookies-file existente tiene prioridad sobre --cookies-browser
+    fd, tmp_cookies = tempfile.mkstemp(prefix="test_cookies_", suffix=".txt")
+    os.close(fd)
+    fd_mp4, tmp_mp4 = tempfile.mkstemp(prefix="test_fight_", suffix=".mp4")
+    os.close(fd_mp4)
+    try:
+        file_opts = detector.build_ydl_opts(cookies_path=tmp_cookies, cookies_browser="chrome")
+        assert file_opts["cookiefile"] == tmp_cookies
+        assert "cookiesfrombrowser" not in file_opts
+
+        # 4) Archivo local .mp4 omite yt-dlp y retorna (path, False)
+        local_url, is_live = detector.extract_stream_url(tmp_mp4)
+        assert local_url == tmp_mp4 and is_live is False
+    finally:
+        os.remove(tmp_cookies)
+        os.remove(tmp_mp4)
+
+    # 5) Reconexión automática en vivo: recupera tras 2 fallos dentro del límite de 5 intentos
+    class _FakeCap:
+        def isOpened(self) -> bool:
+            return True
+
+    attempts = {"n": 0}
+    orig_open = detector.open_video_source
+
+    def _mock_open(url, start_sec, cookies_path=None, cookies_browser=None):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise RuntimeError("segmento m3u8 caducado")
+        return _FakeCap(), True, 30.0
+
+    detector.open_video_source = _mock_open
+    try:
+        cap, live_flag, fps = detector.reconnect_live_stream(
+            "https://www.youtube.com/watch?v=live1234567",
+            max_attempts=5,
+            retry_delay=0.0,
+        )
+        assert cap is not None and live_flag is True and fps == 30.0
+        assert attempts["n"] == 3
+    finally:
+        detector.open_video_source = orig_open
+
+
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
     test_body_and_head_kick_rules_and_cooldown()
     test_session_helpers_and_engine_reset()
     test_scoreboard_locator_and_event_engine()
+    test_youtube_cookies_and_live_reconnect()
     print("[OK] Todas las pruebas de vision-worker pasaron correctamente.")

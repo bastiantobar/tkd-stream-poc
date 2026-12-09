@@ -47,14 +47,26 @@ Luego abre en tu navegador: **http://localhost:4200**
 
 ### Terminal 3 — Worker de Visión Artificial (`vision-worker/`)
 
-Sustituye `<URL_YOUTUBE>` por un combate de World Taekwondo en YouTube (idealmente toma lateral fija):
+Sustituye `<URL_YOUTUBE>` por un combate de World Taekwondo (VOD o **YouTube Live**) o una ruta local `.mp4`:
 
 ```powershell
 cd vision-worker
-.\venv\Scripts\python.exe detector.py --url "<URL_YOUTUBE>" --show
+
+# 1) YouTube / YouTube Live usando cookies directas de tu navegador (recomendado en local)
+.\venv\Scripts\python.exe detector.py --url "<URL_YOUTUBE>" --cookies-browser firefox --show
+# o con Chrome / Edge / Brave:
+.\venv\Scripts\python.exe detector.py --url "<URL_YOUTUBE>" --cookies-browser chrome --show
+
+# 2) YouTube / YouTube Live usando un archivo cookies.txt (formato Netscape)
+.\venv\Scripts\python.exe detector.py --url "<URL_YOUTUBE>" --cookies-file cookies.txt --show
+
+# 3) Archivo local .mp4 (omite yt-dlp y abre directo con OpenCV)
+.\venv\Scripts\python.exe detector.py --url ".\combate.mp4" --show
 ```
 
-> El flag `--show` es opcional y abre la ventana de OpenCV con las cajas `CHUNG`/`HONG`, keypoints y contadores de frames en tiempo real (pulsa `q` para cerrar).
+> - El flag `--show` es opcional y abre la ventana de OpenCV con las cajas `CHUNG`/`HONG`, keypoints y contadores de frames en tiempo real (pulsa `q` para cerrar).
+> - En transmisiones en vivo (**YouTube Live / HLS**), el worker aplica `OPENCV_FFMPEG_CAPTURE_OPTIONS`, usa un reloj relativo estable para `timestampVideo` y reconecta automáticamente (hasta 5 intentos) si caduca un segmento `.m3u8`.
+> - **Seguridad**: `**/cookies.txt` está excluido en `.gitignore` para evitar subir credenciales de sesión al repositorio.
 
 ---
 

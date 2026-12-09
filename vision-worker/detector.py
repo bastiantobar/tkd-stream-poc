@@ -47,6 +47,9 @@ MIN_FRAMES_BODY_KICK = 4      # BANDAL_CHAGUI (+2 pts)
 DEFAULT_COOLDOWN_SEC = 1.2
 DEFAULT_ENDPOINT = "http://localhost:8080/api/eventos"
 DEFAULT_MODEL = "yolov8n-pose.pt"
+FFMPEG_LIVE_OPTIONS = "reconnect;1|reconnect_streamed;1|reconnect_delay_max;5"
+MAX_LIVE_RECONNECT_ATTEMPTS = 5
+LIVE_RECONNECT_DELAY_SEC = 2.0
 
 # Definición de técnicas WT y mensajes para espectadores principiantes
 TECHNIQUES = {
@@ -142,39 +145,58 @@ def parse_start_seconds(url: str, override: Optional[float] = None) -> float:
     return 0.0
 
 
-def extract_stream_url(
-    url_or_path: str,
+def build_ydl_opts(
     cookies_path: Optional[str] = None,
-) -> Tuple[str, bool]:
+    cookies_browser: Optional[str] = None,
+) -> Dict[str, object]:
     """
-    Extrae la URL directa del stream (máximo 720p) usando yt-dlp sin descargar
-    el video completo. Si se pasa una ruta local existente, la devuelve directa.
-    Retorna (stream_url, is_live).
+    Construye opciones de yt-dlp optimizadas para YouTube Live (HLS <= 720p) y VOD H.264,
+    con soporte flexible para --cookies-file (prioritario si existe) o --cookies-browser.
     """
-    if os.path.exists(url_or_path):
-        return url_or_path, False
-
-    parsed_direct = urlparse(url_or_path)
-    if parsed_direct.scheme in ("http", "https") and re.search(
-        r"\.(mp4|webm|mov|m4v|mkv|m3u8)$", parsed_direct.path, re.IGNORECASE
-    ):
-        return url_or_path, parsed_direct.path.lower().endswith(".m3u8")
-
     ydl_opts: Dict[str, object] = {
         "format": (
+            "best[height<=720][protocol^=m3u8]/"
             "bestvideo[height<=720][ext=mp4][vcodec^=avc1][protocol^=http]/"
-            "bestvideo[height<=720][ext=mp4][vcodec^=avc1]/"
             "best[height<=720][vcodec^=avc1][ext=mp4]/"
-            "best[height<=720][vcodec!=none][acodec!=none][ext=mp4]/"
-            "bestvideo[height<=720][vcodec!=av01]/"
-            "best[height<=720]/bestvideo/best"
+            "best[height<=720]/best"
         ),
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["web", "android"],
+            }
+        },
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
     }
     if cookies_path and os.path.exists(cookies_path):
         ydl_opts["cookiefile"] = cookies_path
+    elif cookies_browser and cookies_browser.strip():
+        ydl_opts["cookiesfrombrowser"] = (cookies_browser.strip(),)
+    return ydl_opts
+
+
+def extract_stream_url(
+    url_or_path: str,
+    cookies_path: Optional[str] = None,
+    cookies_browser: Optional[str] = None,
+) -> Tuple[str, bool]:
+    """
+    Extrae la URL directa del stream (HLS o <= 720p) usando yt-dlp sin descargar
+    el video completo. Si se pasa una ruta de archivo local existente (.mp4), omite
+    yt-dlp y la devuelve directa. Retorna (stream_url, is_live).
+    """
+    if os.path.exists(url_or_path):
+        return url_or_path, False
+
+    parsed_direct = urlparse(url_or_path)
+    if parsed_direct.scheme not in ("http", "https"):
+        return url_or_path, False
+
+    if re.search(r"\.(mp4|webm|mov|m4v|mkv|m3u8)$", parsed_direct.path, re.IGNORECASE):
+        return url_or_path, parsed_direct.path.lower().endswith(".m3u8")
+
+    ydl_opts = build_ydl_opts(cookies_path=cookies_path, cookies_browser=cookies_browser)
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url_or_path, download=False)
@@ -1277,9 +1299,16 @@ def parse_args() -> argparse.Namespace:
         help="Desplazamiento en segundos sumado a timestampVideo para calibrar sincronismo (default: 0.0).",
     )
     parser.add_argument(
+        "--cookies-file",
         "--cookies",
+        dest="cookies_file",
         default=None,
-        help="Ruta opcional a un archivo cookies.txt de YouTube para yt-dlp (útil en nube).",
+        help="Ruta opcional a un archivo cookies.txt en formato Netscape para yt-dlp.",
+    )
+    parser.add_argument(
+        "--cookies-browser",
+        default=None,
+        help="Navegador local del cual extraer cookies para yt-dlp (ej. chrome, firefox, edge, brave).",
     )
     parser.add_argument(
         "--device",
@@ -1404,11 +1433,31 @@ def open_video_source(
     url_or_path: str,
     start_sec: float,
     cookies_path: Optional[str] = None,
+    cookies_browser: Optional[str] = None,
 ) -> Tuple[Optional[cv2.VideoCapture], bool, float]:
-    """Abre un stream de YouTube (o archivo local) y lo posiciona en start_sec."""
-    print(f"[INFO] Extrayendo stream <= 720p desde: {url_or_path}", flush=True)
-    stream_url, is_live = extract_stream_url(url_or_path, cookies_path=cookies_path)
-    cap = cv2.VideoCapture(stream_url)
+    """
+    Abre un stream remoto (YouTube Live/VOD o HLS) con opciones FFmpeg de reconexión
+    o un archivo local (.mp4) directamente con OpenCV, y lo posiciona en start_sec.
+    """
+    is_local_file = os.path.exists(url_or_path)
+    if is_local_file:
+        print(f"[INFO] Abriendo archivo local con OpenCV: {url_or_path}", flush=True)
+        stream_url, is_live = url_or_path, False
+    else:
+        print(f"[INFO] Extrayendo stream <= 720p desde: {url_or_path}", flush=True)
+        stream_url, is_live = extract_stream_url(
+            url_or_path,
+            cookies_path=cookies_path,
+            cookies_browser=cookies_browser,
+        )
+
+    is_remote_stream = urlparse(stream_url).scheme in ("http", "https", "rtmp", "rtsp")
+    if is_remote_stream:
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = FFMPEG_LIVE_OPTIONS
+        cap = cv2.VideoCapture(stream_url, cv2.CAP_FFMPEG)
+    else:
+        cap = cv2.VideoCapture(stream_url)
+
     if not cap.isOpened():
         print("[ERROR] No se pudo abrir el stream de video con OpenCV.", file=sys.stderr)
         return None, is_live, 30.0
@@ -1423,6 +1472,50 @@ def open_video_source(
     return cap, is_live, fps
 
 
+def reconnect_live_stream(
+    url: str,
+    cookies_path: Optional[str] = None,
+    cookies_browser: Optional[str] = None,
+    max_attempts: int = MAX_LIVE_RECONNECT_ATTEMPTS,
+    retry_delay: float = LIVE_RECONNECT_DELAY_SEC,
+) -> Tuple[Optional[cv2.VideoCapture], bool, float]:
+    """
+    Reintenta extraer un manifiesto actualizado con yt-dlp y reabrir VideoCapture
+    cuando caduca un segmento .m3u8 o se corta temporalmente un stream en vivo.
+    """
+    for attempt in range(1, max(1, int(max_attempts)) + 1):
+        print(
+            f"[LIVE RECONNECT] Intento {attempt}/{max_attempts} en {retry_delay:.1f}s "
+            f"para refrescar el stream en vivo...",
+            flush=True,
+        )
+        if retry_delay > 0:
+            time.sleep(retry_delay)
+        try:
+            new_cap, new_is_live, new_fps = open_video_source(
+                url,
+                0.0,
+                cookies_path=cookies_path,
+                cookies_browser=cookies_browser,
+            )
+            if new_cap is not None and new_cap.isOpened():
+                print("[LIVE RECONNECT] Stream en vivo restablecido correctamente.", flush=True)
+                return new_cap, new_is_live, new_fps
+        except Exception as exc:
+            print(
+                f"[LIVE RECONNECT] Error en intento {attempt}/{max_attempts}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    print(
+        f"[ERROR] No se pudo reconectar el stream en vivo tras {max_attempts} intentos.",
+        file=sys.stderr,
+        flush=True,
+    )
+    return None, True, 30.0
+
+
 def analyze_video_once(
     url: str,
     endpoint: str,
@@ -1435,6 +1528,7 @@ def analyze_video_once(
     max_video_seconds: float = 900.0,
     max_wall_seconds: float = 240.0,
     cookies_path: Optional[str] = None,
+    cookies_browser: Optional[str] = None,
     no_zoom: bool = False,
     imgsz: int = 640,
     conf: float = 0.35,
@@ -1483,11 +1577,18 @@ def analyze_video_once(
         last_ocr_video_ts = -999.0
         combat_frames_without_scoreboard = 0
 
-        cap, is_live, fps = open_video_source(url, start_sec, cookies_path=cookies_path)
+        cap, is_live, fps = open_video_source(
+            url,
+            start_sec,
+            cookies_path=cookies_path,
+            cookies_browser=cookies_browser,
+        )
         if cap is None:
             msg = "No se pudo abrir el stream de video desde YouTube."
             notify_worker_status(endpoint, "ERROR", msg, video_id=vid, revision=revision)
             return {"status": "error", "message": msg, "videoId": vid, "eventsSent": 0}
+
+        live_clock_start = time.monotonic()
 
         notify_worker_status(
             endpoint,
@@ -1533,13 +1634,23 @@ def analyze_video_once(
 
             ok, frame = cap.read()
             if not ok or frame is None:
+                if is_live:
+                    cap.release()
+                    cap, is_live, fps = reconnect_live_stream(
+                        url,
+                        cookies_path=cookies_path,
+                        cookies_browser=cookies_browser,
+                    )
+                    if cap is None:
+                        break
+                    continue
                 break
 
             frame_idx += 1
             processed_idx += 1
 
             if is_live:
-                video_ts = now_wall - start_wall
+                video_ts = round(time.monotonic() - live_clock_start, 2)
             else:
                 pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
                 if pos_msec and pos_msec > 0:
@@ -1721,7 +1832,10 @@ def main() -> int:
         start_sec = parse_start_seconds(args.url, args.start)
         try:
             cap, is_live, fps = open_video_source(
-                current_url, start_sec, cookies_path=args.cookies
+                current_url,
+                start_sec,
+                cookies_path=args.cookies_file,
+                cookies_browser=args.cookies_browser,
             )
         except Exception as exc:
             print(f"[ERROR] No se pudo abrir --url inicial: {exc}", file=sys.stderr)
@@ -1736,6 +1850,7 @@ def main() -> int:
     frame_idx = 0
     processed_idx = 0
     start_wall = time.monotonic()
+    live_clock_start = start_wall
     last_log_wall = start_wall
     last_wait_log = 0.0
 
@@ -1788,7 +1903,10 @@ def main() -> int:
                                 cap = None
                             try:
                                 cap, is_live, fps = open_video_source(
-                                    new_url, new_start, cookies_path=args.cookies
+                                    new_url,
+                                    new_start,
+                                    cookies_path=args.cookies_file,
+                                    cookies_browser=args.cookies_browser,
                                 )
                                 current_url = new_url
                                 current_vid = new_vid
@@ -1797,6 +1915,7 @@ def main() -> int:
                                 frame_idx = 0
                                 processed_idx = 0
                                 start_wall = time.monotonic()
+                                live_clock_start = start_wall
                                 last_log_wall = start_wall
                                 if cap is not None:
                                     print(
@@ -1832,6 +1951,24 @@ def main() -> int:
 
             ok, frame = cap.read()
             if not ok or frame is None:
+                if is_live and current_url:
+                    print(
+                        "[WARN] Pérdida de lectura en transmisión en vivo. Intentando reconexión HLS...",
+                        flush=True,
+                    )
+                    cap.release()
+                    cap, is_live, fps = reconnect_live_stream(
+                        current_url,
+                        cookies_path=args.cookies_file,
+                        cookies_browser=args.cookies_browser,
+                    )
+                    if cap is not None:
+                        continue
+                    if not follow_remote:
+                        break
+                    print("[SYNC] Esperando nueva URL o seek desde web-hud...", flush=True)
+                    continue
+
                 print("[INFO] Fin del stream de video.", flush=True)
                 cap.release()
                 cap = None
@@ -1843,7 +1980,7 @@ def main() -> int:
             frame_idx += 1
             processed_idx += 1
             if is_live:
-                video_ts = time.monotonic() - start_wall
+                video_ts = round(time.monotonic() - live_clock_start, 2)
             else:
                 pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
                 if pos_msec and pos_msec > 0:
