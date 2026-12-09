@@ -71,6 +71,7 @@ worker_image = (
             "TESSDATA_PREFIX": "/usr/share/tesseract-ocr/5/tessdata",
         }
     )
+    .run_commands("python -m pip install --upgrade --no-cache-dir 'yt-dlp[default]'")
     .add_local_file(
         local_path=Path(__file__).parent / "detector.py",
         remote_path="/root/detector.py",

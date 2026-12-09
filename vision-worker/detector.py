@@ -230,29 +230,37 @@ def extract_stream_url(
 
     ydl_opts = build_ydl_opts(cookies_path=cookies_path, cookies_browser=cookies_browser)
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url_or_path, download=False)
-        if not info:
-            raise RuntimeError("No se pudo obtener información del video con yt-dlp.")
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url_or_path, download=False)
+    except UnboundLocalError:
+        # Respaldo ante bugs temporales del parser web/ytcfg de yt-dlp (ej. new_player_ytcfg)
+        fallback_opts = dict(ydl_opts)
+        fallback_opts.pop("extractor_args", None)
+        with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+            info = ydl.extract_info(url_or_path, download=False)
 
-        is_live = bool(info.get("is_live", False))
-        stream_url = info.get("url")
-        if not stream_url and "formats" in info:
-            candidates = [
-                f
-                for f in info["formats"]
-                if f.get("url")
-                and f.get("vcodec") != "none"
-                and (f.get("height") or 0) <= 720
-            ]
-            if candidates:
-                candidates.sort(key=lambda f: f.get("height") or 0, reverse=True)
-                stream_url = candidates[0]["url"]
+    if not info:
+        raise RuntimeError("No se pudo obtener información del video con yt-dlp.")
 
-        if not stream_url:
-            raise RuntimeError("yt-dlp no devolvió una URL directa reproducible.")
+    is_live = bool(info.get("is_live", False))
+    stream_url = info.get("url")
+    if not stream_url and "formats" in info:
+        candidates = [
+            f
+            for f in info["formats"]
+            if f.get("url")
+            and f.get("vcodec") != "none"
+            and (f.get("height") or 0) <= 720
+        ]
+        if candidates:
+            candidates.sort(key=lambda f: f.get("height") or 0, reverse=True)
+            stream_url = candidates[0]["url"]
 
-        return stream_url, is_live
+    if not stream_url:
+        raise RuntimeError("yt-dlp no devolvió una URL directa reproducible.")
+
+    return stream_url, is_live
 
 
 def get_valid_point(keypoints: np.ndarray, idx: int, kp_conf: float) -> Optional[Tuple[float, float]]:
