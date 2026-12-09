@@ -1,4 +1,12 @@
 export type Competidor = 'CHUNG' | 'HONG';
+export type ScoreboardProfile = 'AUTO' | 'WT_VERTICAL' | 'HORIZONTAL_CHILE' | 'POSE_ONLY';
+export type ActionClassLabel =
+  | 'DIRECT_BODY'
+  | 'DIRECT_HEAD'
+  | 'SPIN_BODY'
+  | 'SPIN_HEAD'
+  | 'COMBO'
+  | 'PUNCH';
 
 export interface EventoTecnica {
   timestampVideo: number;
@@ -21,6 +29,7 @@ export interface SesionVideo {
   videoId: string;
   startSeconds: number;
   revision?: number;
+  scoreboardProfile?: ScoreboardProfile;
 }
 
 export interface WorkerStatus {
@@ -71,10 +80,21 @@ export interface DatasetClipItem {
   npzUrl: string;
   thumbUrl: string | null;
   sizeBytes: number;
+  savedLabel?: ActionClassLabel | null;
+}
+
+export interface DatasetModelMeta {
+  trainedAt: string;
+  valAcc: number;
+  labeledClips: number;
+  totalClips: number;
+  modelSizeBytes: number;
 }
 
 export interface DatasetResponse {
   count: number;
+  labeledCount?: number;
+  modelMeta?: DatasetModelMeta | null;
   clips: DatasetClipItem[];
 }
 

@@ -749,23 +749,35 @@ def _find_color_digit_boxes(
 
 def locate_scoreboard_boxes(
     frame: np.ndarray,
+    profile: str = "AUTO",
 ) -> Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]]:
     """
     Localiza automáticamente las casillas de puntaje azul (CHUNG) y roja (HONG)
-    del marcador oficial de TV World Taekwondo (apiladas verticalmente arriba-izq
-    o alineadas horizontalmente arriba/abajo).
-    Retorna ((bx, by, bw, bh), (rx, ry, rw, rh)) o None si no detecta marcador TV.
+    según el perfil de transmisión:
+      - AUTO: soporta WT vertical arriba-izq y overlays horizontales (torneos chilenos/OBS).
+      - WT_VERTICAL: prioriza apilado vertical azul arriba / rojo abajo (World Taekwondo).
+      - HORIZONTAL_CHILE: prioriza marcadores horizontales lado a lado (arriba o abajo).
+      - POSE_ONLY: omite OCR del marcador.
     """
+    prof = (profile or "AUTO").strip().upper()
+    if prof == "POSE_ONLY":
+        return None
+
     h_img, w_img = frame.shape[:2]
     if h_img < 120 or w_img < 200:
         return None
 
-    # Buscar primero en el tercio superior (Grand Prix / Mundiales / JJOO), luego banda inferior
-    search_bands = [
-        (0, int(h_img * 0.36), 0, int(w_img * 0.65)),
-        (0, int(h_img * 0.36), 0, w_img),
-        (int(h_img * 0.72), h_img, 0, w_img),
-    ]
+    if prof == "HORIZONTAL_CHILE":
+        search_bands = [
+            (0, int(h_img * 0.34), 0, w_img),
+            (int(h_img * 0.68), h_img, 0, w_img),
+        ]
+    else:
+        search_bands = [
+            (0, int(h_img * 0.36), 0, int(w_img * 0.65)),
+            (0, int(h_img * 0.36), 0, w_img),
+            (int(h_img * 0.70), h_img, 0, w_img),
+        ]
 
     for y1, y2, x1, x2 in search_bands:
         region = frame[y1:y2, x1:x2]
@@ -803,12 +815,17 @@ def locate_scoreboard_boxes(
                 dy = rcy - bcy
                 vert_ok = dx <= (0.05 * w_img) and (0.55 * bh) <= dy <= (2.4 * bh)
 
-                # Caso B: alineados horizontalmente (misma fila, lado a lado)
+                # Caso B: alineados horizontalmente (misma fila, lado a lado — OBS / torneos Chile)
+                max_h_span = 9.0 if prof == "HORIZONTAL_CHILE" else 5.5
                 horiz_ok = (
-                    abs(bcy - rcy) <= (0.04 * h_img)
-                    and (0.65 * bw) <= abs(rcx - bcx) <= (5.0 * bw)
+                    abs(bcy - rcy) <= (0.05 * h_img)
+                    and (0.65 * bw) <= abs(rcx - bcx) <= (max_h_span * bw)
                 )
 
+                if prof == "WT_VERTICAL" and not vert_ok:
+                    continue
+                if prof == "HORIZONTAL_CHILE" and not horiz_ok:
+                    continue
                 if not (vert_ok or horiz_ok):
                     continue
 
@@ -1257,8 +1274,9 @@ class BroadcastScoreboardTracker:
     por diferencia de píxeles y monitoreo de Gam-jeom.
     """
 
-    def __init__(self, stable_frames: int = 3):
+    def __init__(self, stable_frames: int = 3, profile: str = "AUTO"):
         self.engine = ScoreboardEventEngine(stable_frames=stable_frames)
+        self.profile = (profile or "AUTO").strip().upper()
         self.blue_box: Optional[Tuple[int, int, int, int]] = None
         self.red_box: Optional[Tuple[int, int, int, int]] = None
         self.ever_locked: bool = False
@@ -1274,6 +1292,8 @@ class BroadcastScoreboardTracker:
 
     @property
     def available(self) -> bool:
+        if self.profile == "POSE_ONLY":
+            return False
         return tesserocr is not None or pytesseract is not None
 
     def reset(self) -> None:
@@ -1320,7 +1340,7 @@ class BroadcastScoreboardTracker:
             if (video_ts - self._last_locate_ts) < 0.4:
                 return []
             self._last_locate_ts = video_ts
-            found = locate_scoreboard_boxes(frame)
+            found = locate_scoreboard_boxes(frame, profile=self.profile)
             if found is None:
                 return []
             self.blue_box, self.red_box = found
@@ -2134,6 +2154,7 @@ def analyze_video_once(
     preloaded_model: Optional[YOLO] = None,
     preloaded_action_net: Optional[object] = None,
     save_clips_dir: Optional[str] = None,
+    scoreboard_profile: str = "AUTO",
     skip: int = 1,
     offset: float = 0.0,
     max_video_seconds: float = 900.0,
@@ -2191,7 +2212,7 @@ def analyze_video_once(
             min_head_frames=effective_head,
             min_body_frames=effective_body,
         )
-        scoreboard = BroadcastScoreboardTracker(stable_frames=3)
+        scoreboard = BroadcastScoreboardTracker(stable_frames=3, profile=scoreboard_profile)
         frame_buffer: Deque[Tuple[float, np.ndarray]] = deque(maxlen=55)
         last_ocr_video_ts = -999.0
         combat_frames_without_scoreboard = 0

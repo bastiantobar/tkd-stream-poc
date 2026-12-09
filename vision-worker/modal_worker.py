@@ -80,6 +80,10 @@ worker_image = (
         remote_path="/root/action_net.py",
     )
     .add_local_file(
+        local_path=Path(__file__).parent / "train_action_net.py",
+        remote_path="/root/train_action_net.py",
+    )
+    .add_local_file(
         local_path=Path(__file__).parent / "models" / "tkd_action_net.pt",
         remote_path="/root/models/tkd_action_net.pt",
     )
@@ -210,7 +214,13 @@ class CombatAnalyzer:
         try:
             import action_net
 
-            self.action_net = action_net.ActionNetInference("/root/models/tkd_action_net.pt")
+            try:
+                videos_volume.reload()
+            except Exception:
+                pass
+            custom_model = Path(VIDEOS_MOUNT_DIR) / ".models" / "tkd_action_net.pt"
+            chosen_net = str(custom_model) if custom_model.is_file() else "/root/models/tkd_action_net.pt"
+            self.action_net = action_net.ActionNetInference(chosen_net)
         except Exception as exc:
             print(f"[MODAL ENTER] Aviso: ActionNet no cargado ({exc})", flush=True)
 
@@ -225,6 +235,7 @@ class CombatAnalyzer:
         skip: Optional[int] = None,
         offset: float = 0.0,
         max_video_seconds: float = 900.0,
+        scoreboard_profile: str = "AUTO",
     ) -> Dict[str, Any]:
         import sys
 
@@ -265,6 +276,7 @@ class CombatAnalyzer:
                 preloaded_model=self.model,
                 preloaded_action_net=self.action_net,
                 save_clips_dir=clips_dir,
+                scoreboard_profile=scoreboard_profile,
                 skip=effective_skip,
                 offset=float(offset),
                 max_video_seconds=float(max_video_seconds),
@@ -286,6 +298,62 @@ class CombatAnalyzer:
                     os.remove(cookies_file)
                 except OSError:
                     pass
+
+
+@app.function(
+    image=worker_image,
+    cpu=6.0,
+    memory=4096,
+    timeout=300,
+    volumes={VIDEOS_MOUNT_DIR: videos_volume},
+)
+def retrain_action_net_cloud(epochs: int = 22, synthetic_per_class: int = 180) -> Dict[str, Any]:
+    """
+    Reentrena TkdTemporalNet 100% gratis en la nube de Modal usando los clips reales
+    etiquetados en /vol/videos/.dataset/labels.json + Data Augmentation biomecánica.
+    """
+    import json as _json
+    import sys
+    from datetime import datetime, timezone
+
+    if "/root" not in sys.path:
+        sys.path.insert(0, "/root")
+
+    import train_action_net
+
+    videos_volume.reload()
+    ds_dir = Path(VIDEOS_MOUNT_DIR) / ".dataset"
+    labels_path = ds_dir / "labels.json"
+    models_dir = Path(VIDEOS_MOUNT_DIR) / ".models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    out_model = models_dir / "tkd_action_net.pt"
+
+    labeled_count = 0
+    if labels_path.is_file():
+        try:
+            labeled_count = len(_json.loads(labels_path.read_text(encoding="utf-8")))
+        except Exception:
+            labeled_count = 0
+
+    val_acc = train_action_net.train(
+        out_path=out_model,
+        dataset_dir=ds_dir,
+        labels_path=labels_path if labels_path.is_file() else None,
+        synthetic_per_class=int(synthetic_per_class),
+        epochs=int(epochs),
+    )
+
+    meta = {
+        "trainedAt": datetime.now(timezone.utc).isoformat(),
+        "valAcc": round(float(val_acc) * 100.0, 2),
+        "labeledClips": labeled_count,
+        "totalClips": len(list(ds_dir.glob("*.npz"))) if ds_dir.is_dir() else 0,
+        "modelSizeBytes": out_model.stat().st_size if out_model.is_file() else 0,
+    }
+    (models_dir / "train_meta.json").write_text(_json.dumps(meta, indent=2), encoding="utf-8")
+    videos_volume.commit()
+    print(f"[RETRAIN CLOUD] TkdTemporalNet actualizado en Volume: {meta}", flush=True)
+    return meta
 
 
 @app.function(image=web_image, secrets=_SECRETS)
@@ -312,6 +380,7 @@ def trigger_analysis(payload: Dict[str, Any]) -> Dict[str, Any]:
     revision = int(payload.get("revision") or 0)
     skip = int(payload["skip"]) if payload.get("skip") is not None and _USE_GPU else None
     offset = float(payload.get("offset") or 0.0)
+    scoreboard_profile = str(payload.get("scoreboardProfile") or "AUTO").strip().upper()
 
     if not url:
         raise HTTPException(status_code=400, detail="Field 'url' is required")
@@ -324,6 +393,7 @@ def trigger_analysis(payload: Dict[str, Any]) -> Dict[str, Any]:
         revision=revision,
         skip=skip,
         offset=offset,
+        scoreboard_profile=scoreboard_profile,
     )
 
     return {
@@ -333,11 +403,13 @@ def trigger_analysis(payload: Dict[str, Any]) -> Dict[str, Any]:
         "videoId": video_id,
         "startSeconds": start_seconds,
         "revision": revision,
+        "scoreboardProfile": scoreboard_profile,
     }
 
 
 @app.function(
     image=web_image,
+    secrets=_SECRETS,
     volumes={VIDEOS_MOUNT_DIR: videos_volume},
     memory=1024,
     max_containers=1,
@@ -600,26 +672,133 @@ def video_api():
             headers=headers,
         )
 
+    allowed_action_classes = {
+        "DIRECT_BODY",
+        "DIRECT_HEAD",
+        "SPIN_BODY",
+        "SPIN_HEAD",
+        "COMBO",
+        "PUNCH",
+    }
+
+    def _require_admin(request: Request) -> None:
+        expected = os.environ.get("ADMIN_API_KEY", "").strip()
+        if expected:
+            provided = (request.headers.get("x-admin-key") or "").strip()
+            if provided != expected:
+                raise HTTPException(status_code=401, detail="Clave de administrador requerida.")
+
     @api.get("/dataset")
     def list_dataset_clips(request: Request) -> Dict[str, Any]:
-        """Lista los clips reales auto-recolectados (.npz + .jpg) para etiquetar y reentrenar TkdTemporalNet."""
+        """Lista clips reales (.npz + .jpg), etiquetas guardadas y metadatos del modelo entrenado."""
         videos_volume.reload()
         ds_dir = Path(VIDEOS_MOUNT_DIR) / ".dataset"
+        labels_path = ds_dir / "labels.json"
+        meta_path = Path(VIDEOS_MOUNT_DIR) / ".models" / "train_meta.json"
+
+        labels_map: Dict[str, str] = {}
+        if labels_path.is_file():
+            try:
+                labels_map = _json.loads(labels_path.read_text(encoding="utf-8"))
+            except Exception:
+                labels_map = {}
+
+        model_meta: Optional[Dict[str, Any]] = None
+        if meta_path.is_file():
+            try:
+                model_meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                model_meta = None
+
         if not ds_dir.is_dir():
-            return {"count": 0, "clips": []}
+            return {"count": 0, "labeledCount": 0, "modelMeta": model_meta, "clips": []}
+
         base_url = _public_base(request)
         clips = []
         for npz in sorted(ds_dir.glob("*.npz"), key=lambda p: p.stat().st_mtime, reverse=True):
             jpg = npz.with_suffix(".jpg")
+            clip_id = npz.stem
             clips.append(
                 {
-                    "clipId": npz.stem,
+                    "clipId": clip_id,
                     "npzUrl": f"{base_url}/dataset/file/{npz.name}",
                     "thumbUrl": f"{base_url}/dataset/file/{jpg.name}" if jpg.is_file() else None,
                     "sizeBytes": npz.stat().st_size,
+                    "savedLabel": labels_map.get(clip_id),
                 }
             )
-        return {"count": len(clips), "clips": clips}
+        labeled_count = sum(1 for c in clips if c["savedLabel"])
+        return {
+            "count": len(clips),
+            "labeledCount": labeled_count,
+            "modelMeta": model_meta,
+            "clips": clips,
+        }
+
+    @api.post("/dataset/label")
+    async def save_dataset_label(request: Request) -> Dict[str, Any]:
+        _require_admin(request)
+        body = await request.json()
+        clip_id = _sanitize_video_id(str(body.get("clipId") or ""))
+        label = str(body.get("label") or "").strip().upper()
+        if not clip_id or label not in allowed_action_classes:
+            raise HTTPException(status_code=400, detail="clipId o etiqueta inválida.")
+
+        videos_volume.reload()
+        ds_dir = Path(VIDEOS_MOUNT_DIR) / ".dataset"
+        ds_dir.mkdir(parents=True, exist_ok=True)
+        labels_path = ds_dir / "labels.json"
+        labels_map: Dict[str, str] = {}
+        if labels_path.is_file():
+            try:
+                labels_map = _json.loads(labels_path.read_text(encoding="utf-8"))
+            except Exception:
+                labels_map = {}
+
+        labels_map[clip_id] = label
+        labels_path.write_text(_json.dumps(labels_map, indent=2), encoding="utf-8")
+        videos_volume.commit()
+        return {"saved": True, "clipId": clip_id, "label": label, "labeledCount": len(labels_map)}
+
+    @api.delete("/dataset/{clip_id}")
+    def delete_dataset_clip(clip_id: str, request: Request) -> Dict[str, Any]:
+        _require_admin(request)
+        clean = _sanitize_video_id(clip_id)
+        if not clean:
+            raise HTTPException(status_code=400, detail="clipId inválido.")
+        videos_volume.reload()
+        ds_dir = Path(VIDEOS_MOUNT_DIR) / ".dataset"
+        (ds_dir / f"{clean}.npz").unlink(missing_ok=True)
+        (ds_dir / f"{clean}.jpg").unlink(missing_ok=True)
+        labels_path = ds_dir / "labels.json"
+        if labels_path.is_file():
+            try:
+                labels_map = _json.loads(labels_path.read_text(encoding="utf-8"))
+                if clean in labels_map:
+                    del labels_map[clean]
+                    labels_path.write_text(_json.dumps(labels_map, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        videos_volume.commit()
+        return {"deleted": True, "clipId": clean}
+
+    @api.post("/dataset/retrain")
+    def trigger_retrain_action_net(request: Request) -> Dict[str, Any]:
+        _require_admin(request)
+        videos_volume.reload()
+        labels_path = Path(VIDEOS_MOUNT_DIR) / ".dataset" / "labels.json"
+        labeled_count = 0
+        if labels_path.is_file():
+            try:
+                labeled_count = len(_json.loads(labels_path.read_text(encoding="utf-8")))
+            except Exception:
+                labeled_count = 0
+        call = retrain_action_net_cloud.spawn(epochs=22, synthetic_per_class=180)
+        return {
+            "status": "training_started",
+            "callId": call.object_id,
+            "labeledCount": labeled_count,
+        }
 
     @api.get("/dataset/file/{filename}")
     def download_dataset_file(filename: str):
@@ -636,7 +815,8 @@ def video_api():
         return FileResponse(str(target), media_type=media, filename=clean)
 
     @api.delete("/videos/{video_id}")
-    def delete_video(video_id: str) -> Dict[str, Any]:
+    def delete_video(video_id: str, request: Request) -> Dict[str, Any]:
+        _require_admin(request)
         videos_volume.reload()
         path = _find_volume_video_file(video_id)
         if path is None:

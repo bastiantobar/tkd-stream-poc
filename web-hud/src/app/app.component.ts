@@ -28,6 +28,7 @@ import {
   CloudVideoItem,
   EventoHistorial,
   EventoTecnica,
+  ScoreboardProfile,
   WorkerStatus,
   YtPlayerInstance,
 } from './models/evento-tecnica.model';
@@ -69,6 +70,11 @@ export class AppComponent implements OnInit, OnDestroy {
     typeof window !== 'undefined' &&
       (window.location.hash === '#dashboard' || window.location.search.includes('view=dashboard'))
   );
+  readonly spectatorMode = signal<boolean>(
+    typeof window !== 'undefined' && window.location.search.includes('modo=tv')
+  );
+  readonly scoreboardProfile = signal<ScoreboardProfile>('AUTO');
+  readonly videoDuration = signal<number>(0);
   readonly inputError = signal<string | null>(null);
   readonly playerMode = signal<'youtube' | 'mp4'>('youtube');
   readonly mp4StreamUrl = signal<string | null>(null);
@@ -113,6 +119,90 @@ export class AppComponent implements OnInit, OnDestroy {
     return hist
       .filter((e) => e.competidor === 'HONG')
       .reduce((acc, e) => acc + (e.puntos || 0), 0);
+  });
+
+  readonly timelineMaxSec = computed(() => {
+    const dur = this.videoDuration();
+    if (dur && dur > 5) {
+      return dur;
+    }
+    const allTs = [
+      this.currentTime(),
+      ...this.history().map((e) => e.timestampVideo || 0),
+      ...this.pendingQueue().map((e) => e.timestampVideo || 0),
+    ];
+    return Math.max(60, ...allTs) * 1.05;
+  });
+
+  readonly timelineProgressPct = computed(() => {
+    const maxS = this.timelineMaxSec();
+    return maxS > 0 ? Math.min(100, Math.max(0, (this.currentTime() / maxS) * 100)) : 0;
+  });
+
+  readonly timelineMarkers = computed(() => {
+    const maxS = this.timelineMaxSec();
+    const combined: EventoTecnica[] = [...this.history(), ...this.pendingQueue()];
+    const seen = new Set<string>();
+    const out: Array<{
+      key: string;
+      leftPct: number;
+      competitor: 'CHUNG' | 'HONG';
+      points: number;
+      ts: number;
+      tecnica: string;
+    }> = [];
+    for (const ev of combined) {
+      const ts = ev.timestampVideo || 0;
+      if (ts <= 0) {
+        continue;
+      }
+      const key = `${ev.competidor}-${Math.round(ts * 2)}-${ev.puntos}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      out.push({
+        key,
+        leftPct: Math.min(99, Math.max(1, (ts / maxS) * 100)),
+        competitor: ev.competidor,
+        points: ev.puntos || 1,
+        ts,
+        tecnica: ev.tecnica,
+      });
+    }
+    return out.sort((a, b) => a.ts - b.ts);
+  });
+
+  readonly hudContextTag = computed(() => {
+    const ev = this.activeHudEvent();
+    if (!ev) {
+      return '';
+    }
+    const c = this.chungScore();
+    const h = this.hongScore();
+    const diff = Math.abs(c - h);
+    if (diff >= 12) {
+      return 'DIFERENCIA TÉCNICA (≥12)';
+    }
+    if (c === h && c > 0) {
+      return '¡MARCADOR EMPATADO!';
+    }
+    if (ev.puntos >= 5) {
+      return 'ACCIÓN DE ALTO IMPACTO (+5)';
+    }
+    if (ev.puntos === 3) {
+      return 'IMPACTO AL CASCO (+3)';
+    }
+    if (ev.tecnica.toLowerCase().includes('gam-jeom')) {
+      return 'PENALIZACIÓN OFICIAL';
+    }
+    if (c > h && ev.competidor === 'CHUNG') {
+      return `VENTAJA AZUL (${c}-${h})`;
+    }
+    if (h > c && ev.competidor === 'HONG') {
+      return `VENTAJA ROJA (${c}-${h})`;
+    }
+    return `MARCADOR ${c}-${h}`;
   });
 
   private ytPlayer: YtPlayerInstance | null = null;
@@ -160,7 +250,7 @@ export class AppComponent implements OnInit, OnDestroy {
         switchMap((req) =>
           forkJoin({
             session: this.eventStream
-              .syncSession(req.workerUrl, req.videoId, req.startSeconds)
+              .syncSession(req.workerUrl, req.videoId, req.startSeconds, this.scoreboardProfile())
               .pipe(
                 catchError((err) => {
                   console.warn('[HUD] No se pudo sincronizar sesión con event-broker:', err);
@@ -323,6 +413,9 @@ export class AppComponent implements OnInit, OnDestroy {
       return;
     }
     this.playerReady.set(true);
+    if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+      this.videoDuration.set(videoEl.duration);
+    }
     if (this.pendingMp4StartSeconds > 0) {
       videoEl.currentTime = this.pendingMp4StartSeconds;
       this.pendingMp4StartSeconds = 0;
@@ -330,6 +423,40 @@ export class AppComponent implements OnInit, OnDestroy {
     videoEl.play().catch(() => {
       // Autoplay puede ser bloqueado por el navegador hasta interacción
     });
+  }
+
+  toggleSpectatorMode(): void {
+    this.spectatorMode.update((v) => !v);
+  }
+
+  onProfileChange(profile: ScoreboardProfile): void {
+    this.scoreboardProfile.set(profile);
+  }
+
+  seekToImpact(impactSec: number): void {
+    const target = Math.max(0, impactSec - 1.5);
+    this.ignoreSeekUntil = Date.now() + 1800;
+    this.lastObservedTime = target;
+    this.currentTime.set(target);
+    if (this.playerMode() === 'mp4') {
+      const videoEl = this.mp4PlayerRef?.nativeElement;
+      if (videoEl) {
+        videoEl.currentTime = target;
+        videoEl.play().catch(() => {});
+      }
+    } else if (this.ytPlayer && this.currentVideoId()) {
+      this.ytPlayer.loadVideoById({ videoId: this.currentVideoId()!, startSeconds: target });
+    }
+  }
+
+  getImpactZoneLabel(ev: EventoTecnica): string {
+    const t = (ev.tecnica || '').toLowerCase();
+    if (t.includes('gam-jeom')) return 'FALTA';
+    if (t.includes('giro')) return 'GIRO';
+    if (t.includes('combinación') || t.includes('doble')) return 'COMBO';
+    if (t.includes('cabeza')) return 'CASCO';
+    if (t.includes('puño')) return 'PUÑO';
+    return 'PETO';
   }
 
   loadBroadcast(): void {

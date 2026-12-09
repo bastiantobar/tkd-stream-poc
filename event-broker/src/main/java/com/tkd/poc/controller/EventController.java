@@ -88,17 +88,20 @@ public class EventController {
     private final String workerWebhookUrl;
     private final String workerWebhookSecret;
     private final String brokerPublicUrl;
+    private final String adminApiKey;
 
     public EventController(
             ObjectProvider<WebClient.Builder> webClientBuilderProvider,
             @Value("${app.worker.webhook-url:}") String workerWebhookUrl,
             @Value("${app.worker.webhook-secret:}") String workerWebhookSecret,
-            @Value("${app.broker.public-url:https://tkd-event-broker.onrender.com}") String brokerPublicUrl
+            @Value("${app.broker.public-url:https://tkd-event-broker.onrender.com}") String brokerPublicUrl,
+            @Value("${app.admin.api-key:}") String adminApiKey
     ) {
         this.webClient = webClientBuilderProvider.getIfAvailable(WebClient::builder).build();
         this.workerWebhookUrl = workerWebhookUrl != null ? workerWebhookUrl.trim() : "";
         this.workerWebhookSecret = workerWebhookSecret != null ? workerWebhookSecret.trim() : "";
         this.brokerPublicUrl = brokerPublicUrl != null ? brokerPublicUrl.trim().replaceAll("/+$", "") : "";
+        this.adminApiKey = adminApiKey != null ? adminApiKey.trim() : "";
     }
 
     @GetMapping("/health")
@@ -185,11 +188,16 @@ public class EventController {
                 ? existingWindow.revision()
                 : sessionRevision.incrementAndGet();
 
+        String profile = (request.scoreboardProfile() != null && !request.scoreboardProfile().isBlank())
+                ? request.scoreboardProfile().trim().toUpperCase()
+                : "AUTO";
+
         SesionVideo saved = new SesionVideo(
                 request.url().trim(),
                 videoId,
                 startSec,
-                rev
+                rev,
+                profile
         );
         currentSession.set(saved);
         log.info("[TKD SESSION] rev={} | videoId={} | t={}s | cached={} | active={} | url={}",
@@ -259,7 +267,13 @@ public class EventController {
     }
 
     @DeleteMapping("/cache/{videoId}")
-    public Mono<ResponseEntity<Map<String, Object>>> limpiarCacheVideo(@PathVariable("videoId") String videoId) {
+    public Mono<ResponseEntity<Map<String, Object>>> limpiarCacheVideo(
+            @PathVariable("videoId") String videoId,
+            @RequestHeader(value = "X-Admin-Key", required = false) String providedAdminKey
+    ) {
+        if (!adminApiKey.isEmpty() && !adminApiKey.equals(providedAdminKey)) {
+            return Mono.just(ResponseEntity.status(401).body(Map.of("error", "Admin key required")));
+        }
         if (videoId == null || videoId.isBlank()) {
             return Mono.just(ResponseEntity.badRequest().build());
         }
@@ -478,6 +492,7 @@ public class EventController {
         body.put("endpoint", brokerPublicUrl + "/api/eventos");
         body.put("skip", 1);
         body.put("offset", 0.0);
+        body.put("scoreboardProfile", session.scoreboardProfile() != null ? session.scoreboardProfile() : "AUTO");
         if (!workerWebhookSecret.isEmpty()) {
             body.put("secret", workerWebhookSecret);
         }

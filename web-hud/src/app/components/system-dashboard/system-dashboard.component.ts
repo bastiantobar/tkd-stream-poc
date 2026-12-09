@@ -12,9 +12,11 @@ import {
 } from '@angular/core';
 import { Subject, catchError, forkJoin, interval, of, takeUntil } from 'rxjs';
 import {
+  ActionClassLabel,
   BrokerTelemetry,
   CloudVideoItem,
   DatasetClipItem,
+  DatasetModelMeta,
   EventoTecnica,
   StorageHealth,
   SystemLogEntry,
@@ -89,7 +91,21 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
   readonly storageHealth = signal<StorageHealth | null>(null);
 
   readonly datasetCount = signal<number>(0);
+  readonly labeledCount = signal<number>(0);
+  readonly modelMeta = signal<DatasetModelMeta | null>(null);
   readonly datasetClips = signal<DatasetClipItem[]>([]);
+  readonly savingClipId = signal<string | null>(null);
+  readonly retraining = signal<boolean>(false);
+  readonly retrainMessage = signal<string | null>(null);
+
+  readonly actionLabelChoices: Array<{ id: ActionClassLabel; short: string }> = [
+    { id: 'DIRECT_BODY', short: 'Peto (+2)' },
+    { id: 'DIRECT_HEAD', short: 'Cabeza (+3)' },
+    { id: 'SPIN_BODY', short: 'Giro Peto' },
+    { id: 'SPIN_HEAD', short: 'Giro Cabeza' },
+    { id: 'COMBO', short: 'Combo' },
+    { id: 'PUNCH', short: 'Puño (+1)' },
+  ];
 
   readonly latencyHistory = signal<LatencySample[]>([]);
   readonly combatEvents = signal<EventoTecnica[]>([]);
@@ -384,6 +400,8 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
 
         if (dataset) {
           this.datasetCount.set(dataset.count || 0);
+          this.labeledCount.set(dataset.labeledCount || 0);
+          this.modelMeta.set(dataset.modelMeta || null);
           this.datasetClips.set(dataset.clips || []);
         }
 
@@ -426,6 +444,100 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
 
   clearVisibleLogs(): void {
     this.logs.set([]);
+  }
+
+  labelClip(clipId: string, label: ActionClassLabel): void {
+    this.savingClipId.set(clipId);
+    this.eventStream
+      .saveDatasetLabel(clipId, label)
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: (res) => {
+          this.savingClipId.set(null);
+          this.labeledCount.set(res.labeledCount);
+          this.datasetClips.update((list) =>
+            list.map((c) => (c.clipId === clipId ? { ...c, savedLabel: label } : c))
+          );
+          this.prependLogs([
+            {
+              id: Date.now(),
+              timestamp: new Date().toISOString(),
+              layer: 'AI',
+              level: 'OK',
+              message: `Clip etiquetado: ${clipId} → ${label}`,
+              detail: `Total etiquetados en Modal Volume: ${res.labeledCount}`,
+            },
+          ]);
+        },
+        error: () => {
+          this.savingClipId.set(null);
+          this.prependLogs([
+            {
+              id: Date.now(),
+              timestamp: new Date().toISOString(),
+              layer: 'AI',
+              level: 'ERROR',
+              message: `No se pudo guardar etiqueta para ${clipId}`,
+            },
+          ]);
+        },
+      });
+  }
+
+  deleteClip(clipId: string): void {
+    this.eventStream
+      .deleteDatasetClip(clipId)
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: () => {
+          this.datasetClips.update((list) => list.filter((c) => c.clipId !== clipId));
+          this.datasetCount.update((n) => Math.max(0, n - 1));
+          this.prependLogs([
+            {
+              id: Date.now(),
+              timestamp: new Date().toISOString(),
+              layer: 'STORAGE',
+              level: 'WARN',
+              message: `Clip eliminado del dataset: ${clipId}`,
+            },
+          ]);
+        },
+      });
+  }
+
+  retrainModelInCloud(): void {
+    this.retraining.set(true);
+    this.retrainMessage.set('Iniciando entrenamiento de TkdTemporalNet en Modal (6 vCPU, $0)...');
+    this.eventStream
+      .triggerRetrainActionNet()
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: (res) => {
+          this.retrainMessage.set(
+            `Entrenando en Modal (${res.labeledCount} clips reales + augmentation)... listo en ~20s.`
+          );
+          this.prependLogs([
+            {
+              id: Date.now(),
+              timestamp: new Date().toISOString(),
+              layer: 'AI',
+              level: 'OK',
+              message: `Reentrenamiento TkdTemporalNet lanzado en Modal (callId=${res.callId})`,
+              detail: `${res.labeledCount} clips etiquetados + augmentation biomecánica`,
+            },
+          ]);
+          setTimeout(() => {
+            this.retraining.set(false);
+            this.retrainMessage.set('Entrenamiento completado · refrescando metadatos del modelo...');
+            this.refreshAll(true);
+            setTimeout(() => this.retrainMessage.set(null), 4500);
+          }, 22000);
+        },
+        error: () => {
+          this.retraining.set(false);
+          this.retrainMessage.set('No se pudo iniciar el reentrenamiento en Modal.');
+        },
+      });
   }
 
   clearVideoCache(videoId: string): void {

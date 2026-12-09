@@ -443,24 +443,42 @@
     </aside>
   </div>
 
-  <!-- Galería del Auto-Dataset de la Red Neuronal -->
+  <!-- Galería + Etiquetador 1-clic + Reentrenamiento Cloud de la Red Neuronal -->
   <section class="panel dataset-panel">
     <div class="panel-header">
       <div>
-        <h3>Auto-Dataset de Entrenamiento (<code>TkdTemporalNet</code>)</h3>
+        <h3>Auto-Dataset &amp; Entrenamiento IA (<code>TkdTemporalNet</code>)</h3>
         <span class="panel-sub">
-          Tiras reales de 3 frames (antes · impacto · después) capturadas automáticamente en Modal Volume
+          Etiqueta golpes reales en 1 clic y reentrena tu red neuronal directo en la nube de Modal ($0).
+          @if (modelMeta()) {
+            · <strong>Último modelo:</strong> val_acc {{ modelMeta()!.valAcc }}% ({{ modelMeta()!.labeledClips }} clips reales)
+          }
         </span>
       </div>
-      <span class="count-chip">{{ datasetCount() }} clips totales</span>
+      <div class="dataset-head-actions">
+        <span class="count-chip">{{ labeledCount() }} / {{ datasetCount() }} etiquetados</span>
+        <button
+          type="button"
+          class="dash-btn dash-btn-retrain"
+          [disabled]="retraining() || datasetCount() === 0"
+          (click)="retrainModelInCloud()"
+          title="Reentrenar TkdTemporalNet en Modal Free usando los clips etiquetados + data augmentation"
+        >
+          {{ retraining() ? 'Entrenando en Modal...' : 'Reentrenar IA en Nube ($0)' }}
+        </button>
+      </div>
     </div>
+
+    @if (retrainMessage()) {
+      <div class="retrain-banner">{{ retrainMessage() }}</div>
+    }
 
     @if (parsedClips().length === 0) {
       <div class="empty-box compact">Aún no hay clips en <code>/dataset</code>.</div>
     } @else {
       <div class="clips-grid">
         @for (item of parsedClips(); track item.clip.clipId) {
-          <article class="clip-card">
+          <article class="clip-card" [class.clip-labeled]="!!item.clip.savedLabel">
             <div class="clip-head">
               <span
                 class="clip-comp"
@@ -469,12 +487,37 @@
               >
                 {{ item.competitor }} @if (item.points > 0) { +{{ item.points }} }
               </span>
-              <span class="mono clip-ts">{{ formatVideoSec(item.timestampSec) }}</span>
+              <div class="clip-head-right">
+                <span class="mono clip-ts">{{ formatVideoSec(item.timestampSec) }}</span>
+                <button
+                  type="button"
+                  class="clip-del-btn"
+                  (click)="deleteClip(item.clip.clipId)"
+                  title="Eliminar clip del dataset"
+                  aria-label="Eliminar clip"
+                >
+                  ×
+                </button>
+              </div>
             </div>
 
             @if (item.clip.thumbUrl) {
               <img class="clip-thumb" [src]="item.clip.thumbUrl" [alt]="'Impacto ' + item.clip.clipId" loading="lazy" />
             }
+
+            <div class="clip-label-grid">
+              @for (opt of actionLabelChoices; track opt.id) {
+                <button
+                  type="button"
+                  class="clip-lbl-btn"
+                  [class.clip-lbl-active]="item.clip.savedLabel === opt.id"
+                  [disabled]="savingClipId() === item.clip.clipId"
+                  (click)="labelClip(item.clip.clipId, opt.id)"
+                >
+                  {{ opt.short }}
+                </button>
+              }
+            </div>
 
             <div class="clip-foot">
               <span class="truncate" [title]="item.clip.clipId">{{ item.videoTag }}</span>

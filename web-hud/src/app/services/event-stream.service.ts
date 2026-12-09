@@ -1,12 +1,14 @@
 import { Injectable, NgZone, inject } from '@angular/core';
-import { HttpClient, HttpEvent } from '@angular/common/http';
+import { HttpClient, HttpEvent, HttpHeaders } from '@angular/common/http';
 import { BehaviorSubject, Observable, Subject } from 'rxjs';
 import { environment } from '../../environments/environment';
 import {
+  ActionClassLabel,
   BrokerTelemetry,
   CloudVideoItem,
   DatasetResponse,
   EventoTecnica,
+  ScoreboardProfile,
   SesionVideo,
   StorageHealth,
   SystemLogEntry,
@@ -133,11 +135,17 @@ export class EventStreamService {
     );
   }
 
-  syncSession(url: string, videoId: string, startSeconds: number): Observable<SesionVideo> {
+  syncSession(
+    url: string,
+    videoId: string,
+    startSeconds: number,
+    scoreboardProfile: ScoreboardProfile = 'AUTO'
+  ): Observable<SesionVideo> {
     return this.http.post<SesionVideo>(`${this.brokerBaseUrl}/sesion`, {
       url,
       videoId,
       startSeconds,
+      scoreboardProfile,
     });
   }
 
@@ -149,7 +157,8 @@ export class EventStreamService {
 
   clearCachedEvents(videoId: string): Observable<{ cleared: boolean; videoId: string }> {
     return this.http.delete<{ cleared: boolean; videoId: string }>(
-      `${this.brokerBaseUrl}/cache/${encodeURIComponent(videoId)}`
+      `${this.brokerBaseUrl}/cache/${encodeURIComponent(videoId)}`,
+      { headers: this.buildAdminHeaders() }
     );
   }
 
@@ -272,8 +281,63 @@ export class EventStreamService {
 
   deleteCloudVideo(videoId: string): Observable<{ deleted: boolean; videoId: string }> {
     return this.http.delete<{ deleted: boolean; videoId: string }>(
-      `${this.videoApiBaseUrl}/videos/${encodeURIComponent(videoId)}`
+      `${this.videoApiBaseUrl}/videos/${encodeURIComponent(videoId)}`,
+      { headers: this.buildAdminHeaders() }
     );
+  }
+
+  saveDatasetLabel(
+    clipId: string,
+    label: ActionClassLabel
+  ): Observable<{ saved: boolean; clipId: string; label: string; labeledCount: number }> {
+    return this.http.post<{ saved: boolean; clipId: string; label: string; labeledCount: number }>(
+      `${this.videoApiBaseUrl}/dataset/label`,
+      { clipId, label },
+      { headers: this.buildAdminHeaders() }
+    );
+  }
+
+  deleteDatasetClip(clipId: string): Observable<{ deleted: boolean; clipId: string }> {
+    return this.http.delete<{ deleted: boolean; clipId: string }>(
+      `${this.videoApiBaseUrl}/dataset/${encodeURIComponent(clipId)}`,
+      { headers: this.buildAdminHeaders() }
+    );
+  }
+
+  triggerRetrainActionNet(): Observable<{ status: string; callId: string; labeledCount: number }> {
+    return this.http.post<{ status: string; callId: string; labeledCount: number }>(
+      `${this.videoApiBaseUrl}/dataset/retrain`,
+      {},
+      { headers: this.buildAdminHeaders() }
+    );
+  }
+
+  getAdminKey(): string {
+    try {
+      return typeof localStorage !== 'undefined' ? localStorage.getItem('tkd_admin_key') || '' : '';
+    } catch {
+      return '';
+    }
+  }
+
+  setAdminKey(key: string): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const clean = key.trim();
+        if (clean) {
+          localStorage.setItem('tkd_admin_key', clean);
+        } else {
+          localStorage.removeItem('tkd_admin_key');
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private buildAdminHeaders(): HttpHeaders {
+    const key = this.getAdminKey();
+    return key ? new HttpHeaders({ 'X-Admin-Key': key }) : new HttpHeaders();
   }
 
   getBrokerTelemetry(): Observable<BrokerTelemetry> {

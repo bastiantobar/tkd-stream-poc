@@ -795,6 +795,85 @@
   gap: 4px;
 }
 
+.dataset-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.dash-btn-retrain {
+  background: linear-gradient(135deg, #059669, #2563eb);
+  border-color: rgba(52, 211, 153, 0.55);
+  color: #fff;
+}
+
+.retrain-banner {
+  margin-bottom: 12px;
+  padding: 9px 13px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.4);
+  color: #a7f3d0;
+  font-size: 0.8rem;
+}
+
+.clip-card.clip-labeled {
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.clip-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.clip-del-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.8);
+  color: #94a3b8;
+  cursor: pointer;
+  line-height: 1;
+  padding: 0;
+}
+
+.clip-del-btn:hover {
+  border-color: rgba(251, 113, 133, 0.65);
+  color: #fda4af;
+}
+
+.clip-label-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.clip-lbl-btn {
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+  border-radius: 6px;
+  padding: 4px 5px;
+  font-size: 0.65rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.clip-lbl-btn:hover:not(:disabled) {
+  border-color: rgba(96, 165, 250, 0.6);
+  color: #fff;
+}
+
+.clip-lbl-btn.clip-lbl-active {
+  background: rgba(5, 150, 105, 0.88);
+  border-color: #34d399;
+  color: #fff;
+}
+
 @media (max-width: 1120px) {
   .pipeline-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

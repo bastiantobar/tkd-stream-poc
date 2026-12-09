@@ -41,90 +41,128 @@
         </span>
       </div>
 
-      <a
-        class="btn-dash-link"
-        href="#dashboard"
-        target="_blank"
-        rel="noopener"
-        title="Abrir el Dashboard de Observabilidad, Gráficas y Logs en una pestaña independiente"
-      >
-        <span>Dashboard</span>
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-          <polyline stroke-linecap="round" stroke-linejoin="round" points="15 3 21 3 21 9" />
-          <line stroke-linecap="round" stroke-linejoin="round" x1="10" y1="14" x2="21" y2="3" />
-        </svg>
-      </a>
+      @if (!spectatorMode()) {
+        <a
+          class="btn-dash-link"
+          href="#dashboard"
+          target="_blank"
+          rel="noopener"
+          title="Abrir el Dashboard de Observabilidad, Gráficas y Etiquetador IA en una pestaña independiente"
+        >
+          <span>Dashboard</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+            <polyline stroke-linecap="round" stroke-linejoin="round" points="15 3 21 3 21 9" />
+            <line stroke-linecap="round" stroke-linejoin="round" x1="10" y1="14" x2="21" y2="3" />
+          </svg>
+        </a>
+      }
     </div>
 
-    <form class="url-controls" (ngSubmit)="loadBroadcast()">
-      <div class="input-wrap">
-        <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-          <path stroke-linecap="round" stroke-linejoin="round" d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-        </svg>
-        <input
-          type="text"
-          name="videoInput"
-          [(ngModel)]="videoInput"
-          placeholder="Pega una URL de YouTube, enlace .mp4 directo o sube un combate..."
-          autocomplete="off"
-        />
-      </div>
-
-      <div class="url-buttons">
-        <button type="submit" class="btn-primary">
-          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M8 5v14l11-7z" />
+    @if (!spectatorMode()) {
+      <form class="url-controls" (ngSubmit)="loadBroadcast()">
+        <div class="input-wrap">
+          <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+            <path stroke-linecap="round" stroke-linejoin="round" d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
           </svg>
-          <span>Cargar</span>
-        </button>
+          <input
+            type="text"
+            name="videoInput"
+            [(ngModel)]="videoInput"
+            placeholder="Pega una URL de YouTube, enlace .mp4 directo o sube un combate..."
+            autocomplete="off"
+          />
+        </div>
 
-        <button
-          type="button"
-          class="btn-upload"
-          [disabled]="uploadingVideo()"
-          (click)="triggerMp4UploadPicker()"
-          title="Subir combate .mp4 a la nube (Modal Volume, sin bloqueos de YouTube)"
+        <select
+          class="profile-select"
+          name="scoreboardProfile"
+          [ngModel]="scoreboardProfile()"
+          (ngModelChange)="onProfileChange($event)"
+          title="Perfil de marcador de la transmisión (Auto, World Taekwondo, Chile OBS horizontal o Solo Pose)"
         >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline stroke-linecap="round" stroke-linejoin="round" points="17 8 12 3 7 8" />
-            <line stroke-linecap="round" stroke-linejoin="round" x1="12" y1="3" x2="12" y2="15" />
-          </svg>
-          <span>{{ uploadingVideo() ? 'Subiendo ' + uploadProgress() + '%' : 'Subir .mp4' }}</span>
-        </button>
-      </div>
+          <option value="AUTO">Marcador: Auto</option>
+          <option value="WT_VERTICAL">WT Oficial</option>
+          <option value="HORIZONTAL_CHILE">Chile / OBS</option>
+          <option value="POSE_ONLY">Solo Pose</option>
+        </select>
 
-      <input
-        #mp4FileInput
-        type="file"
-        accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v"
-        hidden
-        (change)="onMp4FileSelected($event)"
-      />
-    </form>
+        <div class="url-buttons">
+          <button type="submit" class="btn-primary">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M8 5v14l11-7z" />
+            </svg>
+            <span>Cargar</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn-upload"
+            [disabled]="uploadingVideo()"
+            (click)="triggerMp4UploadPicker()"
+            title="Subir combate .mp4 a la nube (Modal Volume, sin bloqueos de YouTube)"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline stroke-linecap="round" stroke-linejoin="round" points="17 8 12 3 7 8" />
+              <line stroke-linecap="round" stroke-linejoin="round" x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <span>{{ uploadingVideo() ? 'Subiendo ' + uploadProgress() + '%' : 'Subir .mp4' }}</span>
+          </button>
+        </div>
+
+        <input
+          #mp4FileInput
+          type="file"
+          accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v"
+          hidden
+          (change)="onMp4FileSelected($event)"
+        />
+      </form>
+    }
 
     <div class="status-actions">
       <button
         type="button"
         class="btn-mode"
-        [class.mode-live]="liveTestMode()"
-        (click)="toggleSyncMode()"
-        title="Alternar entre sincronización exacta con el tiempo del video (Sync VOD) y disparo inmediato (Live)"
+        [class.mode-tv]="spectatorMode()"
+        (click)="toggleSpectatorMode()"
+        title="Alternar entre Modo Espectador (pantalla TV limpia solo lectura) y Modo Admin"
       >
-        <span class="mode-dot"></span>
-        <span>{{ liveTestMode() ? 'Live Inmediato' : 'Sync VOD' }}</span>
+        <span>{{ spectatorMode() ? 'Vista TV · Salir' : 'Vista TV' }}</span>
       </button>
 
-      <button type="button" class="btn-sim" (click)="simulateEvent()" title="Probar tarjeta HUD con un evento simulado">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-          <polygon stroke-linecap="round" stroke-linejoin="round" points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-        </svg>
-        <span>Simular</span>
-      </button>
+      @if (!spectatorMode()) {
+        <button
+          type="button"
+          class="btn-mode"
+          [class.mode-live]="liveTestMode()"
+          (click)="toggleSyncMode()"
+          title="Alternar entre sincronización exacta con el tiempo del video (Sync VOD) y disparo inmediato (Live)"
+        >
+          <span class="mode-dot"></span>
+          <span>{{ liveTestMode() ? 'Live Inmediato' : 'Sync VOD' }}</span>
+        </button>
+
+        <button type="button" class="btn-sim" (click)="simulateEvent()" title="Probar tarjeta HUD con un evento simulado">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <polygon stroke-linecap="round" stroke-linejoin="round" points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+          </svg>
+          <span>Simular</span>
+        </button>
+      }
     </div>
   </header>
+
+  @if (sseStatus() !== 'connected') {
+    <div class="wake-banner" role="status">
+      <span class="pulse-mini"></span>
+      <span>
+        Activando servidor de transmisión en la nube (Render Free tarda ~15–30s al despertar tras inactividad)...
+      </span>
+    </div>
+  }
 
   @if (inputError()) {
     <div class="error-banner" role="alert">
@@ -186,15 +224,17 @@
               </svg>
               <span class="cloud-chip-name">{{ vid.filename }}</span>
               <span class="cloud-chip-size">{{ formatFileSize(vid.sizeBytes) }}</span>
-              <button
-                type="button"
-                class="cloud-chip-del"
-                (click)="removeCloudVideo(vid, $event)"
-                title="Eliminar video de la nube"
-                aria-label="Eliminar video"
-              >
-                ×
-              </button>
+              @if (!spectatorMode()) {
+                <button
+                  type="button"
+                  class="cloud-chip-del"
+                  (click)="removeCloudVideo(vid, $event)"
+                  title="Eliminar video de la nube"
+                  aria-label="Eliminar video"
+                >
+                  ×
+                </button>
+              }
             </div>
           }
         </div>
@@ -326,6 +366,10 @@
                   <span class="hud-competitor-pill">
                     {{ ev.competidor === 'CHUNG' ? 'CHUNG · AZUL' : 'HONG · ROJO' }}
                   </span>
+                  <span class="hud-zone-pill">{{ getImpactZoneLabel(ev) }}</span>
+                  @if (hudContextTag()) {
+                    <span class="hud-context-pill">{{ hudContextTag() }}</span>
+                  }
                   @if (ev.timestampVideo > 0) {
                     <span class="hud-ts">{{ formatSeconds(ev.timestampVideo) }}</span>
                   }
@@ -346,6 +390,31 @@
           }
         </div>
       </div>
+
+      <!-- Timeline interactivo de impactos (clic para saltar 1.5s antes del golpe) -->
+      @if (currentVideoId() && timelineMarkers().length > 0) {
+        <div class="impact-timeline" aria-label="Línea de tiempo interactiva de golpes">
+          <div class="impact-tl-head">
+            <span>LÍNEA DE IMPACTOS · CLIC PARA REPETIR GOLPE</span>
+            <span class="mono">{{ timelineMarkers().length }} acciones</span>
+          </div>
+          <div class="impact-tl-track">
+            <div class="impact-tl-progress" [style.width.%]="timelineProgressPct()"></div>
+            @for (m of timelineMarkers(); track m.key) {
+              <button
+                type="button"
+                class="impact-dot"
+                [class.dot-chung]="m.competitor === 'CHUNG'"
+                [class.dot-hong]="m.competitor === 'HONG'"
+                [class.dot-big]="m.points >= 3"
+                [style.left.%]="m.leftPct"
+                (click)="seekToImpact(m.ts)"
+                [title]="formatSeconds(m.ts) + ' · ' + m.competitor + ' +' + m.points + ' (' + m.tecnica + ')'"
+              ></button>
+            }
+          </div>
+        </div>
+      }
     </section>
 
     <!-- Panel lateral: Feed en vivo + Guía rápida WT -->
