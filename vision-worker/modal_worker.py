@@ -1,7 +1,7 @@
 """
-tkd-stream-poc | Worker Serverless + Almacenamiento MP4 en Modal (CPU multi-core gratis sin tarjeta).
+tkd-stream-poc | Worker Serverless (OpenVINO + tesserocr + @modal.enter) y Storage MP4 rápido en Modal.
 
-Despliegue gratis SIN tarjeta (4 vCPU optimizado + Modal Volume para .mp4):
+Despliegue gratis SIN tarjeta (6 vCPU OpenVINO + Modal Volume con faststart):
     venv\\Scripts\\python.exe -m modal deploy modal_worker.py
 
 Secretos (cookies opcionales de YouTube y clave opcional del webhook):
@@ -10,6 +10,8 @@ Secretos (cookies opcionales de YouTube y clave opcional del webhook):
 
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import uuid
 from pathlib import Path
@@ -26,7 +28,7 @@ MAX_UPLOAD_BYTES = 250 * 1024 * 1024  # 250 MB
 ALLOWED_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v"}
 videos_volume = modal.Volume.from_name("tkd-videos", create_if_missing=True)
 
-# Por defecto usa 4 vCPU (funciona en Modal Free SIN tarjeta).
+# Por defecto usa 6 vCPU con OpenVINO (funciona en Modal Free SIN tarjeta).
 # Para usar GPU NVIDIA T4 (requiere método de pago en Modal), cambia a _GPU_TYPE = "T4".
 _GPU_TYPE: Optional[str] = None
 _USE_GPU = _GPU_TYPE is not None
@@ -35,13 +37,15 @@ _USE_GPU = _GPU_TYPE is not None
 # tengan exactamente las mismas dependencias.
 _SECRETS = [modal.Secret.from_name("tkd-worker-secrets")]
 
-# Imagen ligera para el webhook FastAPI y el servidor de videos .mp4
-web_image = modal.Image.debian_slim(python_version="3.11").pip_install(
-    "fastapi[standard]",
-    "python-multipart",
+# Imagen ligera para el webhook FastAPI y el servidor de videos .mp4 (incluye ffmpeg para +faststart)
+web_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("ffmpeg")
+    .pip_install("fastapi[standard]", "python-multipart")
 )
 
-# Imagen del worker con Ultralytics, OpenCV headless, yt-dlp[default], Deno (EJS) y pesos pre-descargados
+# Imagen del worker con Ultralytics, OpenVINO (2x-3x más rápido en CPU), tesserocr (OCR C++ en memoria),
+# OpenCV headless, yt-dlp[default], Deno (EJS) y pesos pre-exportados a OpenVINO.
 worker_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("libgl1", "libglib2.0-0", "ffmpeg", "curl", "unzip")
@@ -56,6 +60,17 @@ worker_image = (
     .run_commands('python -c "from ultralytics import YOLO; YOLO(\'/root/yolov8n-pose.pt\')"')
     .apt_install("tesseract-ocr")
     .pip_install("pytesseract>=0.3.10")
+    .apt_install("libtesseract-dev", "libleptonica-dev", "pkg-config", "g++")
+    .pip_install("openvino>=2024.4.0", "tesserocr>=2.7.0")
+    .run_commands(
+        'python -c "from ultralytics import YOLO; YOLO(\'/root/yolov8n-pose.pt\').export(format=\'openvino\', imgsz=480)"'
+    )
+    .env(
+        {
+            "OMP_THREAD_LIMIT": "1",
+            "TESSDATA_PREFIX": "/usr/share/tesseract-ocr/5/tessdata",
+        }
+    )
     .add_local_file(
         local_path=Path(__file__).parent / "detector.py",
         remote_path="/root/detector.py",
@@ -114,79 +129,132 @@ def _resolve_volume_input(url: str, video_id: str) -> str:
     return raw
 
 
-@app.function(
+def _remux_faststart(src_path: Path, dest_path: Path) -> None:
+    """
+    Re-empaqueta .mp4/.mov con -movflags +faststart (sin recodificar, ~1s) para mover
+    el átomo moov al inicio y lograr arranque y seek instantáneo en el navegador.
+    """
+    if dest_path.suffix.lower() in (".mp4", ".m4v", ".mov"):
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(src_path),
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    str(dest_path),
+                ],
+                capture_output=True,
+                timeout=45,
+            )
+            if proc.returncode == 0 and dest_path.is_file() and dest_path.stat().st_size > 0:
+                src_path.unlink(missing_ok=True)
+                return
+        except Exception:
+            dest_path.unlink(missing_ok=True)
+    shutil.move(str(src_path), str(dest_path))
+
+
+@app.cls(
     image=worker_image,
     gpu=_GPU_TYPE,
     cpu=6.0 if not _USE_GPU else 2.0,
     memory=4096,
     timeout=600,
+    scaledown_window=180,
     max_containers=2,
     secrets=_SECRETS,
     volumes={VIDEOS_MOUNT_DIR: videos_volume},
 )
-def analyze_combat_cloud(
-    url: str,
-    endpoint: str,
-    video_id: str = "",
-    start_seconds: float = 0.0,
-    revision: int = 0,
-    skip: Optional[int] = None,
-    offset: float = 0.0,
-    max_video_seconds: float = 900.0,
-) -> Dict[str, Any]:
-    """Ejecuta detector.py en Modal (4 vCPU sin tarjeta o GPU T4) y se apaga al terminar."""
-    import sys
+class CombatAnalyzer:
+    """
+    Worker con modelo OpenVINO/PyTorch precargado en @modal.enter() para arranques
+    cálidos en ~1 segundo y máximo rendimiento en CPU nube.
+    """
 
-    if "/root" not in sys.path:
-        sys.path.insert(0, "/root")
+    @modal.enter()
+    def preload_model(self) -> None:
+        from ultralytics import YOLO
 
-    import detector
+        ov_dir = "/root/yolov8n-pose_openvino_model"
+        pt_path = "/root/yolov8n-pose.pt"
+        if not _USE_GPU and os.path.isdir(ov_dir):
+            self.model_path = ov_dir
+        elif os.path.exists(pt_path):
+            self.model_path = pt_path
+        else:
+            self.model_path = "yolov8n-pose.pt"
 
-    # Sincroniza el volumen por si el usuario acaba de subir un .mp4 hace unos segundos
-    try:
-        videos_volume.reload()
-    except Exception:
-        pass
+        print(f"[MODAL ENTER] Precargando modelo de pose: {self.model_path}", flush=True)
+        self.model = YOLO(self.model_path, task="pose")
 
-    resolved_url = _resolve_volume_input(url, video_id)
+    @modal.method()
+    def analyze(
+        self,
+        url: str,
+        endpoint: str,
+        video_id: str = "",
+        start_seconds: float = 0.0,
+        revision: int = 0,
+        skip: Optional[int] = None,
+        offset: float = 0.0,
+        max_video_seconds: float = 900.0,
+    ) -> Dict[str, Any]:
+        import sys
 
-    cookies_file: Optional[str] = None
-    if not os.path.exists(resolved_url):
-        cookies_raw = os.environ.get("YOUTUBE_COOKIES", "").strip()
-        if cookies_raw:
-            fd, cookies_file = tempfile.mkstemp(prefix="yt_cookies_", suffix=".txt")
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(cookies_raw)
+        if "/root" not in sys.path:
+            sys.path.insert(0, "/root")
 
-    # En 6 vCPU nube: skip=2 (10 fps analizados = >1.8x tiempo real para marcador OCR + contexto pose)
-    effective_skip = int(skip) if skip is not None else (1 if _USE_GPU else 2)
-    effective_imgsz = 640
-    effective_no_zoom = False
-    model_path = "/root/yolov8n-pose.pt" if os.path.exists("/root/yolov8n-pose.pt") else "yolov8n-pose.pt"
+        import detector
 
-    try:
-        return detector.analyze_video_once(
-            url=resolved_url,
-            endpoint=endpoint,
-            video_id=video_id,
-            start_sec=max(0.0, float(start_seconds)),
-            revision=int(revision),
-            model_name=model_path,
-            skip=effective_skip,
-            offset=float(offset),
-            max_video_seconds=float(max_video_seconds),
-            max_wall_seconds=540.0,
-            cookies_path=cookies_file,
-            no_zoom=effective_no_zoom,
-            imgsz=effective_imgsz,
-            kp_conf=0.24,
-        )
-    finally:
-        if cookies_file and os.path.exists(cookies_file):
-            try:
-                os.remove(cookies_file)
-            except OSError:
-                pass
+        try:
+            videos_volume.reload()
+        except Exception:
+            pass
+
+        resolved_url = _resolve_volume_input(url, video_id)
+
+        cookies_file: Optional[str] = None
+        if not os.path.exists(resolved_url):
+            cookies_raw = os.environ.get("YOUTUBE_COOKIES", "").strip()
+            if cookies_raw:
+                fd, cookies_file = tempfile.mkstemp(prefix="yt_cookies_", suffix=".txt")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(cookies_raw)
+
+        effective_skip = int(skip) if skip is not None else (1 if _USE_GPU else 2)
+        effective_imgsz = 640 if _USE_GPU else 480
+
+        try:
+            return detector.analyze_video_once(
+                url=resolved_url,
+                endpoint=endpoint,
+                video_id=video_id,
+                start_sec=max(0.0, float(start_seconds)),
+                revision=int(revision),
+                model_name=self.model_path,
+                preloaded_model=self.model,
+                skip=effective_skip,
+                offset=float(offset),
+                max_video_seconds=float(max_video_seconds),
+                max_wall_seconds=540.0,
+                cookies_path=cookies_file,
+                no_zoom=False,
+                imgsz=effective_imgsz,
+                kp_conf=0.24,
+            )
+        finally:
+            if cookies_file and os.path.exists(cookies_file):
+                try:
+                    os.remove(cookies_file)
+                except OSError:
+                    pass
 
 
 @app.function(image=web_image, secrets=_SECRETS)
@@ -194,7 +262,7 @@ def analyze_combat_cloud(
 def trigger_analysis(payload: Dict[str, Any]) -> Dict[str, Any]:
     """
     Webhook llamado por event-broker (Render) cuando web-hud carga una URL o hace seek.
-    Lanza analyze_combat_cloud.spawn(...) de forma asíncrona y responde de inmediato.
+    Lanza CombatAnalyzer().analyze.spawn(...) de forma asíncrona y responde de inmediato.
     """
     from fastapi import HTTPException
 
@@ -217,7 +285,7 @@ def trigger_analysis(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not url:
         raise HTTPException(status_code=400, detail="Field 'url' is required")
 
-    call = analyze_combat_cloud.spawn(
+    call = CombatAnalyzer().analyze.spawn(
         url=url,
         endpoint=endpoint,
         video_id=video_id,
@@ -229,7 +297,7 @@ def trigger_analysis(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "status": "accepted",
-        "mode": _GPU_TYPE or "cpu-4core",
+        "mode": _GPU_TYPE or "cpu-6core-openvino",
         "callId": call.object_id,
         "videoId": video_id,
         "startSeconds": start_seconds,
@@ -242,13 +310,14 @@ def trigger_analysis(payload: Dict[str, Any]) -> Dict[str, Any]:
     volumes={VIDEOS_MOUNT_DIR: videos_volume},
     memory=1024,
     max_containers=1,
+    scaledown_window=180,
     timeout=300,
 )
 @modal.asgi_app()
 def video_api():
     """
-    API HTTP ligera para subir (directo o por chunks de 4 MB), listar, eliminar y
-    reproducir (.mp4 con Range requests) combates almacenados en el Modal Volume.
+    API HTTP ligera para subir (paralelo en bloques de 4 MB con os.pwrite + faststart),
+    listar, eliminar y reproducir (.mp4 con Range 206 de 8 MB) en Modal Volume.
     """
     import json as _json
     import mimetypes
@@ -266,7 +335,7 @@ def video_api():
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
     )
 
-    tmp_uploads_dir = Path(VIDEOS_MOUNT_DIR) / ".uploads"
+    tmp_uploads_dir = Path(tempfile.gettempdir()) / "tkd_uploads"
 
     def _public_base(request: Request) -> str:
         base = str(request.base_url).rstrip("/")
@@ -300,7 +369,7 @@ def video_api():
 
     @api.get("/health")
     def health() -> Dict[str, str]:
-        return {"status": "UP", "storage": "modal-volume"}
+        return {"status": "UP", "storage": "modal-volume-faststart"}
 
     @api.get("/videos")
     def list_videos(request: Request) -> List[Dict[str, Any]]:
@@ -334,7 +403,9 @@ def video_api():
         tmp_uploads_dir.mkdir(parents=True, exist_ok=True)
         meta_path = tmp_uploads_dir / f"{upload_id}.json"
         part_path = tmp_uploads_dir / f"{upload_id}.part"
-        part_path.write_bytes(b"")
+        # Pre-dimensionar archivo para permitir escrituras paralelas atómicas con os.pwrite
+        with part_path.open("wb") as fh:
+            fh.truncate(total_size)
         meta_path.write_text(
             _json.dumps(
                 {
@@ -347,7 +418,6 @@ def video_api():
             ),
             encoding="utf-8",
         )
-        videos_volume.commit()
         return {
             "uploadId": upload_id,
             "videoId": video_id,
@@ -357,7 +427,6 @@ def video_api():
     @api.post("/videos/upload/chunk/{upload_id}")
     async def upload_chunk(upload_id: str, offset: int, request: Request) -> Dict[str, Any]:
         clean_uid = _sanitize_video_id(upload_id)
-        videos_volume.reload()
         meta_path = tmp_uploads_dir / f"{clean_uid}.json"
         part_path = tmp_uploads_dir / f"{clean_uid}.part"
         if not meta_path.is_file() or not part_path.is_file():
@@ -370,10 +439,15 @@ def video_api():
         if offset < 0 or (offset + len(chunk)) > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="El archivo supera el límite de 250 MB.")
 
-        with part_path.open("r+b") as fh:
-            fh.seek(offset)
-            fh.write(chunk)
-        videos_volume.commit()
+        # os.pwrite escribe en el offset exacto sin colisiones cuando llegan 3 chunks en paralelo
+        fd = os.open(str(part_path), os.O_RDWR)
+        try:
+            written = 0
+            while written < len(chunk):
+                written += os.pwrite(fd, chunk[written:], offset + written)
+        finally:
+            os.close(fd)
+
         return {
             "uploadId": clean_uid,
             "receivedOffset": offset,
@@ -384,7 +458,6 @@ def video_api():
     @api.post("/videos/upload/complete/{upload_id}")
     def complete_chunked_upload(upload_id: str, request: Request) -> Dict[str, Any]:
         clean_uid = _sanitize_video_id(upload_id)
-        videos_volume.reload()
         meta_path = tmp_uploads_dir / f"{clean_uid}.json"
         part_path = tmp_uploads_dir / f"{clean_uid}.part"
         if not meta_path.is_file() or not part_path.is_file():
@@ -394,7 +467,8 @@ def video_api():
         dest_dir = Path(VIDEOS_MOUNT_DIR)
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / meta["filename"]
-        part_path.replace(dest_path)
+
+        _remux_faststart(part_path, dest_path)
         meta_path.unlink(missing_ok=True)
         videos_volume.commit()
         return _serialize_video(dest_path, _public_base(request))
@@ -403,13 +477,15 @@ def video_api():
     async def upload_video(request: Request, file: UploadFile = File(...)) -> Dict[str, Any]:
         orig_name = file.filename or "combate.mp4"
         video_id, ext = _build_video_id(orig_name)
+        tmp_uploads_dir.mkdir(parents=True, exist_ok=True)
         dest_dir = Path(VIDEOS_MOUNT_DIR)
         dest_dir.mkdir(parents=True, exist_ok=True)
+        raw_tmp = tmp_uploads_dir / f"direct-{uuid.uuid4().hex[:8]}{ext}"
         dest_path = dest_dir / f"{video_id}{ext}"
 
         total = 0
         try:
-            with dest_path.open("wb") as out_f:
+            with raw_tmp.open("wb") as out_f:
                 while True:
                     chunk = await file.read(1024 * 1024)
                     if not chunk:
@@ -422,16 +498,16 @@ def video_api():
                         )
                     out_f.write(chunk)
         except Exception:
-            if dest_path.exists():
-                dest_path.unlink(missing_ok=True)
+            raw_tmp.unlink(missing_ok=True)
             raise
         finally:
             await file.close()
 
         if total == 0:
-            dest_path.unlink(missing_ok=True)
+            raw_tmp.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail="El archivo está vacío.")
 
+        _remux_faststart(raw_tmp, dest_path)
         videos_volume.commit()
         return _serialize_video(dest_path, _public_base(request))
 

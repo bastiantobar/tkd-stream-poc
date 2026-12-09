@@ -6,17 +6,22 @@ import cv2
 import detector
 
 
-def _make_keypoints(shoulder_y: float, hip_y: float, ankle_y: float) -> np.ndarray:
+def _make_keypoints(
+    shoulder_y: float,
+    hip_y: float,
+    ankle_y: float,
+    x_center: float = 120.0,
+) -> np.ndarray:
     kps = np.zeros((17, 3), dtype=np.float32)
     # Hombros (5, 6)
-    kps[5] = [100.0, shoulder_y, 0.95]
-    kps[6] = [140.0, shoulder_y, 0.95]
+    kps[5] = [x_center - 20.0, shoulder_y, 0.95]
+    kps[6] = [x_center + 20.0, shoulder_y, 0.95]
     # Caderas (11, 12)
-    kps[11] = [105.0, hip_y, 0.95]
-    kps[12] = [135.0, hip_y, 0.95]
+    kps[11] = [x_center - 15.0, hip_y, 0.95]
+    kps[12] = [x_center + 15.0, hip_y, 0.95]
     # Tobillos (15, 16)
-    kps[15] = [110.0, 420.0, 0.95]
-    kps[16] = [150.0, ankle_y, 0.95]
+    kps[15] = [x_center - 10.0, 420.0, 0.95]
+    kps[16] = [x_center + 30.0, ankle_y, 0.95]
     return kps
 
 
@@ -151,7 +156,7 @@ def test_scoreboard_locator_and_event_engine() -> None:
     # Ruido aislado de 1 frame no dispara evento
     assert sb.update(9, 0, video_ts=11.0) == []
 
-    # Punto real +3 CHUNG con contexto previo de pose
+    # Punto real +3 CHUNG con contexto previo de pose -> debe alinear timestampVideo al impacto (14.2)
     sb.record_pose_context("CHUNG", "Patada a la cabeza", video_ts=14.2)
     assert sb.update(3, 0, video_ts=15.0) == []
     assert sb.update(3, 0, video_ts=15.2) == []
@@ -160,31 +165,69 @@ def test_scoreboard_locator_and_event_engine() -> None:
     assert evs[0]["competidor"] == "CHUNG"
     assert evs[0]["puntos"] == 3
     assert evs[0]["tecnica"] == "Patada a la cabeza"
+    assert evs[0]["timestampVideo"] == 14.2, f"Debe alinear al impacto real (14.2), obtuvo {evs[0]['timestampVideo']}"
 
-    # Punto real +2 HONG
+    # Punto +1 CHUNG tras Gam-jeom de HONG -> debe clasificarse como 'Gam-jeom del rival'
+    sb.record_gamjeom(0, 0, video_ts=17.0)
+    sb.record_gamjeom(0, 1, video_ts=18.0)
     for idx in range(2):
-        assert sb.update(3, 2, video_ts=20.0 + idx * 0.2) == []
-    evs_h = sb.update(3, 2, video_ts=20.4)
+        assert sb.update(4, 0, video_ts=18.4 + idx * 0.2) == []
+    evs_gj = sb.update(4, 0, video_ts=18.8)
+    assert len(evs_gj) == 1
+    assert evs_gj[0]["competidor"] == "CHUNG"
+    assert evs_gj[0]["puntos"] == 1
+    assert evs_gj[0]["tecnica"] == "Gam-jeom del rival"
+
+    # Punto real +2 HONG (desde 4-0 a 4-2)
+    for idx in range(2):
+        assert sb.update(4, 2, video_ts=20.0 + idx * 0.2) == []
+    evs_h = sb.update(4, 2, video_ts=20.4)
     assert len(evs_h) == 1
     assert evs_h[0]["competidor"] == "HONG"
     assert evs_h[0]["puntos"] == 2
     assert evs_h[0]["tecnica"] == "Patada al peto"
 
-    # Parpadeo OCR hacia abajo (3-2 -> 2-2 -> 3-2) NO debe re-emitir puntos duplicados
+    # Parpadeo OCR hacia abajo (4-2 -> 3-2 -> 4-2) NO debe re-emitir puntos duplicados
     for idx in range(3):
-        assert sb.update(2, 2, video_ts=25.0 + idx * 0.2) == []
+        assert sb.update(3, 2, video_ts=25.0 + idx * 0.2) == []
     for idx in range(3):
-        assert sb.update(3, 2, video_ts=26.0 + idx * 0.2) == []
+        assert sb.update(4, 2, video_ts=26.0 + idx * 0.2) == []
 
-    # Salto OCR imposible (3-2 -> 41-2) debe ignorarse por completo
+    # Salto OCR imposible (4-2 -> 41-2) debe ignorarse por completo
     for idx in range(3):
         assert sb.update(41, 2, video_ts=28.0 + idx * 0.2) == []
 
-    # Reinicio de round 3-2 -> 0-0 no emite puntos falsos y reinicia high_water_score
+    # Reinicio de round 4-2 -> 0-0 no emite puntos falsos y reinicia high_water_score
     for idx in range(3):
         assert sb.update(0, 0, video_ts=130.0 + idx * 0.2) == []
     assert sb.confirmed_score == (0, 0)
     assert sb.high_water_score == (0, 0)
+
+    # Contacto espacial atacante-rival y detección de giro de torso
+    attacker = detector.CompetitorCandidate(
+        bbox=(200.0, 120.0, 300.0, 420.0),
+        area=30000.0,
+        keypoints=_make_keypoints(shoulder_y=180.0, hip_y=290.0, ankle_y=220.0, x_center=310.0),
+        label="CHUNG",
+    )
+    near_opp = detector.CompetitorCandidate(
+        bbox=(290.0, 120.0, 390.0, 420.0),
+        area=30000.0,
+        keypoints=_make_keypoints(shoulder_y=180.0, hip_y=290.0, ankle_y=400.0, x_center=340.0),
+        label="HONG",
+    )
+    far_opp = detector.CompetitorCandidate(
+        bbox=(700.0, 120.0, 800.0, 420.0),
+        area=30000.0,
+        keypoints=_make_keypoints(shoulder_y=180.0, hip_y=290.0, ankle_y=400.0, x_center=750.0),
+        label="HONG",
+    )
+    assert detector.check_opponent_contact(attacker, near_opp) is True
+    assert detector.check_opponent_contact(attacker, far_opp) is False
+    kps_flipped = _make_keypoints(shoulder_y=180.0, hip_y=290.0, ankle_y=250.0, x_center=250.0)
+    kps_flipped[5][0], kps_flipped[6][0] = 280.0, 220.0  # hombros invertidos
+    spun, _ = detector.detect_torso_spin(kps_flipped, prev_shoulder_dx=-40.0)
+    assert spun is True
 
 
 def test_youtube_cookies_and_live_reconnect() -> None:

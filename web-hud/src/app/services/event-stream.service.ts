@@ -152,7 +152,9 @@ export class EventStreamService {
     onProgress: (percent: number, uploadedBytes: number, totalBytes: number) => void,
     signal?: AbortSignal
   ): Promise<CloudVideoItem> {
-    const chunkSize = 4 * 1024 * 1024; // 4 MB por bloque (evita timeouts del proxy cloud)
+    const chunkSize = 4 * 1024 * 1024; // 4 MB por bloque
+    const concurrency = 3; // 3 bloques en paralelo (~2-3x más rápido con os.pwrite en Modal)
+
     const initResp = await fetch(`${this.videoApiBaseUrl}/videos/upload/init`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -165,59 +167,77 @@ export class EventStreamService {
     }
     const { uploadId } = (await initResp.json()) as { uploadId: string };
 
-    let offset = 0;
-    while (offset < file.size) {
-      if (signal?.aborted) {
-        throw new DOMException('Subida cancelada por el usuario', 'AbortError');
-      }
-      const end = Math.min(offset + chunkSize, file.size);
-      const blob = file.slice(offset, end);
+    const chunks: Array<{ offset: number; end: number }> = [];
+    for (let offset = 0; offset < file.size; offset += chunkSize) {
+      chunks.push({ offset, end: Math.min(offset + chunkSize, file.size) });
+    }
 
-      let attempt = 0;
-      let chunkOk = false;
-      let lastErr = '';
-      while (attempt < 3 && !chunkOk) {
+    let nextIdx = 0;
+    let uploadedBytes = 0;
+
+    const uploadWorker = async (): Promise<void> => {
+      while (true) {
         if (signal?.aborted) {
           throw new DOMException('Subida cancelada por el usuario', 'AbortError');
         }
-        attempt++;
-        try {
-          const res = await fetch(
-            `${this.videoApiBaseUrl}/videos/upload/chunk/${encodeURIComponent(uploadId)}?offset=${offset}`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/octet-stream' },
-              body: blob,
-              signal,
+        const currentIdx = nextIdx++;
+        if (currentIdx >= chunks.length) {
+          return;
+        }
+        const { offset, end } = chunks[currentIdx];
+        const blob = file.slice(offset, end);
+
+        let attempt = 0;
+        let chunkOk = false;
+        let lastErr = '';
+        while (attempt < 3 && !chunkOk) {
+          if (signal?.aborted) {
+            throw new DOMException('Subida cancelada por el usuario', 'AbortError');
+          }
+          attempt++;
+          try {
+            const res = await fetch(
+              `${this.videoApiBaseUrl}/videos/upload/chunk/${encodeURIComponent(uploadId)}?offset=${offset}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: blob,
+                signal,
+              }
+            );
+            if (res.ok) {
+              chunkOk = true;
+            } else {
+              const errBody = await res.json().catch(() => null);
+              lastErr = errBody?.detail || `HTTP ${res.status}`;
             }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') {
+              throw err;
+            }
+            lastErr = err instanceof Error ? err.message : 'Error de red';
+          }
+          if (!chunkOk && attempt < 3) {
+            await new Promise((r) => setTimeout(r, 1000 * attempt));
+          }
+        }
+
+        if (!chunkOk) {
+          throw new Error(
+            `Fallo subiendo bloque ${currentIdx + 1}/${chunks.length}: ${lastErr}`
           );
-          if (res.ok) {
-            chunkOk = true;
-          } else {
-            const errBody = await res.json().catch(() => null);
-            lastErr = errBody?.detail || `HTTP ${res.status}`;
-          }
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            throw err;
-          }
-          lastErr = err instanceof Error ? err.message : 'Error de red';
         }
-        if (!chunkOk && attempt < 3) {
-          await new Promise((r) => setTimeout(r, 1000 * attempt));
-        }
-      }
 
-      if (!chunkOk) {
-        throw new Error(
-          `Fallo subiendo bloque en ${Math.round((offset / file.size) * 100)}%: ${lastErr}`
-        );
+        uploadedBytes += end - offset;
+        const pct = Math.min(99, Math.round((uploadedBytes / file.size) * 100));
+        onProgress(pct, uploadedBytes, file.size);
       }
+    };
 
-      offset = end;
-      const pct = Math.min(99, Math.round((offset / file.size) * 100));
-      onProgress(pct, offset, file.size);
-    }
+    const workers = Array.from({ length: Math.min(concurrency, chunks.length) }, () =>
+      uploadWorker()
+    );
+    await Promise.all(workers);
 
     const doneResp = await fetch(
       `${this.videoApiBaseUrl}/videos/upload/complete/${encodeURIComponent(uploadId)}`,

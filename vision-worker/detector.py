@@ -12,12 +12,14 @@ import argparse
 import json
 import math
 import os
+import queue
 import re
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import cv2
@@ -26,10 +28,19 @@ import requests
 import yt_dlp
 from ultralytics import YOLO
 
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
 try:
     import pytesseract
 except ImportError:
     pytesseract = None
+
+try:
+    import tesserocr
+    from PIL import Image as PilImage
+except ImportError:
+    tesserocr = None
+    PilImage = None
 
 # Índices COCO Pose (17 keypoints)
 KP_LEFT_SHOULDER = 5
@@ -68,6 +79,20 @@ TECHNIQUES = {
             "Impacto válido al casco (+3 pts). Requiere contacto limpio sin agarrar."
         ),
     },
+    "SPIN_BODY": {
+        "tecnica": "Patada con giro al peto",
+        "puntos": 4,
+        "explicacion": (
+            "Patada giratoria válida al peto (+4 pts). Rotación de torso con impacto al peto."
+        ),
+    },
+    "SPIN_HEAD": {
+        "tecnica": "Patada con giro a la cabeza",
+        "puntos": 5,
+        "explicacion": (
+            "Patada giratoria válida al casco (+5 pts). Rotación completa con impacto a la cabeza."
+        ),
+    },
 }
 
 
@@ -89,6 +114,8 @@ class CompetitorTrackerState:
     last_event_ts: float = -999.0
     last_banner_text: str = ""
     last_banner_until: float = 0.0
+    last_shoulder_dx: Optional[float] = None
+    last_spin_ts: float = -999.0
 
 
 def extract_video_id(url_or_path: str) -> str:
@@ -480,6 +507,57 @@ def evaluate_kick_geometry(
     return is_head, is_body
 
 
+def check_opponent_contact(
+    attacker: CompetitorCandidate,
+    opponent: Optional[CompetitorCandidate],
+    kp_conf: float = 0.28,
+) -> bool:
+    """
+    Valida proximidad espacial entre el tobillo elevado del atacante y la caja
+    corporal/casco del rival para filtrar patadas al aire en modo solo-pose.
+    """
+    if opponent is None:
+        return True
+    ox1, oy1, ox2, oy2 = opponent.bbox
+    ow = max(10.0, ox2 - ox1)
+    oh = max(10.0, oy2 - oy1)
+    # Zona puntuable del rival (casco + torso) con margen lateral de tolerancia
+    zone_x1 = ox1 - 0.28 * ow
+    zone_x2 = ox2 + 0.28 * ow
+    zone_y1 = oy1 - 0.08 * oh
+    zone_y2 = oy1 + 0.72 * oh
+
+    for idx in (KP_LEFT_ANKLE, KP_RIGHT_ANKLE):
+        pt = get_valid_point(attacker.keypoints, idx, kp_conf)
+        if pt is not None and zone_x1 <= pt[0] <= zone_x2 and zone_y1 <= pt[1] <= zone_y2:
+            return True
+    return False
+
+
+def detect_torso_spin(
+    keypoints: np.ndarray,
+    prev_shoulder_dx: Optional[float],
+    kp_conf: float = 0.28,
+) -> Tuple[bool, Optional[float]]:
+    """
+    Detecta rotación de torso (giro de 180°/360°) midiendo la inversión de signo
+    del vector horizontal entre hombro izquierdo y derecho.
+    """
+    ls = get_valid_point(keypoints, KP_LEFT_SHOULDER, kp_conf)
+    rs = get_valid_point(keypoints, KP_RIGHT_SHOULDER, kp_conf)
+    if ls is None or rs is None:
+        return False, prev_shoulder_dx
+    cur_dx = ls[0] - rs[0]
+    if abs(cur_dx) < 6.0:
+        return False, prev_shoulder_dx
+    spun = (
+        prev_shoulder_dx is not None
+        and abs(prev_shoulder_dx) >= 6.0
+        and (prev_shoulder_dx * cur_dx) < 0
+    )
+    return spun, cur_dx
+
+
 class TechniqueDetectorEngine:
     """
     Mantiene contadores de frames consecutivos y cooldown por competidor
@@ -514,11 +592,17 @@ class TechniqueDetectorEngine:
         competitor: str,
         keypoints: np.ndarray,
         video_ts: float,
+        has_contact: bool = True,
     ) -> Optional[Dict[str, object]]:
         if competitor not in self.states:
             return None
 
         state = self.states[competitor]
+
+        spun, next_dx = detect_torso_spin(keypoints, state.last_shoulder_dx, self.kp_conf)
+        state.last_shoulder_dx = next_dx
+        if spun:
+            state.last_spin_ts = video_ts
 
         # Durante el cooldown por competidor no acumulamos frames de la patada anterior
         if (video_ts - state.last_event_ts) < self.cooldown_sec:
@@ -528,21 +612,22 @@ class TechniqueDetectorEngine:
 
         is_head, is_body = evaluate_kick_geometry(keypoints, self.kp_conf)
 
-        if is_head:
+        if is_head and has_contact:
             state.head_kick_frames += 1
         else:
             state.head_kick_frames = 0
 
-        if is_body:
+        if is_body and has_contact:
             state.body_kick_frames += 1
         else:
             state.body_kick_frames = 0
 
+        recent_spin = 0.0 <= (video_ts - state.last_spin_ts) <= 0.9
         detected_code: Optional[str] = None
         if state.head_kick_frames >= self.min_head_frames:
-            detected_code = "DOLYO_HEAD"
+            detected_code = "SPIN_HEAD" if recent_spin else "DOLYO_HEAD"
         elif state.body_kick_frames >= self.min_body_frames:
-            detected_code = "BANDAL_CHAGUI"
+            detected_code = "SPIN_BODY" if recent_spin else "BANDAL_CHAGUI"
 
         if not detected_code:
             return None
@@ -787,12 +872,104 @@ def locate_scoreboard_boxes(
     return None
 
 
-def read_score_digit(roi_bgr: np.ndarray) -> Optional[int]:
+_TESS_LOCAL = threading.local()
+_TESS_LOGGED = False
+
+
+def _find_tessdata_dir() -> Optional[str]:
+    """Localiza el directorio tessdata con eng.traineddata (Debian/Ubuntu/Modal/macOS/Windows)."""
+    candidates = [
+        os.environ.get("TESSDATA_PREFIX", "").strip(),
+        "/usr/share/tesseract-ocr/5/tessdata",
+        "/usr/share/tesseract-ocr/4.00/tessdata",
+        "/usr/share/tessdata",
+        "/usr/local/share/tessdata",
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(os.path.join(cand, "eng.traineddata")):
+            return cand
+    return None
+
+
+def _get_inmemory_tess_api(whitelist: str = "0123456789"):
+    """Devuelve una instancia persistente de tesserocr (C++ en memoria, sin fork de procesos)."""
+    global _TESS_LOGGED
+    if tesserocr is None or PilImage is None:
+        return None
+    apis = getattr(_TESS_LOCAL, "apis", None)
+    if apis is None:
+        apis = {}
+        _TESS_LOCAL.apis = apis
+    api = apis.get(whitelist)
+    if api is None:
+        try:
+            tessdata_dir = _find_tessdata_dir()
+            kwargs = {"psm": tesserocr.PSM.SINGLE_WORD, "oem": tesserocr.OEM.LSTM_ONLY}
+            if tessdata_dir:
+                kwargs["path"] = tessdata_dir
+            api = tesserocr.PyTessBaseAPI(**kwargs)
+            api.SetVariable("tessedit_char_whitelist", whitelist)
+            apis[whitelist] = api
+            if not _TESS_LOGGED:
+                _TESS_LOGGED = True
+                print(
+                    f"[OCR] tesserocr C++ en memoria activo (tessdata={tessdata_dir or 'default'})",
+                    flush=True,
+                )
+        except Exception as exc:
+            if not _TESS_LOGGED:
+                _TESS_LOGGED = True
+                print(
+                    f"[OCR] Aviso: tesserocr no pudo inicializarse ({exc}); usando pytesseract.",
+                    flush=True,
+                )
+            return None
+    return api
+
+
+def _ocr_digits_single_image(padded_gray: np.ndarray, whitelist: str = "0123456789") -> Optional[str]:
+    """Ejecuta OCR de dígitos priorizando tesserocr en memoria (~3-8 ms) con respaldo a pytesseract."""
+    api = _get_inmemory_tess_api(whitelist)
+    if api is not None and PilImage is not None:
+        try:
+            pil_img = PilImage.fromarray(padded_gray)
+            for psm in (tesserocr.PSM.SINGLE_WORD, tesserocr.PSM.SINGLE_LINE, tesserocr.PSM.SINGLE_CHAR):
+                api.SetPageSegMode(psm)
+                api.SetImage(pil_img)
+                raw = (api.GetUTF8Text() or "").strip()
+                cleaned = re.sub(rf"[^{re.escape(whitelist)}]", "", raw)
+                if cleaned:
+                    return cleaned
+            return None
+        except Exception:
+            pass
+
+    if pytesseract is not None:
+        for psm in (8, 7, 10):
+            cfg = f"--oem 1 --psm {psm} -c tessedit_char_whitelist={whitelist}"
+            try:
+                raw = pytesseract.image_to_string(padded_gray, config=cfg).strip()
+            except Exception:
+                return None
+            cleaned = re.sub(rf"[^{re.escape(whitelist)}]", "", raw)
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _prepare_white_digit_image(white_mask: np.ndarray, scale: float) -> np.ndarray:
+    up = cv2.resize(white_mask, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    _, thresh = cv2.threshold(up, 127, 255, cv2.THRESH_BINARY)
+    inv = 255 - thresh
+    return cv2.copyMakeBorder(inv, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
+
+
+def read_score_digit(roi_bgr: np.ndarray, expected_val: Optional[int] = None) -> Optional[int]:
     """
     Lee el número entero (0..60) de una casilla de marcador (texto blanco sobre fondo azul/rojo)
-    usando máscara HSV de blancos + Tesseract OCR.
+    con ruta rápida a escala 3.0x y votación multi-escala (2.5x / 3.0x / 3.5x) cuando cambia el puntaje.
     """
-    if pytesseract is None or roi_bgr is None or roi_bgr.size == 0:
+    if (tesserocr is None and pytesseract is None) or roi_bgr is None or roi_bgr.size == 0:
         return None
 
     h, w = roi_bgr.shape[:2]
@@ -807,39 +984,75 @@ def read_score_digit(roi_bgr: np.ndarray) -> Optional[int]:
         return None
 
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    # Píxeles blancos del número: baja saturación y alto brillo
     white_mask = ((hsv[:, :, 1] <= 105) & (hsv[:, :, 2] >= 155)).astype(np.uint8) * 255
-
-    # Limpiar ruido aislado y escalar x3 para máxima precisión en Tesseract
     if int(np.count_nonzero(white_mask)) < 8:
         return None
 
-    up = cv2.resize(white_mask, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-    _, thresh = cv2.threshold(up, 127, 255, cv2.THRESH_BINARY)
-    # Invertir a texto negro sobre fondo blanco con margen blanco
-    inv = 255 - thresh
-    padded = cv2.copyMakeBorder(inv, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
-
-    for psm in (7, 8, 10):
-        cfg = f"--oem 1 --psm {psm} -c tessedit_char_whitelist=0123456789"
-        try:
-            raw = pytesseract.image_to_string(padded, config=cfg).strip()
-        except Exception:
-            return None
-        digits = re.sub(r"[^0-9]", "", raw)
+    def _read_at(scale: float) -> Optional[int]:
+        padded = _prepare_white_digit_image(white_mask, scale)
+        digits = _ocr_digits_single_image(padded, whitelist="0123456789")
         if digits:
             val = int(digits)
             if 0 <= val <= 60:
                 return val
+        return None
 
-    return None
+    # Ruta rápida: 1 sola llamada a escala 3.0x si confirma el puntaje esperado
+    v0 = _read_at(3.0)
+    if expected_val is not None and v0 == expected_val:
+        return v0
+
+    # Votación multi-escala (3.0x, 2.5x, 3.5x) cuando cambia el puntaje o la lectura inicial falla
+    v1 = _read_at(2.5)
+    if v0 is not None and v1 == v0:
+        return v0
+    v2 = _read_at(3.5)
+    if v0 is not None and v2 == v0:
+        return v0
+    if v1 is not None and v2 == v1:
+        return v1
+    return v0 if v0 is not None else (v2 if v2 is not None else v1)
+
+
+def read_gamjeom_counts(frame: np.ndarray) -> Tuple[Optional[int], Optional[int]]:
+    """
+    Intenta leer los contadores 'Gam-Jeom X/5' en las esquinas inferiores (izq=CHUNG, der=HONG)
+    de las transmisiones World Taekwondo para distinguir +1 por falta vs +1 por puño.
+    """
+    if (tesserocr is None and pytesseract is None) or frame is None or frame.size == 0:
+        return None, None
+    h_img, w_img = frame.shape[:2]
+    if h_img < 200 or w_img < 320:
+        return None, None
+
+    def _parse_corner(y1: int, y2: int, x1: int, x2: int) -> Optional[int]:
+        roi = frame[y1:y2, x1:x2]
+        if roi.size == 0:
+            return None
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        white_mask = ((hsv[:, :, 1] <= 90) & (hsv[:, :, 2] >= 175)).astype(np.uint8) * 255
+        if int(np.count_nonzero(white_mask)) < 15:
+            return None
+        padded = _prepare_white_digit_image(white_mask, 2.5)
+        raw = _ocr_digits_single_image(padded, whitelist="012345/")
+        if not raw:
+            return None
+        m = re.search(r"([0-5])\s*/\s*5", raw)
+        if m:
+            return int(m.group(1))
+        return None
+
+    y1, y2 = int(h_img * 0.86), int(h_img * 0.98)
+    chung_gj = _parse_corner(y1, y2, int(w_img * 0.08), int(w_img * 0.24))
+    hong_gj = _parse_corner(y1, y2, int(w_img * 0.78), int(w_img * 0.96))
+    return chung_gj, hong_gj
 
 
 class ScoreboardEventEngine:
     """
     Máquina de estados del marcador oficial: requiere lecturas estables consecutivas,
-    mantiene un techo por round (high_water_mark) para evitar duplicados por parpadeos OCR
-    y solo emite eventos cuando el marcador oficial suma puntos válidos (1..5 pts).
+    mantiene un techo por round (high_water_mark) para evitar duplicados por parpadeos OCR,
+    alinea el timestamp al impacto real visto por YOLO-pose y distingue +1 Puño vs +1 Gam-jeom.
     """
 
     def __init__(self, stable_frames: int = 3):
@@ -848,18 +1061,41 @@ class ScoreboardEventEngine:
         self.high_water_score: Optional[Tuple[int, int]] = None
         self._candidate_score: Optional[Tuple[int, int]] = None
         self._candidate_count: int = 0
-        self._recent_pose_kicks: Dict[str, Tuple[float, str]] = {}
+        self._pose_history: Deque[Tuple[float, str, str]] = deque(maxlen=24)
+        self._gamjeom_counts: Dict[str, int] = {}
+        self._gamjeom_increase_ts: Dict[str, float] = {}
+        self._zero_streak_c: int = 0
+        self._zero_streak_h: int = 0
 
     def reset(self) -> None:
         self.confirmed_score = None
         self.high_water_score = None
         self._candidate_score = None
         self._candidate_count = 0
-        self._recent_pose_kicks.clear()
+        self._pose_history.clear()
+        self._gamjeom_counts.clear()
+        self._gamjeom_increase_ts.clear()
+        self._zero_streak_c = 0
+        self._zero_streak_h = 0
 
     def record_pose_context(self, competitor: str, technique_name: str, video_ts: float) -> None:
-        """Guarda la última acción detectada por YOLOv8-pose para enriquecer el evento oficial."""
-        self._recent_pose_kicks[competitor] = (float(video_ts), technique_name)
+        """Guarda las acciones recientes de YOLOv8-pose para alinear el timestamp al impacto real."""
+        self._pose_history.append((float(video_ts), competitor, technique_name))
+
+    def record_gamjeom(
+        self,
+        chung_gj: Optional[int],
+        hong_gj: Optional[int],
+        video_ts: float,
+    ) -> None:
+        """Registra incrementos de Gam-jeom (0..5) para identificar puntos +1 por falta del rival."""
+        for label, val in (("CHUNG", chung_gj), ("HONG", hong_gj)):
+            if val is None or not (0 <= val <= 5):
+                continue
+            prev = self._gamjeom_counts.get(label)
+            if prev is not None and val == prev + 1:
+                self._gamjeom_increase_ts[label] = float(video_ts)
+            self._gamjeom_counts[label] = val
 
     def update(
         self,
@@ -874,24 +1110,46 @@ class ScoreboardEventEngine:
             self._candidate_score = current
             self._candidate_count = 1
 
-        if self._candidate_count < self.stable_frames:
-            return []
-
         if self.confirmed_score is None or self.high_water_score is None:
+            if self._candidate_count < self.stable_frames:
+                return []
             self.confirmed_score = current
             self.high_water_score = current
-            return []
-
-        if current == self.confirmed_score:
             return []
 
         hw_c, hw_h = self.high_water_score
         new_c, new_h = current
 
+        # Saltos grandes (+4/+5) requieren 2 lecturas estables extra para filtrar transiciones gráficas
+        required_frames = self.stable_frames + (
+            2 if (4 <= (new_c - hw_c) <= 5 or 4 <= (new_h - hw_h) <= 5) else 0
+        )
+        if self._candidate_count < required_frames:
+            return []
+
+        # Auto-recuperación por competidor si permanece en 0 de forma sostenida (6 lecturas = ~1.5s)
+        self._zero_streak_c = (self._zero_streak_c + 1) if (new_c == 0 and hw_c > 0) else 0
+        self._zero_streak_h = (self._zero_streak_h + 1) if (new_h == 0 and hw_h > 0) else 0
+        if self._zero_streak_c >= 6:
+            hw_c = 0
+            self._zero_streak_c = 0
+            self.high_water_score = (0, hw_h)
+            self.confirmed_score = (0, self.confirmed_score[1])
+        if self._zero_streak_h >= 6:
+            hw_h = 0
+            self._zero_streak_h = 0
+            self.high_water_score = (hw_c, 0)
+            self.confirmed_score = (self.confirmed_score[0], 0)
+
+        if current == self.confirmed_score:
+            return []
+
         # Reinicio limpio de round: ambos marcadores vuelven exactamente a (0, 0)
         if new_c == 0 and new_h == 0 and (hw_c > 0 or hw_h > 0):
             self.confirmed_score = (0, 0)
             self.high_water_score = (0, 0)
+            self._gamjeom_counts.clear()
+            self._gamjeom_increase_ts.clear()
             return []
 
         # Ignorar saltos imposibles de OCR (ej. 15 -> 41 por dígito mal leído)
@@ -915,6 +1173,14 @@ class ScoreboardEventEngine:
         self.high_water_score = (next_hw_c, next_hw_h)
         return events
 
+    def _find_recent_pose(
+        self, competitor: str, video_ts: float, max_age: float = 2.8
+    ) -> Optional[Tuple[float, str]]:
+        for pose_ts, comp, tech_name in reversed(self._pose_history):
+            if comp == competitor and 0.0 <= (video_ts - pose_ts) <= max_age:
+                return pose_ts, tech_name
+        return None
+
     def _build_score_event(
         self,
         competitor: str,
@@ -922,6 +1188,26 @@ class ScoreboardEventEngine:
         new_total: int,
         video_ts: float,
     ) -> Dict[str, object]:
+        opponent = "HONG" if competitor == "CHUNG" else "CHUNG"
+        event_ts = float(video_ts)
+
+        if delta == 1:
+            opp_gj_ts = self._gamjeom_increase_ts.get(opponent, -999.0)
+            if 0.0 <= (video_ts - opp_gj_ts) <= 3.5:
+                tecnica = "Gam-jeom del rival"
+                puntos = 1
+                explicacion = (
+                    f"Penalización (Gam-jeom) a {opponent}: suma +1 punto oficial para {competitor} "
+                    f"(marcador oficial: {new_total})."
+                )
+                return {
+                    "timestampVideo": round(event_ts, 2),
+                    "competidor": competitor,
+                    "tecnica": tecnica,
+                    "puntos": puntos,
+                    "explicacion": explicacion,
+                }
+
         meta = SCORE_DELTA_TECHNIQUES.get(delta)
         if meta is not None:
             tecnica = str(meta["tecnica"])
@@ -934,14 +1220,18 @@ class ScoreboardEventEngine:
                 f"Acciones válidas consecutivas (+{delta} pts) confirmadas por el marcador oficial."
             )
 
-        pose_ctx = self._recent_pose_kicks.get(competitor)
-        if pose_ctx is not None and 0.0 <= (video_ts - pose_ctx[0]) <= 3.5:
-            explicacion = f"{explicacion} Confirmado en video con {pose_ctx[1].lower()} (marcador: {new_total})."
+        pose_ctx = self._find_recent_pose(competitor, video_ts, max_age=2.8)
+        if pose_ctx is not None:
+            pose_ts, pose_tech = pose_ctx
+            # Alinear timestamp al instante real del impacto detectado por pose (evita ~1s de retardo del gráfico TV)
+            if delta >= 2:
+                event_ts = pose_ts
+            explicacion = f"{explicacion} Confirmado en video con {pose_tech.lower()} (marcador: {new_total})."
         else:
             explicacion = f"{explicacion} (Marcador oficial: {new_total})."
 
         return {
-            "timestampVideo": round(float(video_ts), 2),
+            "timestampVideo": round(max(0.0, event_ts), 2),
             "competidor": competitor,
             "tecnica": tecnica,
             "puntos": puntos,
@@ -952,8 +1242,8 @@ class ScoreboardEventEngine:
 class BroadcastScoreboardTracker:
     """
     Rastrea el marcador oficial TV frame a frame con bloqueo de ROI,
-    tolerancia a repeticiones (cuando el marcador desaparece) y OCR optimizado
-    por diferencia de píxeles (solo invoca Tesseract cuando el dígito cambia).
+    tolerancia a repeticiones (cuando el marcador desaparece), OCR en memoria
+    por diferencia de píxeles y monitoreo de Gam-jeom.
     """
 
     def __init__(self, stable_frames: int = 3):
@@ -968,10 +1258,11 @@ class BroadcastScoreboardTracker:
         self._last_blue_val: Optional[int] = None
         self._last_red_val: Optional[int] = None
         self._last_full_ocr_ts: float = -999.0
+        self._last_gamjeom_ts: float = -999.0
 
     @property
     def available(self) -> bool:
-        return pytesseract is not None
+        return tesserocr is not None or pytesseract is not None
 
     def reset(self) -> None:
         self.engine.reset()
@@ -985,6 +1276,7 @@ class BroadcastScoreboardTracker:
         self._last_blue_val = None
         self._last_red_val = None
         self._last_full_ocr_ts = -999.0
+        self._last_gamjeom_ts = -999.0
 
     @staticmethod
     def _crop_changed(prev_gray: Optional[np.ndarray], cur_gray: np.ndarray) -> bool:
@@ -1022,7 +1314,7 @@ class BroadcastScoreboardTracker:
         force_refresh = (not self.ever_locked) or ((video_ts - self._last_full_ocr_ts) >= 2.0)
 
         if force_refresh or self._last_blue_val is None or self._crop_changed(self._last_blue_gray, blue_gray):
-            c_val = read_score_digit(blue_roi)
+            c_val = read_score_digit(blue_roi, expected_val=self._last_blue_val)
             if c_val is not None:
                 self._last_blue_val = c_val
                 self._last_blue_gray = blue_gray
@@ -1030,7 +1322,7 @@ class BroadcastScoreboardTracker:
             c_val = self._last_blue_val
 
         if force_refresh or self._last_red_val is None or self._crop_changed(self._last_red_gray, red_gray):
-            r_val = read_score_digit(red_roi)
+            r_val = read_score_digit(red_roi, expected_val=self._last_red_val)
             if r_val is not None:
                 self._last_red_val = r_val
                 self._last_red_gray = red_gray
@@ -1039,6 +1331,15 @@ class BroadcastScoreboardTracker:
 
         if force_refresh:
             self._last_full_ocr_ts = video_ts
+
+        # Leer Gam-jeom 0/5 solo bajo demanda (+1 en proceso) o cada 5s para mantener línea base sin costo
+        if self.ever_locked and c_val is not None and r_val is not None:
+            hw = self.engine.high_water_score
+            delta_one_pending = hw is not None and ((c_val - hw[0]) == 1 or (r_val - hw[1]) == 1)
+            if delta_one_pending or (video_ts - self._last_gamjeom_ts) >= 5.0:
+                self._last_gamjeom_ts = video_ts
+                c_gj, h_gj = read_gamjeom_counts(frame)
+                self.engine.record_gamjeom(c_gj, h_gj, video_ts)
 
         if c_val is None or r_val is None:
             self._miss_streak += 1
@@ -1053,8 +1354,9 @@ class BroadcastScoreboardTracker:
         events = self.engine.update(c_val, r_val, video_ts)
         if was_none and self.engine.confirmed_score is not None:
             self.ever_locked = True
+            ocr_backend = "tesserocr" if tesserocr is not None else "pytesseract"
             print(
-                f"[SCOREBOARD] Marcador oficial detectado en t={video_ts:.2f}s | "
+                f"[SCOREBOARD] Marcador oficial detectado ({ocr_backend}) en t={video_ts:.2f}s | "
                 f"CHUNG={self.engine.confirmed_score[0]} HONG={self.engine.confirmed_score[1]} | "
                 f"blue={self.blue_box} red={self.red_box}",
                 flush=True,
@@ -1516,6 +1818,88 @@ def reconnect_live_stream(
     return None, True, 30.0
 
 
+class FrameReaderThread:
+    """
+    Hilo productor que decodifica frames de OpenCV/FFmpeg en paralelo mientras
+    el hilo principal ejecuta OCR y YOLO/OpenVINO (pipeline Productor-Consumidor).
+    """
+
+    def __init__(
+        self,
+        cap: cv2.VideoCapture,
+        skip: int,
+        fps: float,
+        start_sec: float,
+        is_live: bool,
+        live_clock_start: float,
+        maxsize: int = 6,
+    ):
+        self.cap = cap
+        self.skip = max(0, int(skip))
+        self.fps = fps
+        self.start_sec = start_sec
+        self.is_live = is_live
+        self.live_clock_start = live_clock_start
+        self._queue: queue.Queue[Optional[Tuple[np.ndarray, float]]] = queue.Queue(maxsize=maxsize)
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def read(self, timeout: float = 5.0) -> Optional[Tuple[np.ndarray, float]]:
+        try:
+            return self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _run(self) -> None:
+        frame_idx = 0
+        try:
+            while not self._stop_event.is_set():
+                if self.skip > 0:
+                    for _ in range(self.skip):
+                        if self._stop_event.is_set() or not self.cap.grab():
+                            break
+                        frame_idx += 1
+
+                ok, frame = self.cap.read()
+                if not ok or frame is None:
+                    break
+
+                frame_idx += 1
+                if self.is_live:
+                    video_ts = round(time.monotonic() - self.live_clock_start, 2)
+                else:
+                    pos_msec = self.cap.get(cv2.CAP_PROP_POS_MSEC)
+                    if pos_msec and pos_msec > 0:
+                        video_ts = pos_msec / 1000.0
+                    else:
+                        video_ts = self.start_sec + (frame_idx / self.fps)
+
+                while not self._stop_event.is_set():
+                    try:
+                        self._queue.put((frame, video_ts), timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        finally:
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+
+
 def analyze_video_once(
     url: str,
     endpoint: str,
@@ -1523,6 +1907,7 @@ def analyze_video_once(
     start_sec: float = 0.0,
     revision: int = 0,
     model_name: str = DEFAULT_MODEL,
+    preloaded_model: Optional[YOLO] = None,
     skip: int = 1,
     offset: float = 0.0,
     max_video_seconds: float = 900.0,
@@ -1535,18 +1920,18 @@ def analyze_video_once(
     kp_conf: float = 0.28,
 ) -> Dict[str, object]:
     """
-    Ejecuta un análisis autónomo de un combate (diseñado para GPU serverless en Modal).
-    Procesa a velocidad máxima de GPU, envía eventos con videoId para caché VOD,
-    informa estado al event-broker y se detiene automáticamente si llega una revisión
-    nueva (cambio de video o seek en web-hud).
+    Ejecuta un análisis autónomo de un combate (diseñado para Modal Serverless).
+    Usa decodificación en hilo productor paralelo (FrameReaderThread), modelo precargado
+    OpenVINO/PyTorch, OCR en memoria (tesserocr/pytesseract) y auto-cancelación por revisión.
     """
     vid = (video_id or "").strip() or extract_video_id(url)
     device = detect_compute_device()
     stride = max(1, int(skip) + 1)
     effective_body = max(2, math.ceil(MIN_FRAMES_BODY_KICK / stride))
     effective_head = max(1, math.ceil(MIN_FRAMES_HEAD_KICK / stride))
+    is_openvino_model = "openvino" in str(model_name).lower()
 
-    hw_label = "GPU" if device != "cpu" else "CPU nube"
+    hw_label = "GPU" if device != "cpu" else ("OpenVINO CPU" if is_openvino_model else "CPU nube")
     notify_worker_status(
         endpoint,
         "ANALYZING",
@@ -1556,9 +1941,9 @@ def analyze_video_once(
     )
 
     cap: Optional[cv2.VideoCapture] = None
+    reader: Optional[FrameReaderThread] = None
     events_sent = 0
     processed_idx = 0
-    frame_idx = 0
     last_video_ts = start_sec
     start_wall = time.monotonic()
     last_rev_check = start_wall
@@ -1566,7 +1951,7 @@ def analyze_video_once(
     session_url = derive_session_endpoint(endpoint)
 
     try:
-        model = YOLO(model_name)
+        model = preloaded_model if preloaded_model is not None else YOLO(model_name)
         engine = TechniqueDetectorEngine(
             cooldown_sec=DEFAULT_COOLDOWN_SEC,
             kp_conf=kp_conf,
@@ -1589,6 +1974,15 @@ def analyze_video_once(
             return {"status": "error", "message": msg, "videoId": vid, "eventsSent": 0}
 
         live_clock_start = time.monotonic()
+        reader = FrameReaderThread(
+            cap=cap,
+            skip=skip,
+            fps=fps,
+            start_sec=start_sec,
+            is_live=is_live,
+            live_clock_start=live_clock_start,
+        )
+        reader.start()
 
         notify_worker_status(
             endpoint,
@@ -1601,7 +1995,7 @@ def analyze_video_once(
         while True:
             now_wall = time.monotonic()
             if (now_wall - start_wall) >= max_wall_seconds:
-                print(f"[CLOUD] Límite de tiempo GPU alcanzado ({max_wall_seconds}s).", flush=True)
+                print(f"[CLOUD] Límite de tiempo alcanzado ({max_wall_seconds}s).", flush=True)
                 break
 
             # Verificar cada 2s si el usuario cambió de video o hizo seek en web-hud
@@ -1614,7 +2008,7 @@ def analyze_video_once(
                         remote_rev = int(remote.get("revision") or 0)
                         if remote_rev > revision:
                             print(
-                                f"[CLOUD] Sesión superada (rev {revision} -> {remote_rev}). Deteniendo GPU.",
+                                f"[CLOUD] Sesión superada (rev {revision} -> {remote_rev}). Deteniendo worker.",
                                 flush=True,
                             )
                             return {
@@ -1626,15 +2020,11 @@ def analyze_video_once(
                 except Exception:
                     pass
 
-            if skip > 0:
-                for _ in range(skip):
-                    if not cap.grab():
-                        break
-                    frame_idx += 1
-
-            ok, frame = cap.read()
-            if not ok or frame is None:
+            item = reader.read(timeout=6.0)
+            if item is None:
                 if is_live:
+                    reader.stop()
+                    reader = None
                     cap.release()
                     cap, is_live, fps = reconnect_live_stream(
                         url,
@@ -1643,20 +2033,20 @@ def analyze_video_once(
                     )
                     if cap is None:
                         break
+                    reader = FrameReaderThread(
+                        cap=cap,
+                        skip=skip,
+                        fps=fps,
+                        start_sec=0.0,
+                        is_live=is_live,
+                        live_clock_start=live_clock_start,
+                    )
+                    reader.start()
                     continue
                 break
 
-            frame_idx += 1
+            frame, video_ts = item
             processed_idx += 1
-
-            if is_live:
-                video_ts = round(time.monotonic() - live_clock_start, 2)
-            else:
-                pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
-                if pos_msec and pos_msec > 0:
-                    video_ts = pos_msec / 1000.0
-                else:
-                    video_ts = start_sec + (frame_idx / fps)
             last_video_ts = video_ts
 
             if not is_live and (video_ts - start_sec) >= max_video_seconds:
@@ -1666,7 +2056,7 @@ def analyze_video_once(
                 )
                 break
 
-            # 1) Lectura del marcador oficial TV (OCR cada ~0.25s de video; salta Tesseract si no cambia)
+            # 1) Lectura del marcador oficial TV (OCR en memoria cada ~0.25s; salta si no cambia)
             if scoreboard.available and (video_ts - last_ocr_video_ts) >= 0.25:
                 last_ocr_video_ts = video_ts
                 score_events = scoreboard.process_frame(frame, video_ts)
@@ -1678,24 +2068,19 @@ def analyze_video_once(
                     send_event_async(endpoint, ev, video_id=vid)
                     events_sent += 1
 
-            # 2) Inferencia YOLOv8-pose:
-            #    - Mientras busca marcador TV: YOLO ligero cada 4 frames (480px sin zoom) para
-            #      cruzar intros de transmisión a >3x tiempo real sin quedarse atrás del reproductor.
-            #    - Cuando el marcador TV está bloqueado: YOLO ligero cada 6 frames solo para contexto.
-            #    - Si tras ~25s de combate real (100 muestras con 2 peleadores) no existe marcador TV,
-            #      activa modo completo de solo-pose (640px + zoom) para videos caseros sin gráfico TV.
+            # 2) Inferencia YOLOv8-pose (OpenVINO o PyTorch):
             pose_fallback_active = (not scoreboard.available) or (
                 not scoreboard.ever_locked and combat_frames_without_scoreboard >= 100
             )
             if pose_fallback_active:
                 run_pose = True
             elif scoreboard.ever_locked:
-                run_pose = processed_idx % 6 == 0
+                run_pose = processed_idx % 4 == 0
             else:
                 run_pose = processed_idx % 4 == 0
 
             if run_pose:
-                pose_imgsz = imgsz if pose_fallback_active else 480
+                pose_imgsz = 480 if is_openvino_model else (imgsz if pose_fallback_active else 480)
                 results = model.predict(frame, conf=conf, imgsz=pose_imgsz, device=device, verbose=False)
                 if results and len(results) > 0:
                     res = results[0]
@@ -1710,14 +2095,24 @@ def analyze_video_once(
                             has_red = any(c.red_ratio >= 0.12 for c in competitors)
                             if has_blue and has_red:
                                 combat_frames_without_scoreboard += 1
-                        if not no_zoom and pose_fallback_active:
+                        if not no_zoom and pose_fallback_active and not is_openvino_model:
                             refine_wide_angle_keypoints(
                                 model, frame, competitors, conf=conf, device=device
                             )
 
                         allow_pose_emit = pose_fallback_active
-                        for comp in competitors:
-                            event_payload = engine.update(comp.label, comp.keypoints, video_ts)
+                        for idx_c, comp in enumerate(competitors):
+                            opponent = (
+                                competitors[1 - idx_c] if len(competitors) == 2 else None
+                            )
+                            has_contact = (
+                                check_opponent_contact(comp, opponent, kp_conf=kp_conf)
+                                if allow_pose_emit
+                                else True
+                            )
+                            event_payload = engine.update(
+                                comp.label, comp.keypoints, video_ts, has_contact=has_contact
+                            )
                             if event_payload is not None:
                                 scoreboard.engine.record_pose_context(
                                     comp.label, str(event_payload["tecnica"]), video_ts
@@ -1765,6 +2160,8 @@ def analyze_video_once(
         notify_worker_status(endpoint, "ERROR", msg[:180], video_id=vid, revision=revision)
         return {"status": "error", "message": msg, "videoId": vid, "eventsSent": events_sent}
     finally:
+        if reader is not None:
+            reader.stop()
         if cap is not None:
             cap.release()
 
