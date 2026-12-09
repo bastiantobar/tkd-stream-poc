@@ -47,6 +47,11 @@ try:
 except ImportError:
     action_net = None
 
+try:
+    import digit_ocr
+except ImportError:
+    digit_ocr = None
+
 # Índices COCO Pose (17 keypoints)
 KP_LEFT_SHOULDER = 5
 KP_RIGHT_SHOULDER = 6
@@ -755,6 +760,166 @@ def _find_color_digit_boxes(
     return boxes
 
 
+def _extract_scoreboard_fg_mask(hsv_img: np.ndarray) -> np.ndarray:
+    """Extrae dígitos en primer plano: blanco (WT/Daedo) o amarillo brillante (líder en Daedo Chile)."""
+    white = (hsv_img[:, :, 1] <= 105) & (hsv_img[:, :, 2] >= 155)
+    yellow = (
+        (hsv_img[:, :, 0] >= 16)
+        & (hsv_img[:, :, 0] <= 44)
+        & (hsv_img[:, :, 1] >= 95)
+        & (hsv_img[:, :, 2] >= 165)
+    )
+    return (white | yellow).astype(np.uint8) * 255
+
+
+def _locate_daedo_large_panels(
+    frame: np.ndarray,
+) -> Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]]:
+    """
+    Detecta marcadores grandes estilo Daedo / FECHITA (Taekwondo chileno OBS):
+    panel rojo y panel azul grandes (~8%-30% altura) lado a lado con reloj central,
+    y recorta automáticamente la zona interior del puntaje gigante (sin 'CHI', 'HITS' ni 'GAM-JEOM').
+    """
+    h_img, w_img = frame.shape[:2]
+    bands = [
+        (0, int(h_img * 0.36), 0, w_img),
+        (int(h_img * 0.64), h_img, 0, w_img),
+    ]
+    kernel = np.ones((5, 5), np.uint8)
+
+    for y1, y2, x1, x2 in bands:
+        region = frame[y1:y2, x1:x2]
+        if region.size == 0:
+            continue
+        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+        mask_blue = cv2.inRange(hsv, np.array([92, 95, 70]), np.array([135, 255, 255]))
+        mask_red1 = cv2.inRange(hsv, np.array([0, 95, 70]), np.array([14, 255, 255]))
+        mask_red2 = cv2.inRange(hsv, np.array([164, 95, 70]), np.array([179, 255, 255]))
+        mask_red = cv2.bitwise_or(mask_red1, mask_red2)
+
+        def _find_large(mask: np.ndarray) -> List[Tuple[int, int, int, int, float]]:
+            clean = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+            cnts, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            out: List[Tuple[int, int, int, int, float]] = []
+            for cnt in cnts:
+                cx, cy, cw, ch = cv2.boundingRect(cnt)
+                if not (int(w_img * 0.05) <= cw <= int(w_img * 0.22)):
+                    continue
+                if not (int(h_img * 0.075) <= ch <= int(h_img * 0.30)):
+                    continue
+                asp = cw / float(max(1, ch))
+                if not (0.55 <= asp <= 1.75):
+                    continue
+                fill = cv2.contourArea(cnt) / float(max(1, cw * ch))
+                if fill < 0.45:
+                    continue
+                # Verificar presencia de dígito blanco o amarillo en el centro del panel
+                ix1, ix2 = cx + int(cw * 0.14), cx + int(cw * 0.86)
+                iy1, iy2 = cy + int(ch * 0.14), cy + int(ch * 0.78)
+                inner = hsv[iy1:iy2, ix1:ix2]
+                if inner.size == 0:
+                    continue
+                fg = _extract_scoreboard_fg_mask(inner)
+                fg_ratio = float(np.count_nonzero(fg)) / float(max(1, fg.size))
+                if not (0.03 <= fg_ratio <= 0.65):
+                    continue
+                out.append((cx + x1, cy + y1, cw, ch, fill))
+            return out
+
+        blues = _find_large(mask_blue)
+        reds = _find_large(mask_red)
+        reg_h, reg_w = hsv.shape[:2]
+
+        def _daedo_digit_sub(px: int, py: int, pw: int, ph: int, is_right_panel: bool) -> Tuple[int, int, int, int]:
+            # En Daedo la barra de nombre cubre la mitad del reloj central; recortar el lado del reloj
+            # para aislar únicamente el dígito principal gigante (sin reloj, 'CHI', 'HITS' ni 'GAM-JEOM').
+            x_start = 0.28 if is_right_panel else 0.20
+            x_width = 0.50
+            return (
+                px + int(pw * x_start),
+                py + int(ph * 0.22),
+                max(18, int(pw * x_width)),
+                max(18, int(ph * 0.48)),
+            )
+
+        best = None
+        best_sc = -1.0
+        for bx, by, bw, bh, bf in blues:
+            bcx, bcy = bx + bw * 0.5, by + bh * 0.5
+            for rx, ry, rw, rh, rf in reds:
+                rcx, rcy = rx + rw * 0.5, ry + rh * 0.5
+                area_ratio = (bw * bh) / float(max(1, rw * rh))
+                if not (0.55 <= area_ratio <= 1.85):
+                    continue
+                if abs(bcy - rcy) > 0.05 * h_img:
+                    continue
+                dx = abs(bcx - rcx)
+                if not (0.85 * bw <= dx <= 4.5 * bw):
+                    continue
+                sc = (bf + rf) * (bw * bh + rw * rh)
+                if sc > best_sc:
+                    best_sc = sc
+                    blue_is_right = bcx > rcx
+                    best = (
+                        _daedo_digit_sub(bx, by, bw, bh, blue_is_right),
+                        _daedo_digit_sub(rx, ry, rw, rh, not blue_is_right),
+                    )
+
+        # Respaldo espejo horizontal para Daedo (si las sillas rojas o el tatami azul fusionan un panel)
+        if best is None:
+            def _check_daedo_mirror(
+                mx: int, my: int, mw: int, mh: int, color_mask: np.ndarray, is_right: bool
+            ) -> Optional[float]:
+                if mx < 0 or my < 0 or (mx + mw) > reg_w or (my + mh) > reg_h:
+                    return None
+                sx, sy, sw, sh = _daedo_digit_sub(mx, my, mw, mh, is_right)
+                c_fill = float(np.count_nonzero(color_mask[sy : sy + sh, sx : sx + sw])) / float(max(1, sw * sh))
+                if c_fill < 0.45:
+                    return None
+                inner = hsv[sy : sy + sh, sx : sx + sw]
+                if inner.size == 0:
+                    return None
+                fg = _extract_scoreboard_fg_mask(inner)
+                fg_ratio = float(np.count_nonzero(fg)) / float(max(1, fg.size))
+                if not (0.04 <= fg_ratio <= 0.65):
+                    return None
+                return c_fill
+
+            for bx, by, bw, bh, bf in blues:
+                lx, ly = bx - x1, by - y1
+                for gap_mult in (0.0, 0.06, 0.45, 0.55):
+                    gap = int(bw * gap_mult)
+                    for cand_rx, blue_is_right in ((lx - gap - bw, True), (lx + bw + gap, False)):
+                        rf = _check_daedo_mirror(cand_rx, ly, bw, bh, mask_red, not blue_is_right)
+                        if rf is not None:
+                            sc = (bf + rf) * (2 * bw * bh) * (1.15 if gap_mult <= 0.08 else 1.0)
+                            if sc > best_sc:
+                                best_sc = sc
+                                best = (
+                                    _daedo_digit_sub(bx, by, bw, bh, blue_is_right),
+                                    _daedo_digit_sub(x1 + cand_rx, by, bw, bh, not blue_is_right),
+                                )
+
+            for rx, ry, rw, rh, rf in reds:
+                lx, ly = rx - x1, ry - y1
+                for gap_mult in (0.0, 0.06, 0.45, 0.55):
+                    gap = int(rw * gap_mult)
+                    for cand_bx, blue_is_right in ((lx + rw + gap, True), (lx - gap - rw, False)):
+                        bf = _check_daedo_mirror(cand_bx, ly, rw, rh, mask_blue, blue_is_right)
+                        if bf is not None:
+                            sc = (bf + rf) * (2 * rw * rh) * (1.15 if gap_mult <= 0.08 else 1.0)
+                            if sc > best_sc:
+                                best_sc = sc
+                                best = (
+                                    _daedo_digit_sub(x1 + cand_bx, ry, rw, rh, blue_is_right),
+                                    _daedo_digit_sub(rx, ry, rw, rh, not blue_is_right),
+                                )
+
+        if best is not None:
+            return best
+    return None
+
+
 def locate_scoreboard_boxes(
     frame: np.ndarray,
     profile: str = "AUTO",
@@ -899,6 +1064,11 @@ def locate_scoreboard_boxes(
         if best_pair is not None:
             return best_pair
 
+    if prof in ("AUTO", "HORIZONTAL_CHILE"):
+        daedo_pair = _locate_daedo_large_panels(frame)
+        if daedo_pair is not None:
+            return daedo_pair
+
     return None
 
 
@@ -996,10 +1166,16 @@ def _prepare_white_digit_image(white_mask: np.ndarray, scale: float) -> np.ndarr
 
 def read_score_digit(roi_bgr: np.ndarray, expected_val: Optional[int] = None) -> Optional[int]:
     """
-    Lee el número entero (0..60) de una casilla de marcador (texto blanco sobre fondo azul/rojo)
-    con ruta rápida a escala 3.0x y votación multi-escala (2.5x / 3.0x / 3.5x) cuando cambia el puntaje.
+    Lee el número entero (0..60) de una casilla de marcador (texto blanco o amarillo sobre azul/rojo)
+    priorizando tesserocr C++ en memoria (Modal/Linux) con respaldo a ScoreDigitCNN en PyTorch
+    (<0.4 ms en Windows sin Tesseract) y pytesseract.
     """
-    if (tesserocr is None and pytesseract is None) or roi_bgr is None or roi_bgr.size == 0:
+    has_digit_cnn = digit_ocr is not None and digit_ocr.get_digit_reader() is not None
+    if (
+        (tesserocr is None and pytesseract is None and not has_digit_cnn)
+        or roi_bgr is None
+        or roi_bgr.size == 0
+    ):
         return None
 
     h, w = roi_bgr.shape[:2]
@@ -1014,9 +1190,14 @@ def read_score_digit(roi_bgr: np.ndarray, expected_val: Optional[int] = None) ->
         return None
 
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    white_mask = ((hsv[:, :, 1] <= 105) & (hsv[:, :, 2] >= 155)).astype(np.uint8) * 255
+    white_mask = _extract_scoreboard_fg_mask(hsv)
     if int(np.count_nonzero(white_mask)) < 8:
         return None
+
+    # Si no hay tesserocr ni pytesseract (ej. Windows sin Tesseract), usar ScoreDigitCNN directamente (<0.4 ms)
+    if tesserocr is None and pytesseract is None and has_digit_cnn:
+        reader = digit_ocr.get_digit_reader()
+        return reader.read_mask(white_mask) if reader is not None else None
 
     def _read_at(scale: float) -> Optional[int]:
         padded = _prepare_white_digit_image(white_mask, scale)
@@ -1041,7 +1222,13 @@ def read_score_digit(roi_bgr: np.ndarray, expected_val: Optional[int] = None) ->
         return v0
     if v1 is not None and v2 == v1:
         return v1
-    return v0 if v0 is not None else (v2 if v2 is not None else v1)
+    chosen = v0 if v0 is not None else (v2 if v2 is not None else v1)
+    if chosen is not None:
+        return chosen
+    if has_digit_cnn:
+        reader = digit_ocr.get_digit_reader()
+        return reader.read_mask(white_mask) if reader is not None else None
+    return None
 
 
 def read_gamjeom_counts(frame: np.ndarray) -> Tuple[Optional[int], Optional[int]]:
@@ -1302,7 +1489,8 @@ class BroadcastScoreboardTracker:
     def available(self) -> bool:
         if self.profile == "POSE_ONLY":
             return False
-        return tesserocr is not None or pytesseract is not None
+        has_cnn = digit_ocr is not None and digit_ocr.get_digit_reader() is not None
+        return tesserocr is not None or pytesseract is not None or has_cnn
 
     def reset(self) -> None:
         self.engine.reset()
@@ -2482,12 +2670,18 @@ def main() -> int:
     )
     model = YOLO(args.model)
     crop_model = YOLO(args.crop_model) if args.crop_model else model
+    action_clf = action_net.ActionNetInference() if action_net is not None else None
     engine = TechniqueDetectorEngine(
         cooldown_sec=args.cooldown,
         kp_conf=args.kp_conf,
         min_head_frames=effective_head_frames,
         min_body_frames=effective_body_frames,
     )
+    scoreboard = BroadcastScoreboardTracker(stable_frames=3, profile="AUTO")
+    frame_buffer: Deque[Tuple[float, np.ndarray]] = deque(maxlen=55)
+    last_ocr_video_ts = -999.0
+    combat_frames_without_scoreboard = 0
+    local_events_sent = 0
 
     watcher: Optional[SessionWatcher] = None
     applied_revision = 0
@@ -2522,6 +2716,14 @@ def main() -> int:
                 cookies_path=args.cookies_file,
                 cookies_browser=args.cookies_browser,
             )
+            if cap is not None:
+                notify_worker_status(
+                    args.endpoint,
+                    "ANALYZING",
+                    f"Worker local analizando {current_vid} desde t={start_sec:.0f}s",
+                    video_id=current_vid,
+                    revision=applied_revision,
+                )
         except Exception as exc:
             print(f"[ERROR] No se pudo abrir --url inicial: {exc}", file=sys.stderr)
             if not follow_remote:
@@ -2548,7 +2750,11 @@ def main() -> int:
                     rev = int(remote.get("revision") or 0)
                     if rev > applied_revision:
                         new_url = str(remote.get("url") or "").strip()
+                        if new_url.startswith("modal-vol://"):
+                            applied_revision = rev
+                            continue
                         new_vid = str(remote.get("videoId") or "").strip() or extract_video_id(new_url)
+                        new_profile = str(remote.get("scoreboardProfile") or "AUTO").strip().upper()
                         raw_start = remote.get("startSeconds")
                         new_start = (
                             float(raw_start)
@@ -2571,16 +2777,27 @@ def main() -> int:
                             )
                             ok_seek = cap.set(cv2.CAP_PROP_POS_MSEC, new_start * 1000.0)
                             engine.reset()
+                            scoreboard = BroadcastScoreboardTracker(stable_frames=3, profile=new_profile)
+                            frame_buffer.clear()
+                            last_ocr_video_ts = -999.0
+                            combat_frames_without_scoreboard = 0
                             start_sec = new_start
                             frame_idx = 0
                             processed_idx = 0
                             start_wall = time.monotonic()
+                            notify_worker_status(
+                                args.endpoint,
+                                "ANALYZING",
+                                f"Worker local analizando {new_vid} desde t={new_start:.0f}s",
+                                video_id=new_vid,
+                                revision=rev,
+                            )
                             if not ok_seek:
                                 same_video = False
 
                         if not same_video and new_url:
                             print(
-                                f"[SYNC] Cambiando video -> {new_vid} en t={new_start:.2f}s (rev={rev})",
+                                f"[SYNC] Cambiando video -> {new_vid} en t={new_start:.2f}s (rev={rev}, profile={new_profile})",
                                 flush=True,
                             )
                             if cap is not None:
@@ -2597,12 +2814,24 @@ def main() -> int:
                                 current_vid = new_vid
                                 start_sec = new_start
                                 engine.reset()
+                                scoreboard = BroadcastScoreboardTracker(stable_frames=3, profile=new_profile)
+                                frame_buffer.clear()
+                                last_ocr_video_ts = -999.0
+                                combat_frames_without_scoreboard = 0
+                                local_events_sent = 0
                                 frame_idx = 0
                                 processed_idx = 0
                                 start_wall = time.monotonic()
                                 live_clock_start = start_wall
                                 last_log_wall = start_wall
                                 if cap is not None:
+                                    notify_worker_status(
+                                        args.endpoint,
+                                        "ANALYZING",
+                                        f"Worker local analizando {current_vid} desde t={start_sec:.0f}s",
+                                        video_id=current_vid,
+                                        revision=rev,
+                                    )
                                     print(
                                         f"[INFO] Procesando {current_vid} (FPS={fps:.1f}, inicio={start_sec:.2f}s, skip={args.skip}). "
                                         f"Enviando eventos a {args.endpoint}",
@@ -2673,37 +2902,94 @@ def main() -> int:
                 else:
                     video_ts = start_sec + (frame_idx / fps)
 
-            results = model.predict(frame, conf=args.conf, device=device, verbose=False)
+            frame_buffer.append((video_ts, frame))
             competitors: List[CompetitorCandidate] = []
 
-            if results and len(results) > 0:
-                res = results[0]
-                if res.boxes is not None and res.keypoints is not None and len(res.boxes) > 0:
-                    boxes_xyxy = res.boxes.xyxy.cpu().numpy()
-                    keypoints_data = res.keypoints.data.cpu().numpy()
-                    competitors = select_and_classify_competitors(
-                        frame, boxes_xyxy, keypoints_data, kp_conf=args.kp_conf
+            # 1) Lectura del marcador oficial (WT o Daedo Chile) cada 0.18s + buffer retroactivo 2.65s
+            if scoreboard.available and (video_ts - last_ocr_video_ts) >= 0.18:
+                last_ocr_video_ts = video_ts
+                score_events = scoreboard.process_frame(frame, video_ts)
+                if score_events:
+                    retro_window = [
+                        (ts_f, fr_f)
+                        for ts_f, fr_f in frame_buffer
+                        if (video_ts - 2.65) <= ts_f <= (video_ts - 0.10)
+                    ]
+                    refine_score_events_with_retro_window(
+                        model=model,
+                        window_frames=retro_window,
+                        score_events=score_events,
+                        confirmed_score=scoreboard.engine.confirmed_score,
+                        action_clf=action_clf,
+                        device=device,
+                        conf=args.conf,
+                        kp_conf=args.kp_conf,
+                        pose_imgsz=480,
+                        save_clips_dir=None,
+                        video_id=current_vid,
                     )
-                    if not args.no_zoom:
-                        refine_wide_angle_keypoints(
-                            crop_model, frame, competitors, conf=args.conf, device=device
+                for ev in score_events:
+                    if args.offset != 0.0:
+                        ev["timestampVideo"] = round(
+                            max(0.0, float(ev["timestampVideo"]) + args.offset), 2
                         )
+                    send_event_async(args.endpoint, ev, video_id=current_vid)
+                    local_events_sent += 1
 
-                    for comp in competitors:
-                        event_payload = engine.update(comp.label, comp.keypoints, video_ts)
-                        if event_payload is not None:
-                            if args.offset != 0.0:
-                                event_payload["timestampVideo"] = round(
-                                    max(0.0, float(event_payload["timestampVideo"]) + args.offset), 2
-                                )
-                            send_event_async(args.endpoint, event_payload, video_id=current_vid)
+            # 2) Pose-only fallback si el video no tiene marcador (o --show activo para ver esqueletos)
+            pose_fallback_active = (not scoreboard.available) or (
+                not scoreboard.ever_locked and combat_frames_without_scoreboard >= 100
+            )
+            run_pose = pose_fallback_active or args.show or (not scoreboard.ever_locked and processed_idx % 6 == 0)
+
+            if run_pose:
+                results = model.predict(frame, conf=args.conf, imgsz=480, device=device, verbose=False)
+                if results and len(results) > 0:
+                    res = results[0]
+                    if res.boxes is not None and res.keypoints is not None and len(res.boxes) > 0:
+                        boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+                        keypoints_data = res.keypoints.data.cpu().numpy()
+                        competitors = select_and_classify_competitors(
+                            frame, boxes_xyxy, keypoints_data, kp_conf=args.kp_conf
+                        )
+                        if not scoreboard.ever_locked and len(competitors) >= 2:
+                            has_blue = any(c.blue_ratio >= 0.12 for c in competitors)
+                            has_red = any(c.red_ratio >= 0.12 for c in competitors)
+                            if has_blue and has_red:
+                                combat_frames_without_scoreboard += 1
+                        if not args.no_zoom and pose_fallback_active:
+                            refine_wide_angle_keypoints(
+                                crop_model, frame, competitors, conf=args.conf, device=device
+                            )
+
+                        for idx_c, comp in enumerate(competitors):
+                            opp = competitors[1 - idx_c] if len(competitors) == 2 else None
+                            has_contact = (
+                                check_opponent_contact(comp, opp, kp_conf=args.kp_conf)
+                                if pose_fallback_active
+                                else True
+                            )
+                            event_payload = engine.update(
+                                comp.label, comp.keypoints, video_ts, has_contact=has_contact
+                            )
+                            if event_payload is not None and pose_fallback_active:
+                                if args.offset != 0.0:
+                                    event_payload["timestampVideo"] = round(
+                                        max(0.0, float(event_payload["timestampVideo"]) + args.offset), 2
+                                    )
+                                send_event_async(args.endpoint, event_payload, video_id=current_vid)
+                                local_events_sent += 1
 
             now_wall = time.monotonic()
             if (now_wall - last_log_wall) >= 5.0:
-                labels = ",".join(c.label for c in competitors) or "ninguno"
                 eff_fps = processed_idx / max(0.1, now_wall - start_wall)
+                mode_tag = (
+                    f"score={scoreboard.engine.confirmed_score}"
+                    if scoreboard.ever_locked
+                    else "mode=buscando-marcador"
+                )
                 print(
-                    f"[HEARTBEAT] vid={current_vid} | t={video_ts:.1f}s | {eff_fps:.1f} fps | competidores=[{labels}]",
+                    f"[HEARTBEAT] vid={current_vid} | t={video_ts:.1f}s | {eff_fps:.1f} fps | eventos={local_events_sent} | {mode_tag}",
                     flush=True,
                 )
                 last_log_wall = now_wall

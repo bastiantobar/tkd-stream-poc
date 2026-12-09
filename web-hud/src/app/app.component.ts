@@ -65,7 +65,7 @@ export class AppComponent implements OnInit, OnDestroy {
   @ViewChild('mp4FileInput')
   mp4FileInputRef?: ElementRef<HTMLInputElement>;
 
-  videoInput = 'https://www.youtube.com/watch?v=BrAVR_Zo3sQ&t=7508s';
+  videoInput = 'https://www.youtube.com/watch?v=BrAVR_Zo3sQ&t=891s';
   readonly isDashboardPage = signal<boolean>(
     typeof window !== 'undefined' &&
       (window.location.hash === '#dashboard' || window.location.search.includes('view=dashboard'))

@@ -85,8 +85,16 @@ worker_image = (
         remote_path="/root/train_action_net.py",
     )
     .add_local_file(
+        local_path=Path(__file__).parent / "digit_ocr.py",
+        remote_path="/root/digit_ocr.py",
+    )
+    .add_local_file(
         local_path=Path(__file__).parent / "models" / "tkd_action_net.pt",
         remote_path="/root/models/tkd_action_net.pt",
+    )
+    .add_local_file(
+        local_path=Path(__file__).parent / "models" / "digit_cnn.pt",
+        remote_path="/root/models/digit_cnn.pt",
     )
 )
 

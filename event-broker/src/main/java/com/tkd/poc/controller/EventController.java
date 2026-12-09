@@ -210,6 +210,9 @@ public class EventController {
         );
         broadcastEvent("sesion", saved, false);
 
+        boolean isYouTubeUrl = saved.url().toLowerCase().contains("youtube.com")
+                || saved.url().toLowerCase().contains("youtu.be");
+
         if (coveredByCache) {
             updateWorkerStatus(new WorkerStatus(
                     "CACHED",
@@ -219,6 +222,13 @@ public class EventController {
             ));
         } else if (alreadyAnalyzingRange) {
             log.info("[TKD SESSION] Tramo ya cubierto por análisis en curso (rev={}); sin relanzar Modal.", rev);
+        } else if (isYouTubeUrl) {
+            updateWorkerStatus(new WorkerStatus(
+                    "LOCAL",
+                    "YouTube listo · Abre iniciar_youtube_worker.bat en tu PC para analizar sin bloqueos",
+                    videoId,
+                    rev
+            ));
         } else if (!workerWebhookUrl.isEmpty()) {
             if (!videoId.isEmpty()) {
                 analysisWindows.put(videoId, new AnalysisWindow(startSec, rev, nowMs, false));
