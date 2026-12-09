@@ -11,7 +11,19 @@ import {
   signal,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { Subscription } from 'rxjs';
+import {
+  Subject,
+  catchError,
+  debounceTime,
+  distinctUntilChanged,
+  filter,
+  forkJoin,
+  interval,
+  merge,
+  of,
+  switchMap,
+  takeUntil,
+} from 'rxjs';
 import {
   CloudVideoItem,
   EventoHistorial,
@@ -23,6 +35,13 @@ import {
   EventStreamService,
   SseConnectionState,
 } from './services/event-stream.service';
+
+interface SessionSyncRequest {
+  videoId: string;
+  startSeconds: number;
+  workerUrl: string;
+  force?: boolean;
+}
 
 @Component({
   selector: 'app-root',
@@ -83,58 +102,123 @@ export class AppComponent implements OnInit, OnDestroy {
 
   private ytPlayer: YtPlayerInstance | null = null;
   private ytApiPromise: Promise<void> | null = null;
-  private syncIntervalId: ReturnType<typeof setInterval> | null = null;
+  private uploadAbortController: AbortController | null = null;
   private fadeTimerId: ReturnType<typeof setTimeout> | null = null;
   private hideTimerId: ReturnType<typeof setTimeout> | null = null;
-  private seekSyncTimerId: ReturnType<typeof setTimeout> | null = null;
   private pendingMp4StartSeconds = 0;
   private lastObservedTime = 0;
   private ignoreSeekUntil = 0;
-  private subscriptions = new Subscription();
   private historySeq = 1;
 
+  // Streams reactivos RxJS para limpieza determinista y cancelación automática de peticiones obsoletas
+  private readonly destroy$ = new Subject<void>();
+  private readonly immediateSync$ = new Subject<SessionSyncRequest>();
+  private readonly seekSync$ = new Subject<SessionSyncRequest>();
+
   ngOnInit(): void {
-    this.subscriptions.add(
-      this.eventStream.status$.subscribe((status) => this.sseStatus.set(status))
-    );
+    this.eventStream.status$
+      .pipe(takeUntil(this.destroy$))
+      .subscribe((status) => this.sseStatus.set(status));
 
-    this.subscriptions.add(
-      this.eventStream.eventos$.subscribe((evento) => this.handleIncomingEvent(evento))
-    );
+    this.eventStream.eventos$
+      .pipe(takeUntil(this.destroy$))
+      .subscribe((evento) => this.handleIncomingEvent(evento));
 
-    this.subscriptions.add(
-      this.eventStream.workerStatus$.subscribe((ws) => this.workerStatus.set(ws))
-    );
+    this.eventStream.workerStatus$
+      .pipe(takeUntil(this.destroy$))
+      .subscribe((ws) => this.workerStatus.set(ws));
+
+    // Pipeline reactivo unificado de sesión + caché VOD:
+    // switchMap cancela automáticamente cualquier petición HTTP obsoleta si el usuario mueve la barra rápido.
+    merge(
+      this.immediateSync$,
+      this.seekSync$.pipe(debounceTime(500))
+    )
+      .pipe(
+        distinctUntilChanged(
+          (prev, curr) =>
+            !curr.force &&
+            prev.videoId === curr.videoId &&
+            prev.workerUrl === curr.workerUrl &&
+            Math.abs(prev.startSeconds - curr.startSeconds) < 1.0
+        ),
+        switchMap((req) =>
+          forkJoin({
+            session: this.eventStream
+              .syncSession(req.workerUrl, req.videoId, req.startSeconds)
+              .pipe(
+                catchError((err) => {
+                  console.warn('[HUD] No se pudo sincronizar sesión con event-broker:', err);
+                  return of(null);
+                })
+              ),
+            cached: this.eventStream
+              .getCachedEvents(req.videoId)
+              .pipe(catchError(() => of([] as EventoTecnica[]))),
+          }).pipe(
+            switchMap(({ cached }) => of({ videoId: req.videoId, startSeconds: req.startSeconds, cached }))
+          )
+        ),
+        takeUntil(this.destroy$)
+      )
+      .subscribe(({ videoId, startSeconds, cached }) => {
+        this.mergeCachedEventsIntoQueue(videoId, startSeconds, cached);
+      });
+
+    // Al reconectar SSE tras un microcorte de red, re-hidratar caché VOD automáticamente
+    this.eventStream.reconnected$
+      .pipe(
+        filter(() => !!this.currentVideoId()),
+        switchMap(() => {
+          const videoId = this.currentVideoId()!;
+          const nowSec = this.safeGetPlayerTime();
+          return this.eventStream.getCachedEvents(videoId).pipe(
+            catchError(() => of([] as EventoTecnica[])),
+            switchMap((cached) => of({ videoId, startSeconds: nowSec, cached }))
+          );
+        }),
+        takeUntil(this.destroy$)
+      )
+      .subscribe(({ videoId, startSeconds, cached }) => {
+        this.mergeCachedEventsIntoQueue(videoId, startSeconds, cached);
+      });
+
+    // Bucle reactivo de sincronización VOD cada 100 ms
+    interval(100)
+      .pipe(takeUntil(this.destroy$))
+      .subscribe(() => this.tickSyncLoop());
 
     this.eventStream.connect();
-    this.startSyncLoop();
     this.refreshCloudVideos();
   }
 
   ngOnDestroy(): void {
-    this.subscriptions.unsubscribe();
+    this.uploadAbortController?.abort();
+    this.destroy$.next();
+    this.destroy$.complete();
     this.eventStream.disconnect();
-    if (this.syncIntervalId !== null) {
-      clearInterval(this.syncIntervalId);
-    }
-    if (this.seekSyncTimerId !== null) {
-      clearTimeout(this.seekSyncTimerId);
-    }
     this.clearHudTimers();
     this.ytPlayer?.destroy();
   }
 
   refreshCloudVideos(): void {
-    this.eventStream.listCloudVideos().subscribe({
-      next: (videos) => this.cloudVideos.set(videos || []),
-      error: () => {
-        // Silencioso si el almacenamiento cloud aún está en arranque en frío
-      },
-    });
+    this.eventStream
+      .listCloudVideos()
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: (videos) => this.cloudVideos.set(videos || []),
+        error: () => {
+          // Silencioso si el almacenamiento cloud aún está en arranque en frío
+        },
+      });
   }
 
   triggerMp4UploadPicker(): void {
     this.mp4FileInputRef?.nativeElement.click();
+  }
+
+  cancelUpload(): void {
+    this.uploadAbortController?.abort();
   }
 
   async onMp4FileSelected(event: Event): Promise<void> {
@@ -144,6 +228,10 @@ export class AppComponent implements OnInit, OnDestroy {
     if (!file) {
       return;
     }
+
+    this.uploadAbortController?.abort();
+    const controller = new AbortController();
+    this.uploadAbortController = controller;
 
     this.inputError.set(null);
     this.uploadingVideo.set(true);
@@ -162,11 +250,13 @@ export class AppComponent implements OnInit, OnDestroy {
               `Subiendo ${file.name}: ${this.formatFileSize(uploadedBytes)} / ${this.formatFileSize(totalBytes)}`
             );
           });
-        }
+        },
+        controller.signal
       );
 
       this.ngZone.run(() => {
         this.uploadingVideo.set(false);
+        this.uploadAbortController = null;
         this.uploadProgress.set(100);
         this.uploadMessage.set(`Listo en nube: ${uploaded.filename}`);
         this.cloudVideos.update((list) => [
@@ -178,8 +268,12 @@ export class AppComponent implements OnInit, OnDestroy {
     } catch (err) {
       this.ngZone.run(() => {
         this.uploadingVideo.set(false);
+        this.uploadAbortController = null;
         this.uploadProgress.set(0);
         this.uploadMessage.set(null);
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
         const detail = err instanceof Error ? err.message : 'Error subiendo el archivo .mp4.';
         this.inputError.set(`No se pudo subir el video: ${detail}`);
       });
@@ -193,14 +287,17 @@ export class AppComponent implements OnInit, OnDestroy {
 
   removeCloudVideo(video: CloudVideoItem, event: Event): void {
     event.stopPropagation();
-    this.eventStream.deleteCloudVideo(video.videoId).subscribe({
-      next: () => {
-        this.cloudVideos.update((list) => list.filter((v) => v.videoId !== video.videoId));
-      },
-      error: () => {
-        this.inputError.set('No se pudo eliminar el video en la nube.');
-      },
-    });
+    this.eventStream
+      .deleteCloudVideo(video.videoId)
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: () => {
+          this.cloudVideos.update((list) => list.filter((v) => v.videoId !== video.videoId));
+        },
+        error: () => {
+          this.inputError.set('No se pudo eliminar el video en la nube.');
+        },
+      });
   }
 
   onMp4LoadedMetadata(): void {
@@ -271,7 +368,7 @@ export class AppComponent implements OnInit, OnDestroy {
     this.activeWorkerUrl.set(canonicalUrl);
     this.lastObservedTime = startSeconds;
     this.ignoreSeekUntil = Date.now() + 2500;
-    this.notifyWorkerSession(videoId, startSeconds, canonicalUrl);
+    this.emitSessionSync(videoId, startSeconds, canonicalUrl, true);
 
     this.loadYouTubeIframeApi()
       .then(() => {
@@ -335,11 +432,14 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   simulateEvent(): void {
-    this.eventStream.triggerTestEvent(0).subscribe({
-      error: (err) => {
-        console.error('[HUD] Error llamando a /api/eventos/test:', err);
-      },
-    });
+    this.eventStream
+      .triggerTestEvent(0)
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        error: (err) => {
+          console.error('[HUD] Error llamando a /api/eventos/test:', err);
+        },
+      });
   }
 
   clearHistory(): void {
@@ -359,10 +459,15 @@ export class AppComponent implements OnInit, OnDestroy {
     this.activeHudEvent.set(null);
     this.hudFadingOut.set(false);
 
-    this.eventStream.clearCachedEvents(videoId).subscribe({
-      next: () => this.notifyWorkerSession(videoId, startSec, this.activeWorkerUrl() || undefined),
-      error: () => this.notifyWorkerSession(videoId, startSec, this.activeWorkerUrl() || undefined),
-    });
+    this.eventStream
+      .clearCachedEvents(videoId)
+      .pipe(
+        catchError(() => of({ cleared: false, videoId })),
+        takeUntil(this.destroy$)
+      )
+      .subscribe(() => {
+        this.emitSessionSync(videoId, startSec, this.activeWorkerUrl() || undefined, true);
+      });
   }
 
   formatSeconds(seconds: number | null | undefined): string {
@@ -416,7 +521,7 @@ export class AppComponent implements OnInit, OnDestroy {
 
     this.lastObservedTime = startSeconds;
     this.ignoreSeekUntil = Date.now() + 2500;
-    this.notifyWorkerSession(videoId, startSeconds, workerUrl);
+    this.emitSessionSync(videoId, startSeconds, workerUrl, true);
 
     setTimeout(() => {
       const videoEl = this.mp4PlayerRef?.nativeElement;
@@ -454,8 +559,6 @@ export class AppComponent implements OnInit, OnDestroy {
 
     const nowTime = this.safeGetPlayerTime();
     if (nowTime >= evento.timestampVideo) {
-      // Si el evento llegó con <= 4.5s de retraso (mientras el worker alcanzaba al video),
-      // mostrarlo al instante; descartar eventos antiguos muy anteriores al cursor actual.
       if (nowTime - evento.timestampVideo <= 4.5) {
         this.displayEvent(evento, 'SYNC VOD');
       }
@@ -479,56 +582,58 @@ export class AppComponent implements OnInit, OnDestroy {
     this.pendingQueue.set(updated);
   }
 
-  private startSyncLoop(): void {
-    this.syncIntervalId = setInterval(() => {
-      if (!this.playerReady()) {
-        return;
-      }
-      if (this.playerMode() === 'youtube' && !this.ytPlayer) {
-        return;
-      }
-      if (this.playerMode() === 'mp4' && !this.mp4StreamUrl()) {
-        return;
-      }
+  private tickSyncLoop(): void {
+    if (!this.playerReady()) {
+      return;
+    }
+    if (this.playerMode() === 'youtube' && !this.ytPlayer) {
+      return;
+    }
+    if (this.playerMode() === 'mp4' && !this.mp4StreamUrl()) {
+      return;
+    }
 
-      const t = this.safeGetPlayerTime();
-      this.currentTime.set(t);
+    const t = this.safeGetPlayerTime();
+    this.currentTime.set(t);
 
-      // Detectar salto manual (adelantar o atrasar la barra > 2.5s)
-      const videoId = this.currentVideoId();
-      if (
-        videoId &&
-        Date.now() > this.ignoreSeekUntil &&
-        Math.abs(t - this.lastObservedTime) > 2.5
-      ) {
-        this.pendingQueue.set([]);
-        this.scheduleSeekSessionSync(videoId, t);
+    // Detectar salto manual (> 2.5s) y delegar debounce + cancelación al pipeline RxJS
+    const videoId = this.currentVideoId();
+    if (
+      videoId &&
+      Date.now() > this.ignoreSeekUntil &&
+      Math.abs(t - this.lastObservedTime) > 2.5
+    ) {
+      this.pendingQueue.set([]);
+      const workerUrl =
+        this.playerMode() === 'youtube'
+          ? `https://www.youtube.com/watch?v=${videoId}&t=${Math.floor(Math.max(0, t))}s`
+          : this.activeWorkerUrl() || undefined;
+      this.emitSessionSync(videoId, t, workerUrl, false);
+    }
+    this.lastObservedTime = t;
+
+    const queue = this.pendingQueue();
+    if (queue.length === 0) {
+      return;
+    }
+
+    const due: EventoTecnica[] = [];
+    const remaining: EventoTecnica[] = [];
+
+    for (const ev of queue) {
+      if (t >= ev.timestampVideo) {
+        due.push(ev);
+      } else {
+        remaining.push(ev);
       }
-      this.lastObservedTime = t;
+    }
 
-      const queue = this.pendingQueue();
-      if (queue.length === 0) {
-        return;
+    if (due.length > 0) {
+      this.pendingQueue.set(remaining);
+      for (const ev of due) {
+        this.displayEvent(ev, 'SYNC VOD');
       }
-
-      const due: EventoTecnica[] = [];
-      const remaining: EventoTecnica[] = [];
-
-      for (const ev of queue) {
-        if (t >= ev.timestampVideo) {
-          due.push(ev);
-        } else {
-          remaining.push(ev);
-        }
-      }
-
-      if (due.length > 0) {
-        this.pendingQueue.set(remaining);
-        for (const ev of due) {
-          this.displayEvent(ev, 'SYNC VOD');
-        }
-      }
-    }, 100);
+    }
   }
 
   private displayEvent(evento: EventoTecnica, origen: 'LIVE/TEST' | 'SYNC VOD'): void {
@@ -561,67 +666,60 @@ export class AppComponent implements OnInit, OnDestroy {
     }, 5000);
   }
 
-  private notifyWorkerSession(
+  private emitSessionSync(
     videoId: string,
     startSeconds: number,
-    explicitWorkerUrl?: string
+    explicitWorkerUrl: string | undefined,
+    immediate: boolean
   ): void {
     const cleanStart = Math.max(0, Math.round(startSeconds * 100) / 100);
     const wholeSec = Math.floor(cleanStart);
-    const targetUrl =
+    const workerUrl =
       explicitWorkerUrl ||
       this.activeWorkerUrl() ||
       (wholeSec > 0
         ? `https://www.youtube.com/watch?v=${videoId}&t=${wholeSec}s`
         : `https://www.youtube.com/watch?v=${videoId}`);
 
-    this.eventStream.syncSession(targetUrl, videoId, cleanStart).subscribe({
-      error: (err) => {
-        console.warn('[HUD] No se pudo sincronizar sesión con event-broker:', err);
-      },
-    });
-
-    this.eventStream.getCachedEvents(videoId).subscribe({
-      next: (cached) => {
-        if (!cached || cached.length === 0 || this.currentVideoId() !== videoId) {
-          return;
-        }
-        const upcoming = cached.filter((e) => (e.timestampVideo ?? 0) >= cleanStart);
-        if (upcoming.length > 0) {
-          const merged = [...this.pendingQueue()];
-          for (const ev of upcoming) {
-            const exists = merged.some(
-              (m) =>
-                m.competidor === ev.competidor &&
-                m.tecnica === ev.tecnica &&
-                Math.abs((m.timestampVideo ?? 0) - (ev.timestampVideo ?? 0)) < 0.75
-            );
-            if (!exists) {
-              merged.push(ev);
-            }
-          }
-          merged.sort((a, b) => a.timestampVideo - b.timestampVideo);
-          this.pendingQueue.set(merged);
-        }
-      },
-      error: () => {
-        // Silencioso si aún no hay caché disponible
-      },
-    });
+    const req: SessionSyncRequest = {
+      videoId,
+      startSeconds: cleanStart,
+      workerUrl,
+      force: immediate,
+    };
+    if (immediate) {
+      this.immediateSync$.next(req);
+    } else {
+      this.seekSync$.next(req);
+    }
   }
 
-  private scheduleSeekSessionSync(videoId: string, targetSeconds: number): void {
-    if (this.seekSyncTimerId !== null) {
-      clearTimeout(this.seekSyncTimerId);
+  private mergeCachedEventsIntoQueue(
+    videoId: string,
+    startSeconds: number,
+    cached: EventoTecnica[]
+  ): void {
+    if (!cached || cached.length === 0 || this.currentVideoId() !== videoId) {
+      return;
     }
-    this.seekSyncTimerId = setTimeout(() => {
-      this.seekSyncTimerId = null;
-      const workerUrl =
-        this.playerMode() === 'youtube'
-          ? `https://www.youtube.com/watch?v=${videoId}&t=${Math.floor(Math.max(0, targetSeconds))}s`
-          : this.activeWorkerUrl() || undefined;
-      this.notifyWorkerSession(videoId, targetSeconds, workerUrl);
-    }, 600);
+    const upcoming = cached.filter((e) => (e.timestampVideo ?? 0) >= startSeconds);
+    if (upcoming.length === 0) {
+      return;
+    }
+    const merged = [...this.pendingQueue()];
+    for (const ev of upcoming) {
+      const exists = merged.some(
+        (m) =>
+          m.competidor === ev.competidor &&
+          m.tecnica === ev.tecnica &&
+          Math.abs((m.timestampVideo ?? 0) - (ev.timestampVideo ?? 0)) < 0.75
+      );
+      if (!exists) {
+        merged.push(ev);
+      }
+    }
+    merged.sort((a, b) => a.timestampVideo - b.timestampVideo);
+    this.pendingQueue.set(merged);
   }
 
   private clearHudTimers(): void {
@@ -661,7 +759,6 @@ export class AppComponent implements OnInit, OnDestroy {
         url.searchParams.get('t') ?? url.searchParams.get('start')
       );
 
-      // URL de nuestra propia API de videos en Modal Volume (/videos/<id>)
       const modalMatch = /^\/videos\/([a-zA-Z0-9._-]+)$/.exec(url.pathname);
       if (modalMatch && url.hostname.includes('modal.run')) {
         const vid = modalMatch[1].replace(/\.(mp4|webm|mov|m4v)$/i, '');
@@ -673,7 +770,6 @@ export class AppComponent implements OnInit, OnDestroy {
         };
       }
 
-      // Enlace directo a archivo .mp4 / .webm / .mov / .m4v
       if (/\.(mp4|webm|mov|m4v)$/i.test(url.pathname)) {
         const lastSegment = url.pathname.split('/').filter(Boolean).pop() || 'combate';
         const cleanId =

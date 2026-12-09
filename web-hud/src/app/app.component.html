@@ -123,9 +123,19 @@
           }
         </div>
         @if (uploadingVideo()) {
-          <span class="upload-progress-text">
-            {{ uploadMessage() }} · <strong>{{ uploadProgress() }}%</strong>
-          </span>
+          <div class="upload-header-right">
+            <span class="upload-progress-text">
+              {{ uploadMessage() }} · <strong>{{ uploadProgress() }}%</strong>
+            </span>
+            <button
+              type="button"
+              class="btn-ghost btn-ghost-danger"
+              (click)="cancelUpload()"
+              title="Cancelar subida en curso"
+            >
+              Cancelar
+            </button>
+          </div>
         }
       </div>
 

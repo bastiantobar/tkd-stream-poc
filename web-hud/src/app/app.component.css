@@ -375,6 +375,12 @@
   color: #bae6fd;
 }
 
+.upload-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .upload-progress-text {
   font-size: 12px;
   color: var(--text-secondary);

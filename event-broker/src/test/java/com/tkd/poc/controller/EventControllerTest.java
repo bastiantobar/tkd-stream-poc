@@ -2,24 +2,24 @@ package com.tkd.poc.controller;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.test.autoconfigure.web.reactive.WebFluxTest;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
-import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.test.web.reactive.server.FluxExchangeResult;
+import org.springframework.test.web.reactive.server.WebTestClient;
+import reactor.test.StepVerifier;
 
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import java.time.Duration;
 
-@WebMvcTest(EventController.class)
+@WebFluxTest(EventController.class)
 class EventControllerTest {
 
     @Autowired
-    private MockMvc mockMvc;
+    private WebTestClient webTestClient;
 
     @Test
-    void postEventoRetornaContratoExacto() throws Exception {
+    void postEventoRetornaContratoExacto() {
         String payload = """
                 {
                   "timestampVideo": 14.52,
@@ -30,35 +30,45 @@ class EventControllerTest {
                 }
                 """;
 
-        mockMvc.perform(post("/api/eventos")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(payload))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.timestampVideo").value(14.52))
-                .andExpect(jsonPath("$.competidor").value("CHUNG"))
-                .andExpect(jsonPath("$.tecnica").value("Patada a la cabeza"))
-                .andExpect(jsonPath("$.puntos").value(3));
+        webTestClient.post()
+                .uri("/api/eventos")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(payload)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.timestampVideo").isEqualTo(14.52)
+                .jsonPath("$.competidor").isEqualTo("CHUNG")
+                .jsonPath("$.tecnica").isEqualTo("Patada a la cabeza")
+                .jsonPath("$.puntos").isEqualTo(3);
     }
 
     @Test
-    void postEventoTestDisparaEventoSimulado() throws Exception {
-        mockMvc.perform(post("/api/eventos/test"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.competidor").exists())
-                .andExpect(jsonPath("$.tecnica").exists())
-                .andExpect(jsonPath("$.puntos").exists())
-                .andExpect(jsonPath("$.explicacion").exists());
+    void postEventoTestDisparaEventoSimulado() {
+        webTestClient.post()
+                .uri("/api/eventos/test")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.competidor").exists()
+                .jsonPath("$.tecnica").exists()
+                .jsonPath("$.puntos").exists()
+                .jsonPath("$.explicacion").exists();
     }
 
     @Test
-    void getHealthRetornaUp() throws Exception {
-        mockMvc.perform(get("/api/eventos/health"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("UP"));
+    void getHealthRetornaUpYWebFlux() {
+        webTestClient.get()
+                .uri("/api/eventos/health")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.status").isEqualTo("UP")
+                .jsonPath("$.engine").isEqualTo("webflux-netty");
     }
 
     @Test
-    void postYGetSesionActualizaRevision() throws Exception {
+    void postYGetSesionActualizaRevision() {
         String payload = """
                 {
                   "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
@@ -67,22 +77,28 @@ class EventControllerTest {
                 }
                 """;
 
-        mockMvc.perform(post("/api/eventos/sesion")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(payload))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.videoId").value("dQw4w9WgXcQ"))
-                .andExpect(jsonPath("$.startSeconds").value(42.0))
-                .andExpect(jsonPath("$.revision").isNumber());
+        webTestClient.post()
+                .uri("/api/eventos/sesion")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(payload)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.videoId").isEqualTo("dQw4w9WgXcQ")
+                .jsonPath("$.startSeconds").isEqualTo(42.0)
+                .jsonPath("$.revision").isNumber();
 
-        mockMvc.perform(get("/api/eventos/sesion"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.videoId").value("dQw4w9WgXcQ"))
-                .andExpect(jsonPath("$.startSeconds").value(42.0));
+        webTestClient.get()
+                .uri("/api/eventos/sesion")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.videoId").isEqualTo("dQw4w9WgXcQ")
+                .jsonPath("$.startSeconds").isEqualTo(42.0);
     }
 
     @Test
-    void cachePorVideoYEstadoWorkerFuncionan() throws Exception {
+    void cachePorVideoLimpiezaYEstadoWorkerFuncionan() {
         String eventPayload = """
                 {
                   "timestampVideo": 21.5,
@@ -93,47 +109,64 @@ class EventControllerTest {
                 }
                 """;
 
-        mockMvc.perform(post("/api/eventos?videoId=TestVideo01")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(eventPayload))
-                .andExpect(status().isOk());
+        webTestClient.post()
+                .uri("/api/eventos?videoId=TestVideo01")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(eventPayload)
+                .exchange()
+                .expectStatus().isOk();
 
-        mockMvc.perform(get("/api/eventos/cache/TestVideo01"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$[0].competidor").value("HONG"))
-                .andExpect(jsonPath("$[0].timestampVideo").value(21.5));
+        webTestClient.get()
+                .uri("/api/eventos/cache/TestVideo01")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$[0].competidor").isEqualTo("HONG")
+                .jsonPath("$[0].timestampVideo").isEqualTo(21.5);
+
+        webTestClient.delete()
+                .uri("/api/eventos/cache/TestVideo01")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.cleared").isEqualTo(true);
+
+        webTestClient.get()
+                .uri("/api/eventos/cache/TestVideo01")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.length()").isEqualTo(0);
 
         String statusPayload = """
                 {
                   "status": "ANALYZING",
-                  "message": "GPU analizando TestVideo01",
+                  "message": "CPU nube analizando TestVideo01",
                   "videoId": "TestVideo01",
                   "revision": 2
                 }
                 """;
 
-        mockMvc.perform(post("/api/eventos/worker/status")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(statusPayload))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("ANALYZING"));
+        webTestClient.post()
+                .uri("/api/eventos/worker/status")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(statusPayload)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.status").isEqualTo("ANALYZING");
 
-        mockMvc.perform(get("/api/eventos/worker/status"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("ANALYZING"))
-                .andExpect(jsonPath("$.videoId").value("TestVideo01"));
+        webTestClient.get()
+                .uri("/api/eventos/worker/status")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.status").isEqualTo("ANALYZING")
+                .jsonPath("$.videoId").isEqualTo("TestVideo01");
     }
 
     @Test
-    void getStreamIniciaAsyncSse() throws Exception {
-        mockMvc.perform(get("/api/eventos/stream")
-                        .accept(MediaType.TEXT_EVENT_STREAM))
-                .andExpect(request().asyncStarted())
-                .andExpect(status().isOk());
-    }
-
-    @Test
-    void seekDentroDeCacheNoReiniciaRevision() throws Exception {
+    void seekDentroDeCacheNoReiniciaRevision() {
         String eventPayload = """
                 {
                   "timestampVideo": 95.0,
@@ -143,10 +176,12 @@ class EventControllerTest {
                   "explicacion": "Impacto válido al casco (+3 pts)."
                 }
                 """;
-        mockMvc.perform(post("/api/eventos?videoId=CachedFight1")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(eventPayload))
-                .andExpect(status().isOk());
+        webTestClient.post()
+                .uri("/api/eventos?videoId=CachedFight1")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(eventPayload)
+                .exchange()
+                .expectStatus().isOk();
 
         String seekPayload = """
                 {
@@ -155,14 +190,44 @@ class EventControllerTest {
                   "startSeconds": 60.0
                 }
                 """;
-        mockMvc.perform(post("/api/eventos/sesion")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(seekPayload))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.videoId").value("CachedFight1"));
+        webTestClient.post()
+                .uri("/api/eventos/sesion")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(seekPayload)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.videoId").isEqualTo("CachedFight1");
 
-        mockMvc.perform(get("/api/eventos/worker/status"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("CACHED"));
+        webTestClient.get()
+                .uri("/api/eventos/worker/status")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.status").isEqualTo("CACHED");
+    }
+
+    @Test
+    void getStreamEmiteConnectedWorkerStatusYReplayConLastEventId() {
+        // 1) Emitir un evento antes de conectar con Last-Event-ID=0 para validar replay reactivo
+        webTestClient.post()
+                .uri("/api/eventos/test?timestampVideo=12.5")
+                .exchange()
+                .expectStatus().isOk();
+
+        FluxExchangeResult<ServerSentEvent<String>> result = webTestClient.get()
+                .uri("/api/eventos/stream")
+                .header("Last-Event-ID", "0")
+                .accept(MediaType.TEXT_EVENT_STREAM)
+                .exchange()
+                .expectStatus().isOk()
+                .returnResult(new ParameterizedTypeReference<>() {});
+
+        StepVerifier.create(result.getResponseBody())
+                .expectNextMatches(sse -> "connected".equals(sse.event()))
+                .expectNextMatches(sse -> "worker_status".equals(sse.event()))
+                .expectNextMatches(sse -> "tecnica".equals(sse.event()) && sse.id() != null)
+                .thenCancel()
+                .verify(Duration.ofSeconds(5));
     }
 }

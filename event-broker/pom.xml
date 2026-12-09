@@ -15,7 +15,7 @@
     <artifactId>event-broker</artifactId>
     <version>0.0.1-SNAPSHOT</version>
     <name>event-broker</name>
-    <description>Broker SSE en tiempo real para eventos de Taekwondo WT (tkd-stream-poc)</description>
+    <description>Broker SSE reactivo (Spring WebFlux / Netty) para eventos de Taekwondo WT (tkd-stream-poc)</description>
 
     <properties>
         <java.version>17</java.version>
@@ -24,12 +24,18 @@
     <dependencies>
         <dependency>
             <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-web</artifactId>
+            <artifactId>spring-boot-starter-webflux</artifactId>
         </dependency>
 
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>io.projectreactor</groupId>
+            <artifactId>reactor-test</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

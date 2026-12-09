@@ -22,32 +22,48 @@ export class EventStreamService {
   private readonly videoApiBaseUrl = environment.videoApiUrl.replace(/\/+$/, '');
   private eventSource: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private hadConnectedOnce = false;
+  private disconnectedSinceLastOpen = false;
 
   private readonly eventosSubject = new Subject<EventoTecnica>();
   private readonly statusSubject = new BehaviorSubject<SseConnectionState>('connecting');
   private readonly workerStatusSubject = new BehaviorSubject<WorkerStatus | null>(null);
+  private readonly reconnectedSubject = new Subject<void>();
 
   readonly eventos$: Observable<EventoTecnica> = this.eventosSubject.asObservable();
   readonly status$: Observable<SseConnectionState> = this.statusSubject.asObservable();
   readonly workerStatus$: Observable<WorkerStatus | null> = this.workerStatusSubject.asObservable();
+  readonly reconnected$: Observable<void> = this.reconnectedSubject.asObservable();
 
   connect(): void {
-    this.disconnect();
+    this.clearReconnectTimer();
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
     this.statusSubject.next('connecting');
 
     const source = new EventSource(`${this.brokerBaseUrl}/stream`);
     this.eventSource = source;
 
+    const markConnected = () => {
+      const wasReconnect = this.hadConnectedOnce && this.disconnectedSinceLastOpen;
+      this.hadConnectedOnce = true;
+      this.disconnectedSinceLastOpen = false;
+      this.reconnectAttempts = 0;
+      this.statusSubject.next('connected');
+      if (wasReconnect) {
+        this.reconnectedSubject.next();
+      }
+    };
+
     source.onopen = () => {
-      this.ngZone.run(() => {
-        this.statusSubject.next('connected');
-      });
+      this.ngZone.run(markConnected);
     };
 
     source.addEventListener('connected', () => {
-      this.ngZone.run(() => {
-        this.statusSubject.next('connected');
-      });
+      this.ngZone.run(markConnected);
     });
 
     source.addEventListener('tecnica', (event: MessageEvent<string>) => {
@@ -74,19 +90,17 @@ export class EventStreamService {
 
     source.onerror = () => {
       this.ngZone.run(() => {
+        this.disconnectedSinceLastOpen = true;
         this.statusSubject.next('error');
         if (source.readyState === EventSource.CLOSED) {
-          this.scheduleReconnect();
+          this.scheduleReconnectWithBackoff();
         }
       });
     };
   }
 
   disconnect(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.clearReconnectTimer();
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
@@ -135,13 +149,15 @@ export class EventStreamService {
 
   async uploadCloudVideoChunked(
     file: File,
-    onProgress: (percent: number, uploadedBytes: number, totalBytes: number) => void
+    onProgress: (percent: number, uploadedBytes: number, totalBytes: number) => void,
+    signal?: AbortSignal
   ): Promise<CloudVideoItem> {
-    const chunkSize = 4 * 1024 * 1024; // 4 MB por petición (evita timeouts del proxy cloud)
+    const chunkSize = 4 * 1024 * 1024; // 4 MB por bloque (evita timeouts del proxy cloud)
     const initResp = await fetch(`${this.videoApiBaseUrl}/videos/upload/init`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filename: file.name, totalSize: file.size }),
+      signal,
     });
     if (!initResp.ok) {
       const errBody = await initResp.json().catch(() => null);
@@ -151,6 +167,9 @@ export class EventStreamService {
 
     let offset = 0;
     while (offset < file.size) {
+      if (signal?.aborted) {
+        throw new DOMException('Subida cancelada por el usuario', 'AbortError');
+      }
       const end = Math.min(offset + chunkSize, file.size);
       const blob = file.slice(offset, end);
 
@@ -158,6 +177,9 @@ export class EventStreamService {
       let chunkOk = false;
       let lastErr = '';
       while (attempt < 3 && !chunkOk) {
+        if (signal?.aborted) {
+          throw new DOMException('Subida cancelada por el usuario', 'AbortError');
+        }
         attempt++;
         try {
           const res = await fetch(
@@ -166,6 +188,7 @@ export class EventStreamService {
               method: 'POST',
               headers: { 'Content-Type': 'application/octet-stream' },
               body: blob,
+              signal,
             }
           );
           if (res.ok) {
@@ -175,6 +198,9 @@ export class EventStreamService {
             lastErr = errBody?.detail || `HTTP ${res.status}`;
           }
         } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            throw err;
+          }
           lastErr = err instanceof Error ? err.message : 'Error de red';
         }
         if (!chunkOk && attempt < 3) {
@@ -183,7 +209,9 @@ export class EventStreamService {
       }
 
       if (!chunkOk) {
-        throw new Error(`Fallo subiendo bloque en ${Math.round((offset / file.size) * 100)}%: ${lastErr}`);
+        throw new Error(
+          `Fallo subiendo bloque en ${Math.round((offset / file.size) * 100)}%: ${lastErr}`
+        );
       }
 
       offset = end;
@@ -193,7 +221,7 @@ export class EventStreamService {
 
     const doneResp = await fetch(
       `${this.videoApiBaseUrl}/videos/upload/complete/${encodeURIComponent(uploadId)}`,
-      { method: 'POST' }
+      { method: 'POST', signal }
     );
     if (!doneResp.ok) {
       const errBody = await doneResp.json().catch(() => null);
@@ -209,13 +237,23 @@ export class EventStreamService {
     );
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnectWithBackoff(): void {
     if (this.reconnectTimer !== null) {
       return;
     }
+    // Backoff exponencial: 1.5s -> 3s -> 6s -> 12s -> 25s máx
+    const delayMs = Math.min(25000, 1500 * Math.pow(2, this.reconnectAttempts));
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 5);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
-    }, 3000);
+    }, delayMs);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
   }
 }

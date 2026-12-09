@@ -1,37 +1,36 @@
 package com.tkd.poc.controller;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tkd.poc.model.EventoTecnica;
 import com.tkd.poc.model.SesionVideo;
 import com.tkd.poc.model.WorkerStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
-import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -44,12 +43,21 @@ public class EventController {
     private static final Logger log = LoggerFactory.getLogger(EventController.class);
     private static final int MAX_CACHED_EVENTS_PER_VIDEO = 500;
     private static final int MAX_CACHED_VIDEOS = 25;
+    private static final int MAX_REPLAY_EVENTS = 200;
     private static final long ACTIVE_ANALYSIS_TTL_MS = 240_000L;
     private static final double ANALYSIS_WINDOW_SECONDS = 890.0;
 
     private record AnalysisWindow(double startSeconds, long revision, long updatedAtMs, boolean done) {}
 
-    private final List<SseEmitter> emitters = new CopyOnWriteArrayList<>();
+    private record StoredSseEvent(long id, ServerSentEvent<Object> sse) {}
+
+    // Multicast reactivo no bloqueante: clientes lentos nunca frenan al worker ni al resto de clientes
+    private final Sinks.Many<ServerSentEvent<Object>> eventSink =
+            Sinks.many().multicast().directBestEffort();
+    private final ConcurrentLinkedDeque<StoredSseEvent> replayBuffer = new ConcurrentLinkedDeque<>();
+    private final AtomicLong eventIdSeq = new AtomicLong(0);
+    private final AtomicInteger activeSseClients = new AtomicInteger(0);
+
     private final AtomicInteger testCounter = new AtomicInteger(0);
     private final AtomicReference<SesionVideo> currentSession = new AtomicReference<>();
     private final AtomicLong sessionRevision = new AtomicLong(0);
@@ -59,40 +67,39 @@ public class EventController {
     private final Map<String, CopyOnWriteArrayList<EventoTecnica>> vodCache = new ConcurrentHashMap<>();
     private final Map<String, AnalysisWindow> analysisWindows = new ConcurrentHashMap<>();
 
-    private final ObjectMapper objectMapper;
-    private final HttpClient httpClient;
+    private final WebClient webClient;
     private final String workerWebhookUrl;
     private final String workerWebhookSecret;
     private final String brokerPublicUrl;
 
     public EventController(
-            ObjectMapper objectMapper,
+            ObjectProvider<WebClient.Builder> webClientBuilderProvider,
             @Value("${app.worker.webhook-url:}") String workerWebhookUrl,
             @Value("${app.worker.webhook-secret:}") String workerWebhookSecret,
             @Value("${app.broker.public-url:https://tkd-event-broker.onrender.com}") String brokerPublicUrl
     ) {
-        this.objectMapper = objectMapper;
+        this.webClient = webClientBuilderProvider.getIfAvailable(WebClient::builder).build();
         this.workerWebhookUrl = workerWebhookUrl != null ? workerWebhookUrl.trim() : "";
         this.workerWebhookSecret = workerWebhookSecret != null ? workerWebhookSecret.trim() : "";
         this.brokerPublicUrl = brokerPublicUrl != null ? brokerPublicUrl.trim().replaceAll("/+$", "") : "";
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
     }
 
     @GetMapping("/health")
-    public ResponseEntity<Map<String, String>> health() {
-        return ResponseEntity.ok(Map.of(
+    public Mono<ResponseEntity<Map<String, String>>> health() {
+        return Mono.just(ResponseEntity.ok(Map.of(
                 "status", "UP",
-                "cloudWorkerConfigured", String.valueOf(!workerWebhookUrl.isEmpty())
-        ));
+                "engine", "webflux-netty",
+                "cloudWorkerConfigured", String.valueOf(!workerWebhookUrl.isEmpty()),
+                "activeSseClients", String.valueOf(activeSseClients.get())
+        )));
     }
 
     @PostMapping("/sesion")
-    public ResponseEntity<SesionVideo> actualizarSesion(@RequestBody SesionVideo request) {
+    public Mono<ResponseEntity<SesionVideo>> actualizarSesion(@RequestBody SesionVideo request) {
         if (request == null || request.url() == null || request.url().isBlank()) {
-            return ResponseEntity.badRequest().build();
+            return Mono.just(ResponseEntity.badRequest().build());
         }
+
         double startSec = request.startSeconds() != null && request.startSeconds() >= 0
                 ? request.startSeconds()
                 : 0.0;
@@ -144,7 +151,7 @@ public class EventController {
         currentSession.set(saved);
         log.info("[TKD SESSION] rev={} | videoId={} | t={}s | cached={} | active={} | url={}",
                 saved.revision(), saved.videoId(), saved.startSeconds(), coveredByCache, alreadyAnalyzingRange, saved.url());
-        broadcastEvent("sesion", saved);
+        broadcastEvent("sesion", saved, false);
 
         if (coveredByCache) {
             updateWorkerStatus(new WorkerStatus(
@@ -165,7 +172,7 @@ public class EventController {
                     videoId,
                     rev
             ));
-            triggerCloudWorkerAsync(saved);
+            triggerCloudWorkerReactive(saved);
         } else {
             updateWorkerStatus(new WorkerStatus(
                     "LOCAL",
@@ -175,49 +182,49 @@ public class EventController {
             ));
         }
 
-        return ResponseEntity.ok(saved);
+        return Mono.just(ResponseEntity.ok(saved));
     }
 
     @GetMapping("/sesion")
-    public ResponseEntity<SesionVideo> obtenerSesion() {
+    public Mono<ResponseEntity<SesionVideo>> obtenerSesion() {
         SesionVideo session = currentSession.get();
         if (session == null) {
-            return ResponseEntity.noContent().build();
+            return Mono.just(ResponseEntity.noContent().build());
         }
-        return ResponseEntity.ok(session);
+        return Mono.just(ResponseEntity.ok(session));
     }
 
     @GetMapping("/cache/{videoId}")
-    public ResponseEntity<List<EventoTecnica>> obtenerCacheVideo(@PathVariable("videoId") String videoId) {
+    public Mono<ResponseEntity<List<EventoTecnica>>> obtenerCacheVideo(@PathVariable("videoId") String videoId) {
         if (videoId == null || videoId.isBlank()) {
-            return ResponseEntity.ok(List.of());
+            return Mono.just(ResponseEntity.ok(List.of()));
         }
         List<EventoTecnica> events = vodCache.get(videoId.trim());
         if (events == null || events.isEmpty()) {
-            return ResponseEntity.ok(List.of());
+            return Mono.just(ResponseEntity.ok(List.of()));
         }
         List<EventoTecnica> sorted = events.stream()
                 .sorted(Comparator.comparingDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0))
                 .toList();
-        return ResponseEntity.ok(sorted);
+        return Mono.just(ResponseEntity.ok(sorted));
     }
 
     @DeleteMapping("/cache/{videoId}")
-    public ResponseEntity<Map<String, Object>> limpiarCacheVideo(@PathVariable("videoId") String videoId) {
+    public Mono<ResponseEntity<Map<String, Object>>> limpiarCacheVideo(@PathVariable("videoId") String videoId) {
         if (videoId == null || videoId.isBlank()) {
-            return ResponseEntity.badRequest().build();
+            return Mono.just(ResponseEntity.badRequest().build());
         }
         String key = videoId.trim();
         vodCache.remove(key);
         analysisWindows.remove(key);
         log.info("[TKD CACHE] Caché eliminada para videoId={}", key);
-        return ResponseEntity.ok(Map.of("cleared", true, "videoId", key));
+        return Mono.just(ResponseEntity.ok(Map.of("cleared", true, "videoId", key)));
     }
 
     @PostMapping("/worker/status")
-    public ResponseEntity<WorkerStatus> actualizarEstadoWorker(@RequestBody WorkerStatus status) {
+    public Mono<ResponseEntity<WorkerStatus>> actualizarEstadoWorker(@RequestBody WorkerStatus status) {
         if (status == null || status.status() == null || status.status().isBlank()) {
-            return ResponseEntity.badRequest().build();
+            return Mono.just(ResponseEntity.badRequest().build());
         }
         WorkerStatus saved = new WorkerStatus(
                 status.status().trim(),
@@ -234,48 +241,49 @@ public class EventController {
             }
         }
         updateWorkerStatus(saved);
-        return ResponseEntity.ok(saved);
+        return Mono.just(ResponseEntity.ok(saved));
     }
 
     @GetMapping("/worker/status")
-    public ResponseEntity<WorkerStatus> obtenerEstadoWorker() {
-        return ResponseEntity.ok(currentWorkerStatus.get());
+    public Mono<ResponseEntity<WorkerStatus>> obtenerEstadoWorker() {
+        return Mono.just(ResponseEntity.ok(currentWorkerStatus.get()));
     }
 
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter stream() {
-        SseEmitter emitter = new SseEmitter(0L);
-        emitters.add(emitter);
-        log.info("Nuevo cliente SSE conectado. Clientes activos: {}", emitters.size());
+    public Flux<ServerSentEvent<Object>> stream(
+            @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId
+    ) {
+        return Flux.defer(() -> {
+            int clients = activeSseClients.incrementAndGet();
+            log.info("Nuevo cliente SSE WebFlux conectado. Clientes activos: {}", clients);
 
-        Runnable cleanup = () -> {
-            emitters.remove(emitter);
-            log.info("Cliente SSE desconectado. Clientes activos: {}", emitters.size());
-        };
+            ServerSentEvent<Object> connectedEvent = ServerSentEvent.<Object>builder()
+                    .event("connected")
+                    .data(Map.of("status", "connected", "clientesActivos", clients))
+                    .build();
 
-        emitter.onCompletion(cleanup);
-        emitter.onTimeout(() -> {
-            emitter.complete();
-            cleanup.run();
+            ServerSentEvent<Object> initialStatus = ServerSentEvent.<Object>builder()
+                    .event("worker_status")
+                    .data(currentWorkerStatus.get())
+                    .build();
+
+            Flux<ServerSentEvent<Object>> missedEvents = replaySince(lastEventId);
+
+            Flux<ServerSentEvent<Object>> heartbeat = Flux.interval(Duration.ofSeconds(20))
+                    .map(tick -> ServerSentEvent.<Object>builder().comment("keep-alive").build());
+
+            Flux<ServerSentEvent<Object>> liveStream = Flux.merge(eventSink.asFlux(), heartbeat);
+
+            return Flux.concat(Flux.just(connectedEvent, initialStatus), missedEvents, liveStream)
+                    .doFinally(signal -> {
+                        int remaining = Math.max(0, activeSseClients.decrementAndGet());
+                        log.info("Cliente SSE WebFlux desconectado ({}). Clientes activos: {}", signal, remaining);
+                    });
         });
-        emitter.onError(ex -> cleanup.run());
-
-        try {
-            emitter.send(SseEmitter.event()
-                    .name("connected")
-                    .data(Map.of("status", "connected", "clientesActivos", emitters.size())));
-            emitter.send(SseEmitter.event()
-                    .name("worker_status")
-                    .data(currentWorkerStatus.get(), MediaType.APPLICATION_JSON));
-        } catch (IOException ex) {
-            emitters.remove(emitter);
-        }
-
-        return emitter;
     }
 
     @PostMapping
-    public ResponseEntity<EventoTecnica> recibirEvento(
+    public Mono<ResponseEntity<EventoTecnica>> recibirEvento(
             @RequestBody EventoTecnica evento,
             @RequestParam(name = "videoId", required = false) String videoId
     ) {
@@ -293,12 +301,12 @@ public class EventController {
             cacheEvent(targetVideoId, evento);
         }
 
-        broadcast(evento);
-        return ResponseEntity.ok(evento);
+        broadcastEvent("tecnica", evento, true);
+        return Mono.just(ResponseEntity.ok(evento));
     }
 
     @PostMapping("/test")
-    public ResponseEntity<EventoTecnica> dispararEventoSimulado(
+    public Mono<ResponseEntity<EventoTecnica>> dispararEventoSimulado(
             @RequestParam(name = "timestampVideo", required = false, defaultValue = "0.0") Double timestampVideo
     ) {
         int idx = testCounter.getAndIncrement() % 4;
@@ -336,26 +344,25 @@ public class EventController {
         log.info("[TKD TEST EVENT] Emitiendo evento simulado: {} | {} (+{} pts) | t={}s",
                 simulado.competidor(), simulado.tecnica(), simulado.puntos(), simulado.timestampVideo());
 
-        broadcast(simulado);
-        return ResponseEntity.ok(simulado);
+        broadcastEvent("tecnica", simulado, true);
+        return Mono.just(ResponseEntity.ok(simulado));
     }
 
-    @Scheduled(fixedRate = 20000)
-    public void sendKeepAlive() {
-        if (emitters.isEmpty()) {
-            return;
+    private Flux<ServerSentEvent<Object>> replaySince(String lastEventId) {
+        if (lastEventId == null || lastEventId.isBlank()) {
+            return Flux.empty();
         }
-        List<SseEmitter> deadEmitters = new java.util.ArrayList<>();
-        for (SseEmitter emitter : emitters) {
-            try {
-                emitter.send(SseEmitter.event().comment("keep-alive"));
-            } catch (IOException | IllegalStateException ex) {
-                deadEmitters.add(emitter);
-            }
+        long lastId;
+        try {
+            lastId = Long.parseLong(lastEventId.trim());
+        } catch (NumberFormatException ex) {
+            return Flux.empty();
         }
-        if (!deadEmitters.isEmpty()) {
-            emitters.removeAll(deadEmitters);
-        }
+        List<ServerSentEvent<Object>> missed = replayBuffer.stream()
+                .filter(entry -> entry.id() > lastId)
+                .map(StoredSseEvent::sse)
+                .toList();
+        return Flux.fromIterable(missed);
     }
 
     private void cacheEvent(String videoId, EventoTecnica evento) {
@@ -386,77 +393,76 @@ public class EventController {
         currentWorkerStatus.set(status);
         log.info("[TKD WORKER] {} | rev={} | vid={} | {}",
                 status.status(), status.revision(), status.videoId(), status.message());
-        broadcastEvent("worker_status", status);
+        broadcastEvent("worker_status", status, false);
     }
 
-    private void triggerCloudWorkerAsync(SesionVideo session) {
-        CompletableFuture.runAsync(() -> {
-            try {
-                Map<String, Object> body = new HashMap<>();
-                body.put("url", session.url());
-                body.put("videoId", session.videoId());
-                body.put("startSeconds", session.startSeconds());
-                body.put("revision", session.revision());
-                body.put("endpoint", brokerPublicUrl + "/api/eventos");
-                body.put("skip", 1);
-                body.put("offset", 0.0);
-                if (!workerWebhookSecret.isEmpty()) {
-                    body.put("secret", workerWebhookSecret);
-                }
+    private void triggerCloudWorkerReactive(SesionVideo session) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("url", session.url());
+        body.put("videoId", session.videoId());
+        body.put("startSeconds", session.startSeconds());
+        body.put("revision", session.revision());
+        body.put("endpoint", brokerPublicUrl + "/api/eventos");
+        body.put("skip", 1);
+        body.put("offset", 0.0);
+        if (!workerWebhookSecret.isEmpty()) {
+            body.put("secret", workerWebhookSecret);
+        }
 
-                String json = objectMapper.writeValueAsString(body);
-                HttpRequest req = HttpRequest.newBuilder()
-                        .uri(URI.create(workerWebhookUrl))
-                        .timeout(Duration.ofSeconds(30))
-                        .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(json))
-                        .build();
-
-                HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
-                log.info("[TKD MODAL WEBHOOK] status={} | body={}", resp.statusCode(), resp.body());
-                if (resp.statusCode() >= 400) {
-                    if (!session.videoId().isEmpty()) {
-                        analysisWindows.remove(session.videoId());
-                    }
-                    updateWorkerStatus(new WorkerStatus(
-                            "ERROR",
-                            "Modal devolvió HTTP " + resp.statusCode(),
-                            session.videoId(),
-                            session.revision()
-                    ));
-                }
-            } catch (Exception ex) {
-                log.error("[TKD MODAL WEBHOOK] Error invocando worker en Modal: {}", ex.getMessage());
-                if (!session.videoId().isEmpty()) {
-                    analysisWindows.remove(session.videoId());
-                }
-                updateWorkerStatus(new WorkerStatus(
-                        "ERROR",
-                        "Error contactando Modal: " + ex.getMessage(),
-                        session.videoId(),
-                        session.revision()
-                ));
-            }
-        });
+        webClient.post()
+                .uri(workerWebhookUrl)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(body)
+                .exchangeToMono(response -> response.bodyToMono(String.class)
+                        .defaultIfEmpty("")
+                        .map(respBody -> Map.entry(response.statusCode().value(), respBody)))
+                .timeout(Duration.ofSeconds(30))
+                .subscribe(
+                        result -> {
+                            int statusCode = result.getKey();
+                            log.info("[TKD MODAL WEBHOOK] status={} | body={}", statusCode, result.getValue());
+                            if (statusCode >= 400) {
+                                if (!session.videoId().isEmpty()) {
+                                    analysisWindows.remove(session.videoId());
+                                }
+                                updateWorkerStatus(new WorkerStatus(
+                                        "ERROR",
+                                        "Modal devolvió HTTP " + statusCode,
+                                        session.videoId(),
+                                        session.revision()
+                                ));
+                            }
+                        },
+                        ex -> {
+                            log.error("[TKD MODAL WEBHOOK] Error invocando worker en Modal: {}", ex.getMessage());
+                            if (!session.videoId().isEmpty()) {
+                                analysisWindows.remove(session.videoId());
+                            }
+                            updateWorkerStatus(new WorkerStatus(
+                                    "ERROR",
+                                    "Error contactando Modal: " + ex.getMessage(),
+                                    session.videoId(),
+                                    session.revision()
+                            ));
+                        }
+                );
     }
 
-    private void broadcast(EventoTecnica evento) {
-        broadcastEvent("tecnica", evento);
-    }
+    private void broadcastEvent(String eventName, Object payload, boolean recordReplay) {
+        long seqId = eventIdSeq.incrementAndGet();
+        ServerSentEvent<Object> sse = ServerSentEvent.<Object>builder()
+                .id(String.valueOf(seqId))
+                .event(eventName)
+                .data(payload)
+                .build();
 
-    private void broadcastEvent(String eventName, Object payload) {
-        List<SseEmitter> deadEmitters = new java.util.ArrayList<>();
-        for (SseEmitter emitter : emitters) {
-            try {
-                emitter.send(SseEmitter.event()
-                        .name(eventName)
-                        .data(payload, MediaType.APPLICATION_JSON));
-            } catch (IOException | IllegalStateException ex) {
-                deadEmitters.add(emitter);
+        if (recordReplay) {
+            replayBuffer.addLast(new StoredSseEvent(seqId, sse));
+            while (replayBuffer.size() > MAX_REPLAY_EVENTS) {
+                replayBuffer.pollFirst();
             }
         }
-        if (!deadEmitters.isEmpty()) {
-            emitters.removeAll(deadEmitters);
-        }
+
+        eventSink.tryEmitNext(sse);
     }
 }
