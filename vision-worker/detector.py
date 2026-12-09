@@ -42,6 +42,11 @@ except ImportError:
     tesserocr = None
     PilImage = None
 
+try:
+    import action_net
+except ImportError:
+    action_net = None
+
 # Índices COCO Pose (17 keypoints)
 KP_LEFT_SHOULDER = 5
 KP_RIGHT_SHOULDER = 6
@@ -1900,6 +1905,183 @@ class FrameReaderThread:
                 pass
 
 
+def _save_training_clip(
+    save_dir: str,
+    video_id: str,
+    competitor: str,
+    delta: int,
+    impact_ts: float,
+    auto_label: str,
+    kps_seq: np.ndarray,
+    timestamps: List[float],
+    frames: List[np.ndarray],
+    impact_idx: int,
+    has_spin: bool,
+    spin_score: float,
+) -> bool:
+    """Guarda un clip compacto (.npz ~12 KB + tira de 3 frames .jpg ~14 KB) para reentrenar TkdTemporalNet."""
+    try:
+        os.makedirs(save_dir, exist_ok=True)
+        # Evitar llenar disco/volumen: tope seguro de 400 clips automáticos
+        existing = [f for f in os.listdir(save_dir) if f.endswith(".npz")]
+        if len(existing) >= 400:
+            return False
+
+        safe_vid = re.sub(r"[^a-zA-Z0-9_-]", "", video_id or "vid")[:24]
+        clip_id = f"{safe_vid}_{int(impact_ts * 100):06d}_{competitor.lower()}_p{delta}"
+        npz_path = os.path.join(save_dir, f"{clip_id}.npz")
+        if os.path.exists(npz_path):
+            return False
+
+        np.savez_compressed(
+            npz_path,
+            keypoints=np.asarray(kps_seq, dtype=np.float32),
+            timestamps=np.asarray(timestamps, dtype=np.float32),
+            video_id=np.array(video_id),
+            competitor=np.array(competitor),
+            delta=np.int32(delta),
+            impact_ts=np.float32(impact_ts),
+            label=np.array(auto_label),
+            has_spin=np.bool_(has_spin),
+            spin_score=np.float32(spin_score),
+        )
+
+        # Miniatura horizontal de 3 frames (antes, impacto exacto, después) para etiquetado en 1 clic
+        if frames:
+            n_f = len(frames)
+            idxs = [max(0, impact_idx - 3), min(n_f - 1, impact_idx), min(n_f - 1, impact_idx + 3)]
+            thumbs = [cv2.resize(frames[i], (214, 120), interpolation=cv2.INTER_AREA) for i in idxs]
+            strip = np.hstack(thumbs)
+            cv2.imwrite(
+                os.path.join(save_dir, f"{clip_id}.jpg"),
+                strip,
+                [int(cv2.IMWRITE_JPEG_QUALITY), 78],
+            )
+        return True
+    except Exception:
+        return False
+
+
+def refine_score_events_with_retro_window(
+    model: YOLO,
+    window_frames: List[Tuple[float, np.ndarray]],
+    score_events: List[Dict[str, object]],
+    confirmed_score: Optional[Tuple[int, int]],
+    action_clf: Optional[object],
+    device: str,
+    conf: float,
+    kp_conf: float,
+    pose_imgsz: int,
+    save_clips_dir: Optional[str] = None,
+    video_id: str = "",
+) -> int:
+    """
+    Análisis retroactivo de alta frecuencia sobre los últimos ~2.6s previos a un punto oficial:
+    - Ejecuta YOLO-pose SOLO sobre la ventana del golpe (~18 frames), multiplicando el FPS global.
+    - Clava timestampVideo en el frame exacto del impacto real (elimina el lag del gráfico TV).
+    - Fusiona verificación cinemática estricta de giro + red neuronal TkdTemporalNet (<1 ms).
+    Retorna la cantidad de clips guardados para dataset.
+    """
+    if not score_events or not window_frames or action_net is None:
+        return 0
+
+    # Submuestrear suavemente si la ventana supera 20 frames (mantiene ~8-12 FPS efectivos en ~0.4s CPU)
+    max_samples = 20
+    if len(window_frames) > max_samples:
+        idxs = np.linspace(0, len(window_frames) - 1, max_samples, dtype=int)
+        sampled = [window_frames[int(i)] for i in idxs]
+    else:
+        sampled = list(window_frames)
+
+    used_ts: List[float] = []
+    used_frames: List[np.ndarray] = []
+    kps_by_label: Dict[str, List[np.ndarray]] = {"CHUNG": [], "HONG": []}
+
+    for f_ts, fr in sampled:
+        results = model.predict(fr, conf=conf, imgsz=pose_imgsz, device=device, verbose=False)
+        found_map: Dict[str, np.ndarray] = {}
+        if results and len(results) > 0:
+            res = results[0]
+            if res.boxes is not None and res.keypoints is not None and len(res.boxes) > 0:
+                boxes_xyxy = res.boxes.xyxy.cpu().numpy()
+                keypoints_data = res.keypoints.data.cpu().numpy()
+                competitors = select_and_classify_competitors(
+                    fr, boxes_xyxy, keypoints_data, kp_conf=kp_conf
+                )
+                for comp in competitors:
+                    if comp.label in ("CHUNG", "HONG") and comp.label not in found_map:
+                        found_map[comp.label] = comp.keypoints
+
+        used_ts.append(float(f_ts))
+        used_frames.append(fr)
+        zeros = np.zeros((17, 3), dtype=np.float32)
+        kps_by_label["CHUNG"].append(found_map.get("CHUNG", zeros))
+        kps_by_label["HONG"].append(found_map.get("HONG", zeros))
+
+    if not used_ts:
+        return 0
+
+    chung_seq = np.stack(kps_by_label["CHUNG"], axis=0)
+    hong_seq = np.stack(kps_by_label["HONG"], axis=0)
+    clips_saved = 0
+
+    for ev in score_events:
+        comp_label = str(ev.get("competidor") or "CHUNG")
+        delta = int(ev.get("puntos") or 0)
+        gamjeom_active = str(ev.get("tecnica") or "") == "Gam-jeom del rival"
+        if confirmed_score is not None:
+            new_total = int(confirmed_score[0] if comp_label == "CHUNG" else confirmed_score[1])
+        else:
+            new_total = delta
+
+        att_seq = chung_seq if comp_label == "CHUNG" else hong_seq
+        opp_seq = hong_seq if comp_label == "CHUNG" else chung_seq
+
+        kin = action_net.analyze_sequence_kinematics(att_seq, used_ts, opp_seq, kp_conf=kp_conf)
+        nn_pred = action_clf.predict(att_seq) if (action_clf is not None and getattr(action_clf, "available", False)) else None
+
+        tecnica, explicacion = action_net.resolve_technique_classification(
+            delta=delta,
+            new_total=new_total,
+            competitor=comp_label,
+            kinematics=kin,
+            neural_pred=nn_pred,
+            gamjeom_active=gamjeom_active,
+        )
+        ev["tecnica"] = tecnica
+        ev["explicacion"] = explicacion
+        # Alinear timestampVideo al impacto real detectado en la ventana retroactiva
+        if delta >= 2 and kin.valid_frames >= 3:
+            ev["timestampVideo"] = round(max(0.0, kin.impact_ts), 2)
+
+        if save_clips_dir and kin.valid_frames >= 4 and not gamjeom_active:
+            auto_label = (
+                "SPIN_HEAD" if tecnica == "Patada con giro a la cabeza"
+                else "SPIN_BODY" if tecnica == "Patada con giro al peto"
+                else "COMBO" if delta >= 4
+                else "DIRECT_HEAD" if delta == 3
+                else "DIRECT_BODY" if delta == 2
+                else "PUNCH"
+            )
+            if _save_training_clip(
+                save_dir=save_clips_dir,
+                video_id=video_id,
+                competitor=comp_label,
+                delta=delta,
+                impact_ts=float(ev["timestampVideo"]),
+                auto_label=auto_label,
+                kps_seq=att_seq,
+                timestamps=used_ts,
+                frames=used_frames,
+                impact_idx=kin.impact_frame_idx,
+                has_spin=kin.has_real_spin,
+                spin_score=kin.spin_score,
+            ):
+                clips_saved += 1
+
+    return clips_saved
+
+
 def analyze_video_once(
     url: str,
     endpoint: str,
@@ -1908,6 +2090,8 @@ def analyze_video_once(
     revision: int = 0,
     model_name: str = DEFAULT_MODEL,
     preloaded_model: Optional[YOLO] = None,
+    preloaded_action_net: Optional[object] = None,
+    save_clips_dir: Optional[str] = None,
     skip: int = 1,
     offset: float = 0.0,
     max_video_seconds: float = 900.0,
@@ -1921,8 +2105,9 @@ def analyze_video_once(
 ) -> Dict[str, object]:
     """
     Ejecuta un análisis autónomo de un combate (diseñado para Modal Serverless).
-    Usa decodificación en hilo productor paralelo (FrameReaderThread), modelo precargado
-    OpenVINO/PyTorch, OCR en memoria (tesserocr/pytesseract) y auto-cancelación por revisión.
+    Usa decodificación en hilo productor paralelo (FrameReaderThread), buffer retroactivo
+    de impacto de 2.8s (YOLO + TkdTemporalNet solo cuando hay punto oficial), OCR C++ en
+    memoria (tesserocr) y auto-cancelación por revisión.
     """
     vid = (video_id or "").strip() or extract_video_id(url)
     device = detect_compute_device()
@@ -1943,6 +2128,7 @@ def analyze_video_once(
     cap: Optional[cv2.VideoCapture] = None
     reader: Optional[FrameReaderThread] = None
     events_sent = 0
+    clips_saved_total = 0
     processed_idx = 0
     last_video_ts = start_sec
     start_wall = time.monotonic()
@@ -1952,6 +2138,11 @@ def analyze_video_once(
 
     try:
         model = preloaded_model if preloaded_model is not None else YOLO(model_name)
+        action_clf = (
+            preloaded_action_net
+            if preloaded_action_net is not None
+            else (action_net.ActionNetInference() if action_net is not None else None)
+        )
         engine = TechniqueDetectorEngine(
             cooldown_sec=DEFAULT_COOLDOWN_SEC,
             kp_conf=kp_conf,
@@ -1959,6 +2150,7 @@ def analyze_video_once(
             min_body_frames=effective_body,
         )
         scoreboard = BroadcastScoreboardTracker(stable_frames=3)
+        frame_buffer: Deque[Tuple[float, np.ndarray]] = deque(maxlen=55)
         last_ocr_video_ts = -999.0
         combat_frames_without_scoreboard = 0
 
@@ -2048,6 +2240,7 @@ def analyze_video_once(
             frame, video_ts = item
             processed_idx += 1
             last_video_ts = video_ts
+            frame_buffer.append((video_ts, frame))
 
             if not is_live and (video_ts - start_sec) >= max_video_seconds:
                 print(
@@ -2056,10 +2249,31 @@ def analyze_video_once(
                 )
                 break
 
-            # 1) Lectura del marcador oficial TV (OCR en memoria cada ~0.25s; salta si no cambia)
+            # 1) Lectura del marcador oficial TV (OCR C++ en memoria cada ~0.25s; salta si no cambia)
             if scoreboard.available and (video_ts - last_ocr_video_ts) >= 0.25:
                 last_ocr_video_ts = video_ts
                 score_events = scoreboard.process_frame(frame, video_ts)
+                if score_events:
+                    # Análisis retroactivo de alta frecuencia (2.6s previos) con YOLO + TkdTemporalNet
+                    retro_window = [
+                        (ts_f, fr_f)
+                        for ts_f, fr_f in frame_buffer
+                        if (video_ts - 2.65) <= ts_f <= (video_ts - 0.10)
+                    ]
+                    retro_imgsz = 480 if is_openvino_model else min(imgsz, 480)
+                    clips_saved_total += refine_score_events_with_retro_window(
+                        model=model,
+                        window_frames=retro_window,
+                        score_events=score_events,
+                        confirmed_score=scoreboard.engine.confirmed_score,
+                        action_clf=action_clf,
+                        device=device,
+                        conf=conf,
+                        kp_conf=kp_conf,
+                        pose_imgsz=retro_imgsz,
+                        save_clips_dir=save_clips_dir,
+                        video_id=vid,
+                    )
                 for ev in score_events:
                     if offset != 0.0:
                         ev["timestampVideo"] = round(
@@ -2068,16 +2282,18 @@ def analyze_video_once(
                     send_event_async(endpoint, ev, video_id=vid)
                     events_sent += 1
 
-            # 2) Inferencia YOLOv8-pose (OpenVINO o PyTorch):
+            # 2) Inferencia YOLOv8-pose:
+            # Con marcador oficial bloqueado NO corremos YOLO en tiempos muertos (el buffer retroactivo
+            # lo corre a alta frecuencia SOLO sobre la ventana exacta de cada punto -> ~2-3x más rápido).
             pose_fallback_active = (not scoreboard.available) or (
                 not scoreboard.ever_locked and combat_frames_without_scoreboard >= 100
             )
             if pose_fallback_active:
                 run_pose = True
             elif scoreboard.ever_locked:
-                run_pose = processed_idx % 4 == 0
+                run_pose = False
             else:
-                run_pose = processed_idx % 4 == 0
+                run_pose = processed_idx % 6 == 0
 
             if run_pose:
                 pose_imgsz = 480 if is_openvino_model else (imgsz if pose_fallback_active else 480)
@@ -2151,6 +2367,7 @@ def analyze_video_once(
             "status": "done",
             "videoId": vid,
             "eventsSent": events_sent,
+            "clipsSaved": clips_saved_total,
             "processedFrames": processed_idx,
             "lastTimestamp": round(last_video_ts, 2),
         }

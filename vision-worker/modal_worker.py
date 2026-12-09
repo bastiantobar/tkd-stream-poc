@@ -75,6 +75,14 @@ worker_image = (
         local_path=Path(__file__).parent / "detector.py",
         remote_path="/root/detector.py",
     )
+    .add_local_file(
+        local_path=Path(__file__).parent / "action_net.py",
+        remote_path="/root/action_net.py",
+    )
+    .add_local_file(
+        local_path=Path(__file__).parent / "models" / "tkd_action_net.pt",
+        remote_path="/root/models/tkd_action_net.pt",
+    )
 )
 
 
@@ -180,7 +188,11 @@ class CombatAnalyzer:
 
     @modal.enter()
     def preload_model(self) -> None:
+        import sys
         from ultralytics import YOLO
+
+        if "/root" not in sys.path:
+            sys.path.insert(0, "/root")
 
         ov_dir = "/root/yolov8n-pose_openvino_model"
         pt_path = "/root/yolov8n-pose.pt"
@@ -193,6 +205,14 @@ class CombatAnalyzer:
 
         print(f"[MODAL ENTER] Precargando modelo de pose: {self.model_path}", flush=True)
         self.model = YOLO(self.model_path, task="pose")
+
+        self.action_net = None
+        try:
+            import action_net
+
+            self.action_net = action_net.ActionNetInference("/root/models/tkd_action_net.pt")
+        except Exception as exc:
+            print(f"[MODAL ENTER] Aviso: ActionNet no cargado ({exc})", flush=True)
 
     @modal.method()
     def analyze(
@@ -228,11 +248,14 @@ class CombatAnalyzer:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(cookies_raw)
 
-        effective_skip = int(skip) if skip is not None else (1 if _USE_GPU else 2)
+        # Con el buffer retroactivo (YOLO solo cuando sube el marcador), skip=1 (15 FPS)
+        # ofrece el doble de resolución temporal para clavar el impacto y detectar giros reales.
+        effective_skip = int(skip) if skip is not None else 1
         effective_imgsz = 640 if _USE_GPU else 480
+        clips_dir = str(Path(VIDEOS_MOUNT_DIR) / ".dataset")
 
         try:
-            return detector.analyze_video_once(
+            result = detector.analyze_video_once(
                 url=resolved_url,
                 endpoint=endpoint,
                 video_id=video_id,
@@ -240,6 +263,8 @@ class CombatAnalyzer:
                 revision=int(revision),
                 model_name=self.model_path,
                 preloaded_model=self.model,
+                preloaded_action_net=self.action_net,
+                save_clips_dir=clips_dir,
                 skip=effective_skip,
                 offset=float(offset),
                 max_video_seconds=float(max_video_seconds),
@@ -249,6 +274,12 @@ class CombatAnalyzer:
                 imgsz=effective_imgsz,
                 kp_conf=0.24,
             )
+            if int(result.get("clipsSaved") or 0) > 0:
+                try:
+                    videos_volume.commit()
+                except Exception:
+                    pass
+            return result
         finally:
             if cookies_file and os.path.exists(cookies_file):
                 try:
@@ -568,6 +599,41 @@ def video_api():
             media_type=media_type,
             headers=headers,
         )
+
+    @api.get("/dataset")
+    def list_dataset_clips(request: Request) -> Dict[str, Any]:
+        """Lista los clips reales auto-recolectados (.npz + .jpg) para etiquetar y reentrenar TkdTemporalNet."""
+        videos_volume.reload()
+        ds_dir = Path(VIDEOS_MOUNT_DIR) / ".dataset"
+        if not ds_dir.is_dir():
+            return {"count": 0, "clips": []}
+        base_url = _public_base(request)
+        clips = []
+        for npz in sorted(ds_dir.glob("*.npz"), key=lambda p: p.stat().st_mtime, reverse=True):
+            jpg = npz.with_suffix(".jpg")
+            clips.append(
+                {
+                    "clipId": npz.stem,
+                    "npzUrl": f"{base_url}/dataset/file/{npz.name}",
+                    "thumbUrl": f"{base_url}/dataset/file/{jpg.name}" if jpg.is_file() else None,
+                    "sizeBytes": npz.stat().st_size,
+                }
+            )
+        return {"count": len(clips), "clips": clips}
+
+    @api.get("/dataset/file/{filename}")
+    def download_dataset_file(filename: str):
+        from fastapi.responses import FileResponse
+
+        clean = _sanitize_video_id(filename)
+        if not clean or Path(clean).suffix.lower() not in (".npz", ".jpg"):
+            raise HTTPException(status_code=400, detail="Archivo de dataset inválido.")
+        videos_volume.reload()
+        target = Path(VIDEOS_MOUNT_DIR) / ".dataset" / clean
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Clip no encontrado.")
+        media = "image/jpeg" if target.suffix.lower() == ".jpg" else "application/octet-stream"
+        return FileResponse(str(target), media_type=media, filename=clean)
 
     @api.delete("/videos/{video_id}")
     def delete_video(video_id: str) -> Dict[str, Any]:

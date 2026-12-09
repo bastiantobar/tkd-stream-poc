@@ -290,10 +290,49 @@ def test_youtube_cookies_and_live_reconnect() -> None:
         detector.open_video_source = orig_open
 
 
+def test_action_net_and_spin_disambiguation() -> None:
+    import action_net
+    import train_action_net
+
+    rng = np.random.default_rng(123)
+    clf = action_net.ActionNetInference()
+    assert clf.available, "El modelo base models/tkd_action_net.pt debería cargarse correctamente"
+
+    # 1) Patada directa a la cabeza vs Patada con giro a la cabeza
+    direct_head_seq = train_action_net._synthesize_single_sequence("DIRECT_HEAD", rng)
+    spin_head_seq = train_action_net._synthesize_single_sequence("SPIN_HEAD", rng)
+    combo_seq = train_action_net._synthesize_single_sequence("COMBO", rng)
+    ts_list = [10.0 + i * 0.08 for i in range(len(direct_head_seq))]
+
+    pred_dh = clf.predict(direct_head_seq)
+    pred_sh = clf.predict(spin_head_seq)
+    pred_cb = clf.predict(combo_seq)
+    assert pred_dh is not None and pred_dh[0] == "DIRECT_HEAD", f"Esperado DIRECT_HEAD, obtenido {pred_dh}"
+    assert pred_sh is not None and pred_sh[0] == "SPIN_HEAD", f"Esperado SPIN_HEAD, obtenido {pred_sh}"
+    assert pred_cb is not None and pred_cb[0] == "COMBO", f"Esperado COMBO, obtenido {pred_cb}"
+
+    # 2) Cinemática estricta: una combinación (+5) sin rotación real NO debe llamarse 'Patada con giro'
+    kin_combo = action_net.analyze_sequence_kinematics(combo_seq, ts_list)
+    assert kin_combo.has_real_spin is False
+    tech_combo, _ = action_net.resolve_technique_classification(
+        delta=5, new_total=13, competitor="CHUNG", kinematics=kin_combo, neural_pred=pred_cb
+    )
+    assert tech_combo == "Combinación peto + cabeza", f"Esperado combo sin giro, obtenido {tech_combo}"
+
+    # 3) Giro real (+5) SÍ debe clasificarse como 'Patada con giro a la cabeza'
+    kin_spin = action_net.analyze_sequence_kinematics(spin_head_seq, ts_list)
+    assert kin_spin.has_real_spin is True
+    tech_spin, _ = action_net.resolve_technique_classification(
+        delta=5, new_total=18, competitor="CHUNG", kinematics=kin_spin, neural_pred=pred_sh
+    )
+    assert tech_spin == "Patada con giro a la cabeza", f"Esperado giro a la cabeza, obtenido {tech_spin}"
+
+
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
     test_body_and_head_kick_rules_and_cooldown()
     test_session_helpers_and_engine_reset()
     test_scoreboard_locator_and_event_engine()
     test_youtube_cookies_and_live_reconnect()
+    test_action_net_and_spin_disambiguation()
     print("[OK] Todas las pruebas de vision-worker pasaron correctamente.")

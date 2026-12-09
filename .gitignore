@@ -2,6 +2,7 @@
 **/venv/
 **/__pycache__/
 **/*.pt
+!vision-worker/models/tkd_action_net.pt
 **/cookies.txt
 **/cookies*.txt
 
