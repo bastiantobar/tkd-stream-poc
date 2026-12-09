@@ -722,11 +722,11 @@ def _find_color_digit_boxes(
         if not (min_w <= w <= max_w and min_h <= h <= max_h):
             continue
         aspect = w / float(max(1, h))
-        if not (0.55 <= aspect <= 3.4):
+        if not (1.12 <= aspect <= 3.4):
             continue
         area = cv2.contourArea(cnt)
         fill = area / float(max(1, w * h))
-        if fill < 0.42:
+        if fill < 0.50:
             continue
 
         # Verificar presencia de píxeles blancos (el dígito del marcador) en el interior
@@ -1169,16 +1169,16 @@ class ScoreboardEventEngine:
             delta_c = new_c - hw_c
             next_hw_c = new_c
             ev_c = self._build_score_event("CHUNG", delta_c, new_c, video_ts)
-            ev_c["marcadorChung"] = int(new_c)
-            ev_c["marcadorHong"] = int(new_h)
+            ev_c["marcadorChung"] = int(next_hw_c)
+            ev_c["marcadorHong"] = int(max(hw_h, new_h if (new_h - hw_h) <= 5 else hw_h))
             events.append(ev_c)
 
         if 1 <= (new_h - hw_h) <= 5:
             delta_h = new_h - hw_h
             next_hw_h = new_h
             ev_h = self._build_score_event("HONG", delta_h, new_h, video_ts)
-            ev_h["marcadorChung"] = int(new_c)
-            ev_h["marcadorHong"] = int(new_h)
+            ev_h["marcadorChung"] = int(next_hw_c)
+            ev_h["marcadorHong"] = int(next_hw_h)
             events.append(ev_h)
 
         self.high_water_score = (next_hw_c, next_hw_h)
@@ -1270,6 +1270,7 @@ class BroadcastScoreboardTracker:
         self._last_red_val: Optional[int] = None
         self._last_full_ocr_ts: float = -999.0
         self._last_gamjeom_ts: float = -999.0
+        self._last_locked_anchor: Optional[Tuple[int, int]] = None
 
     @property
     def available(self) -> bool:
@@ -1288,6 +1289,21 @@ class BroadcastScoreboardTracker:
         self._last_red_val = None
         self._last_full_ocr_ts = -999.0
         self._last_gamjeom_ts = -999.0
+        self._last_locked_anchor = None
+
+    @staticmethod
+    def _box_has_color_fill(roi_bgr: np.ndarray, is_blue: bool) -> bool:
+        if roi_bgr is None or roi_bgr.size == 0:
+            return False
+        hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+        if is_blue:
+            mask = cv2.inRange(hsv, np.array([85, 85, 80]), np.array([135, 255, 255]))
+        else:
+            m1 = cv2.inRange(hsv, np.array([0, 90, 80]), np.array([13, 255, 255]))
+            m2 = cv2.inRange(hsv, np.array([165, 90, 80]), np.array([179, 255, 255]))
+            mask = cv2.bitwise_or(m1, m2)
+        ratio = float(np.count_nonzero(mask)) / float(max(1, mask.size))
+        return ratio >= 0.35
 
     @staticmethod
     def _crop_changed(prev_gray: Optional[np.ndarray], cur_gray: np.ndarray) -> bool:
@@ -1308,6 +1324,17 @@ class BroadcastScoreboardTracker:
             if found is None:
                 return []
             self.blue_box, self.red_box = found
+            new_anchor = (self.blue_box[0], self.blue_box[1])
+            # Si apareció un marcador en una posición completamente distinta (ej. falso positivo previo o nuevo layout),
+            # reiniciar la máquina de estados para no arrastrar un high_water_score contaminado.
+            if self._last_locked_anchor is not None:
+                if (
+                    abs(new_anchor[0] - self._last_locked_anchor[0]) > 45
+                    or abs(new_anchor[1] - self._last_locked_anchor[1]) > 45
+                ):
+                    self.engine.reset()
+                    self.ever_locked = False
+            self._last_locked_anchor = new_anchor
             self._last_blue_gray = None
             self._last_red_gray = None
             self._last_blue_val = None
@@ -1318,6 +1345,15 @@ class BroadcastScoreboardTracker:
         blue_roi = frame[by : by + bh, bx : bx + bw]
         red_roi = frame[ry : ry + rh, rx : rx + rw]
         if blue_roi.size == 0 or red_roi.size == 0:
+            return []
+
+        # Verificar en <0.1ms que las casillas sigan teniendo fondo azul/rojo real (evita OCR en público/repeticiones)
+        if not (self._box_has_color_fill(blue_roi, True) and self._box_has_color_fill(red_roi, False)):
+            self._miss_streak += 1
+            if self._miss_streak >= 10:
+                self.blue_box = None
+                self.red_box = None
+                self._miss_streak = 0
             return []
 
         blue_gray = cv2.cvtColor(blue_roi, cv2.COLOR_BGR2GRAY)
