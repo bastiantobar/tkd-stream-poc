@@ -191,6 +191,38 @@
   z-index: 4;
 }
 
+.sync-offset-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(5, 9, 20, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  color: var(--text-secondary);
+}
+
+.sync-offset-ctrl button {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(30, 41, 59, 0.9);
+  color: #f8fafc;
+  cursor: pointer;
+  line-height: 1;
+  padding: 0;
+  font-weight: 700;
+}
+
+.sync-offset-ctrl button:hover {
+  border-color: #38bdf8;
+  color: #38bdf8;
+}
+
 .brand {
   display: flex;
   align-items: center;

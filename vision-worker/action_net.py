@@ -285,7 +285,11 @@ def analyze_sequence_kinematics(
                 dist_opp = float(np.linalg.norm(np.array([ax, ay]) - opp_torso)) / torso_h
                 if dist_opp <= 1.8:
                     prox_bonus = max(0.0, 1.8 - dist_opp) * 0.75
-            best_frame_score = max(best_frame_score, rel_hip + prox_bonus)
+            # Pequeña preferencia por la ventana típica de retardo TV (0.4s..1.8s antes del marcador)
+            # para evitar anclar el timestamp a una finta temprana ocurrida 2.5s antes.
+            age_from_end = max(0.0, float(timestamps[-1]) - float(timestamps[i]))
+            recency_bonus = 0.22 if (0.35 <= age_from_end <= 1.85) else 0.0
+            best_frame_score = max(best_frame_score, rel_hip + prox_bonus + recency_bonus)
 
         # Evaluar extensión de puño si las piernas no suben
         w_ext = 0.0
@@ -574,6 +578,25 @@ def resolve_technique_classification(
         )
 
     if delta == 3:
+        p_head = float(probs_map.get("DIRECT_HEAD", 0.0) + probs_map.get("SPIN_HEAD", 0.0))
+        p_body_combo = float(
+            probs_map.get("DIRECT_BODY", 0.0)
+            + probs_map.get("COMBO", 0.0)
+            + probs_map.get("PUNCH", 0.0)
+        )
+        nn_head_ratio = p_head / (p_head + p_body_combo) if (p_head + p_body_combo) > 1e-6 else 0.5
+        ankle_near_head = bool(
+            kinematics is not None
+            and (kinematics.peak_zone == "HEAD" or kinematics.max_ankle_above_shoulder >= -0.15)
+        )
+        # Si tenemos pose clara del atacante y el pie NUNCA subió a zona de cabeza,
+        # el +3 oficial corresponde a una combinación rápida (peto +2 + puño/falta +1), NO a cabeza.
+        if valid_pose and not ankle_near_head and nn_head_ratio < 0.72:
+            return (
+                "Combinación peto + puño",
+                f"Combinación puntuable (+3 pts: patada al peto + puño o penalización) sin impacto alto "
+                f"al casco confirmada por el marcador oficial (marcador: {new_total}).",
+            )
         return (
             "Patada a la cabeza",
             f"Patada directa válida al casco (+3 pts) confirmada en el impacto y marcador oficial "

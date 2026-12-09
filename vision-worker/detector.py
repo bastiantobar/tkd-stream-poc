@@ -67,6 +67,7 @@ MIN_FRAMES_HEAD_KICK = 3      # DOLYO_HEAD (+3 pts)
 MIN_FRAMES_BODY_KICK = 4      # BANDAL_CHAGUI (+2 pts)
 DEFAULT_COOLDOWN_SEC = 1.2
 DEFAULT_ENDPOINT = "http://localhost:8080/api/eventos"
+DEFAULT_CLOUD_DATASET_API = "https://bastiantobar--tkd-vision-worker-video-api.us-east.modal.run"
 DEFAULT_MODEL = "yolov8n-pose.pt"
 FFMPEG_LIVE_OPTIONS = "reconnect;1|reconnect_streamed;1|reconnect_delay_max;5"
 MAX_LIVE_RECONNECT_ATTEMPTS = 5
@@ -2163,6 +2164,88 @@ class FrameReaderThread:
                 pass
 
 
+def _build_training_clip_bytes(
+    video_id: str,
+    competitor: str,
+    delta: int,
+    impact_ts: float,
+    auto_label: str,
+    auto_verified: bool,
+    kps_seq: np.ndarray,
+    timestamps: List[float],
+    frames: List[np.ndarray],
+    impact_idx: int,
+    has_spin: bool,
+    spin_score: float,
+) -> Tuple[str, bytes, bytes]:
+    """Serializa un clip compacto en memoria (.npz + tira 3-frames .jpg) para guardar o subir a Modal."""
+    import io
+
+    safe_vid = re.sub(r"[^a-zA-Z0-9_-]", "", video_id or "vid")[:24]
+    clip_id = f"{safe_vid}_{int(impact_ts * 100):06d}_{competitor.lower()}_p{delta}"
+
+    buf = io.BytesIO()
+    np.savez_compressed(
+        buf,
+        keypoints=np.asarray(kps_seq, dtype=np.float32),
+        timestamps=np.asarray(timestamps, dtype=np.float32),
+        video_id=np.array(video_id),
+        competitor=np.array(competitor),
+        delta=np.int32(delta),
+        impact_ts=np.float32(impact_ts),
+        label=np.array(auto_label),
+        auto_verified=np.bool_(auto_verified),
+        has_spin=np.bool_(has_spin),
+        spin_score=np.float32(spin_score),
+    )
+    npz_bytes = buf.getvalue()
+
+    jpg_bytes = b""
+    if frames:
+        n_f = len(frames)
+        idxs = [max(0, impact_idx - 3), min(n_f - 1, impact_idx), min(n_f - 1, impact_idx + 3)]
+        thumbs = [cv2.resize(frames[i], (214, 120), interpolation=cv2.INTER_AREA) for i in idxs]
+        strip = np.hstack(thumbs)
+        ok_enc, enc = cv2.imencode(".jpg", strip, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+        if ok_enc:
+            jpg_bytes = enc.tobytes()
+
+    return clip_id, npz_bytes, jpg_bytes
+
+
+def _upload_clip_to_modal_async(
+    api_base: str,
+    clip_id: str,
+    npz_bytes: bytes,
+    jpg_bytes: bytes,
+    auto_verified: bool,
+) -> None:
+    """Envía un clip al Modal Volume en segundo plano (sin bloquear el video ni guardar archivos locales)."""
+    import base64
+
+    def _worker() -> None:
+        try:
+            payload = {
+                "clipId": clip_id,
+                "npzBase64": base64.b64encode(npz_bytes).decode("ascii"),
+                "jpgBase64": base64.b64encode(jpg_bytes).decode("ascii") if jpg_bytes else "",
+                "autoVerified": bool(auto_verified),
+            }
+            resp = _HTTP_SESSION.post(
+                f"{api_base.rstrip('/')}/dataset/upload",
+                json=payload,
+                timeout=12.0,
+            )
+            if resp.status_code == 200:
+                info = resp.json()
+                if info.get("autoRetrainTriggered"):
+                    print("[AUTO-LEARN] Modal disparó reentrenamiento automático en la nube!", flush=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _save_training_clip(
     save_dir: str,
     video_id: str,
@@ -2170,6 +2253,7 @@ def _save_training_clip(
     delta: int,
     impact_ts: float,
     auto_label: str,
+    auto_verified: bool,
     kps_seq: np.ndarray,
     timestamps: List[float],
     frames: List[np.ndarray],
@@ -2177,44 +2261,36 @@ def _save_training_clip(
     has_spin: bool,
     spin_score: float,
 ) -> bool:
-    """Guarda un clip compacto (.npz ~12 KB + tira de 3 frames .jpg ~14 KB) para reentrenar TkdTemporalNet."""
+    """Guarda un clip compacto (.npz ~12 KB + tira de 3 frames .jpg ~14 KB) en Modal Volume."""
     try:
         os.makedirs(save_dir, exist_ok=True)
-        # Evitar llenar disco/volumen: tope seguro de 400 clips automáticos
         existing = [f for f in os.listdir(save_dir) if f.endswith(".npz")]
-        if len(existing) >= 400:
+        if len(existing) >= 450:
             return False
 
-        safe_vid = re.sub(r"[^a-zA-Z0-9_-]", "", video_id or "vid")[:24]
-        clip_id = f"{safe_vid}_{int(impact_ts * 100):06d}_{competitor.lower()}_p{delta}"
+        clip_id, npz_bytes, jpg_bytes = _build_training_clip_bytes(
+            video_id=video_id,
+            competitor=competitor,
+            delta=delta,
+            impact_ts=impact_ts,
+            auto_label=auto_label,
+            auto_verified=auto_verified,
+            kps_seq=kps_seq,
+            timestamps=timestamps,
+            frames=frames,
+            impact_idx=impact_idx,
+            has_spin=has_spin,
+            spin_score=spin_score,
+        )
         npz_path = os.path.join(save_dir, f"{clip_id}.npz")
         if os.path.exists(npz_path):
             return False
 
-        np.savez_compressed(
-            npz_path,
-            keypoints=np.asarray(kps_seq, dtype=np.float32),
-            timestamps=np.asarray(timestamps, dtype=np.float32),
-            video_id=np.array(video_id),
-            competitor=np.array(competitor),
-            delta=np.int32(delta),
-            impact_ts=np.float32(impact_ts),
-            label=np.array(auto_label),
-            has_spin=np.bool_(has_spin),
-            spin_score=np.float32(spin_score),
-        )
-
-        # Miniatura horizontal de 3 frames (antes, impacto exacto, después) para etiquetado en 1 clic
-        if frames:
-            n_f = len(frames)
-            idxs = [max(0, impact_idx - 3), min(n_f - 1, impact_idx), min(n_f - 1, impact_idx + 3)]
-            thumbs = [cv2.resize(frames[i], (214, 120), interpolation=cv2.INTER_AREA) for i in idxs]
-            strip = np.hstack(thumbs)
-            cv2.imwrite(
-                os.path.join(save_dir, f"{clip_id}.jpg"),
-                strip,
-                [int(cv2.IMWRITE_JPEG_QUALITY), 78],
-            )
+        with open(npz_path, "wb") as fh:
+            fh.write(npz_bytes)
+        if jpg_bytes:
+            with open(os.path.join(save_dir, f"{clip_id}.jpg"), "wb") as fh:
+                fh.write(jpg_bytes)
         return True
     except Exception:
         return False
@@ -2231,6 +2307,7 @@ def refine_score_events_with_retro_window(
     kp_conf: float,
     pose_imgsz: int,
     save_clips_dir: Optional[str] = None,
+    cloud_dataset_api: Optional[str] = None,
     video_id: str = "",
 ) -> int:
     """
@@ -2312,29 +2389,58 @@ def refine_score_events_with_retro_window(
         if delta >= 2 and kin.valid_frames >= 3:
             ev["timestampVideo"] = round(max(0.0, kin.impact_ts), 2)
 
-        if save_clips_dir and kin.valid_frames >= 4 and not gamjeom_active:
+        if (save_clips_dir or cloud_dataset_api) and kin.valid_frames >= 4 and not gamjeom_active:
             auto_label = (
                 "SPIN_HEAD" if tecnica == "Patada con giro a la cabeza"
                 else "SPIN_BODY" if tecnica == "Patada con giro al peto"
-                else "COMBO" if delta >= 4
+                else "COMBO" if (delta >= 4 or tecnica == "Combinación peto + puño")
                 else "DIRECT_HEAD" if delta == 3
                 else "DIRECT_BODY" if delta == 2
                 else "PUNCH"
             )
-            if _save_training_clip(
-                save_dir=save_clips_dir,
-                video_id=video_id,
-                competitor=comp_label,
-                delta=delta,
-                impact_ts=float(ev["timestampVideo"]),
-                auto_label=auto_label,
-                kps_seq=att_seq,
-                timestamps=used_ts,
-                frames=used_frames,
-                impact_idx=kin.impact_frame_idx,
-                has_spin=kin.has_real_spin,
-                spin_score=kin.spin_score,
-            ):
+            # Auto-verificación de alta confianza para Self-Training automático en Modal
+            auto_verified = bool(
+                kin.valid_frames >= 6
+                and (
+                    (delta == 2 and kin.peak_zone == "BODY")
+                    or (delta == 3 and kin.peak_zone == "HEAD" and kin.max_ankle_above_shoulder >= 0.0)
+                    or (delta in (4, 5) and kin.has_real_spin)
+                    or (delta in (4, 5) and not kin.has_real_spin and kin.distinct_kicks >= 2)
+                )
+            )
+            if save_clips_dir:
+                if _save_training_clip(
+                    save_dir=save_clips_dir,
+                    video_id=video_id,
+                    competitor=comp_label,
+                    delta=delta,
+                    impact_ts=float(ev["timestampVideo"]),
+                    auto_label=auto_label,
+                    auto_verified=auto_verified,
+                    kps_seq=att_seq,
+                    timestamps=used_ts,
+                    frames=used_frames,
+                    impact_idx=kin.impact_frame_idx,
+                    has_spin=kin.has_real_spin,
+                    spin_score=kin.spin_score,
+                ):
+                    clips_saved += 1
+            elif cloud_dataset_api:
+                cid, npz_b, jpg_b = _build_training_clip_bytes(
+                    video_id=video_id,
+                    competitor=comp_label,
+                    delta=delta,
+                    impact_ts=float(ev["timestampVideo"]),
+                    auto_label=auto_label,
+                    auto_verified=auto_verified,
+                    kps_seq=att_seq,
+                    timestamps=used_ts,
+                    frames=used_frames,
+                    impact_idx=kin.impact_frame_idx,
+                    has_spin=kin.has_real_spin,
+                    spin_score=kin.spin_score,
+                )
+                _upload_clip_to_modal_async(cloud_dataset_api, cid, npz_b, jpg_b, auto_verified)
                 clips_saved += 1
 
     return clips_saved
@@ -2926,6 +3032,7 @@ def main() -> int:
                         kp_conf=args.kp_conf,
                         pose_imgsz=480,
                         save_clips_dir=None,
+                        cloud_dataset_api=DEFAULT_CLOUD_DATASET_API,
                         video_id=current_vid,
                     )
                 for ev in score_events:

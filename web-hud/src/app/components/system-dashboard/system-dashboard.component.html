@@ -449,7 +449,10 @@
       <div>
         <h3>Auto-Dataset &amp; Entrenamiento IA (<code>TkdTemporalNet</code>)</h3>
         <span class="panel-sub">
-          Etiqueta golpes reales en 1 clic y reentrena tu red neuronal directo en la nube de Modal ($0).
+          Aprendizaje automático activo en Modal ($0): cada <strong>5 correcciones tuyas</strong> o <strong>20 clips auto-verificados</strong> reentrena la red neuronal en la nube sin usar tu PC.
+          @if (autoLearnState()) {
+            · <strong>Cola auto-aprendizaje:</strong> {{ autoLearnState()!.pendingHuman }}/5 correcciones · {{ autoLearnState()!.pendingAuto }}/20 clips (corridas: {{ autoLearnState()!.autoTrainRuns }})
+          }
           @if (modelMeta()) {
             · <strong>Último modelo:</strong> val_acc {{ modelMeta()!.valAcc }}% ({{ modelMeta()!.labeledClips }} clips reales)
           }

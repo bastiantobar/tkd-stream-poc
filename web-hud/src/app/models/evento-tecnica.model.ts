@@ -91,10 +91,20 @@ export interface DatasetModelMeta {
   modelSizeBytes: number;
 }
 
+export interface AutoLearnState {
+  enabled: boolean;
+  pendingHuman: number;
+  pendingAuto: number;
+  humanThreshold: number;
+  autoThreshold: number;
+  autoTrainRuns: number;
+}
+
 export interface DatasetResponse {
   count: number;
   labeledCount?: number;
   modelMeta?: DatasetModelMeta | null;
+  autoLearn?: AutoLearnState | null;
   clips: DatasetClipItem[];
 }
 

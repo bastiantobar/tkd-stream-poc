@@ -297,6 +297,7 @@ class CombatAnalyzer:
             )
             if int(result.get("clipsSaved") or 0) > 0:
                 try:
+                    _record_auto_learn_progress(new_auto=int(result.get("clipsSaved") or 0))
                     videos_volume.commit()
                 except Exception:
                     pass
@@ -307,6 +308,59 @@ class CombatAnalyzer:
                     os.remove(cookies_file)
                 except OSError:
                     pass
+
+
+def _record_auto_learn_progress(new_human: int = 0, new_auto: int = 0) -> Dict[str, Any]:
+    """
+    Lleva la cuenta de nuevos clips auto-verificados y correcciones humanas en Modal Volume.
+    Dispara retrain_action_net_cloud automáticamente en la nube ($0) cada 5 correcciones humanas
+    o cada 20 clips nuevos de alta confianza (con enfriamiento mínimo de 10 minutos).
+    """
+    import json as _json
+    import time as _time
+
+    ds_dir = Path(VIDEOS_MOUNT_DIR) / ".dataset"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    state_path = ds_dir / "auto_learn_state.json"
+
+    state: Dict[str, Any] = {
+        "pendingHuman": 0,
+        "pendingAuto": 0,
+        "lastAutoTrainTs": 0.0,
+        "autoTrainRuns": 0,
+    }
+    if state_path.is_file():
+        try:
+            loaded = _json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state.update(loaded)
+        except Exception:
+            pass
+
+    state["pendingHuman"] = int(state.get("pendingHuman", 0)) + max(0, int(new_human))
+    state["pendingAuto"] = int(state.get("pendingAuto", 0)) + max(0, int(new_auto))
+    now_ts = _time.time()
+    cooldown_ok = (now_ts - float(state.get("lastAutoTrainTs", 0.0))) >= 600.0
+    triggered = False
+
+    if cooldown_ok and (state["pendingHuman"] >= 5 or state["pendingAuto"] >= 20):
+        state["pendingHuman"] = 0
+        state["pendingAuto"] = 0
+        state["lastAutoTrainTs"] = now_ts
+        state["autoTrainRuns"] = int(state.get("autoTrainRuns", 0)) + 1
+        triggered = True
+
+    state_path.write_text(_json.dumps(state, indent=2), encoding="utf-8")
+
+    if triggered:
+        try:
+            retrain_action_net_cloud.spawn(epochs=22, synthetic_per_class=160)
+            print(f"[AUTO-LEARN] Reentrenamiento automático disparado en Modal: {state}", flush=True)
+        except Exception as exc:
+            print(f"[AUTO-LEARN] Aviso al disparar retrain automático: {exc}", flush=True)
+
+    state["triggeredNow"] = triggered
+    return state
 
 
 @app.function(
@@ -737,12 +791,84 @@ def video_api():
                 }
             )
         labeled_count = sum(1 for c in clips if c["savedLabel"])
+        auto_state_path = ds_dir / "auto_learn_state.json"
+        auto_learn: Dict[str, Any] = {
+            "enabled": True,
+            "pendingHuman": 0,
+            "pendingAuto": 0,
+            "humanThreshold": 5,
+            "autoThreshold": 20,
+            "autoTrainRuns": 0,
+        }
+        if auto_state_path.is_file():
+            try:
+                loaded_state = _json.loads(auto_state_path.read_text(encoding="utf-8"))
+                auto_learn.update(loaded_state)
+            except Exception:
+                pass
         return {
             "count": len(clips),
             "labeledCount": labeled_count,
             "modelMeta": model_meta,
+            "autoLearn": auto_learn,
             "clips": clips,
         }
+
+    @api.post("/dataset/upload")
+    async def upload_dataset_clip(request: Request) -> Dict[str, Any]:
+        """Recibe clips reales (.npz + .jpg en base64) desde cualquier worker y alimenta Auto-Learn en Modal."""
+        import base64
+
+        body = await request.json()
+        clip_id = _sanitize_video_id(str(body.get("clipId") or ""))
+        npz_b64 = str(body.get("npzBase64") or "").strip()
+        jpg_b64 = str(body.get("jpgBase64") or "").strip()
+        auto_verified = bool(body.get("autoVerified", False))
+        if not clip_id or not npz_b64:
+            raise HTTPException(status_code=400, detail="clipId y npzBase64 son requeridos.")
+
+        videos_volume.reload()
+        ds_dir = Path(VIDEOS_MOUNT_DIR) / ".dataset"
+        ds_dir.mkdir(parents=True, exist_ok=True)
+        existing = list(ds_dir.glob("*.npz"))
+        if len(existing) >= 450:
+            return {"saved": False, "reason": "dataset_cap_reached"}
+
+        npz_path = ds_dir / f"{clip_id}.npz"
+        if npz_path.is_file():
+            return {"saved": False, "reason": "duplicate", "clipId": clip_id}
+
+        raw_npz = base64.b64decode(npz_b64)
+        if len(raw_npz) > 512 * 1024:
+            raise HTTPException(status_code=413, detail="Clip demasiado grande.")
+        npz_path.write_bytes(raw_npz)
+        if jpg_b64:
+            raw_jpg = base64.b64decode(jpg_b64)
+            if len(raw_jpg) <= 256 * 1024:
+                (ds_dir / f"{clip_id}.jpg").write_bytes(raw_jpg)
+
+        auto_state = _record_auto_learn_progress(new_auto=1 if auto_verified else 0)
+        videos_volume.commit()
+        return {
+            "saved": True,
+            "clipId": clip_id,
+            "autoRetrainTriggered": bool(auto_state.get("triggeredNow")),
+        }
+
+    @api.get("/model/action-net")
+    def download_latest_action_net():
+        """Descarga el último modelo TkdTemporalNet entrenado en la nube (Modal Volume)."""
+        from fastapi.responses import FileResponse
+
+        videos_volume.reload()
+        custom_model = Path(VIDEOS_MOUNT_DIR) / ".models" / "tkd_action_net.pt"
+        if not custom_model.is_file():
+            raise HTTPException(status_code=404, detail="Aún no hay modelo reentrenado en la nube.")
+        return FileResponse(
+            str(custom_model),
+            media_type="application/octet-stream",
+            filename="tkd_action_net.pt",
+        )
 
     @api.post("/dataset/label")
     async def save_dataset_label(request: Request) -> Dict[str, Any]:
@@ -766,8 +892,15 @@ def video_api():
 
         labels_map[clip_id] = label
         labels_path.write_text(_json.dumps(labels_map, indent=2), encoding="utf-8")
+        auto_state = _record_auto_learn_progress(new_human=1)
         videos_volume.commit()
-        return {"saved": True, "clipId": clip_id, "label": label, "labeledCount": len(labels_map)}
+        return {
+            "saved": True,
+            "clipId": clip_id,
+            "label": label,
+            "labeledCount": len(labels_map),
+            "autoRetrainTriggered": bool(auto_state.get("triggeredNow")),
+        }
 
     @api.delete("/dataset/{clip_id}")
     def delete_dataset_clip(clip_id: str, request: Request) -> Dict[str, Any]:

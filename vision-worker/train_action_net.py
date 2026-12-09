@@ -207,12 +207,20 @@ def load_real_dataset(
     labels_path: Optional[Path],
     rng: np.random.Generator,
     aug_factor: int = 4,
-) -> Tuple[List[np.ndarray], List[int]]:
-    """Carga clips reales (.npz) etiquetados y aplica Data Augmentation biomecánica."""
+) -> Tuple[List[np.ndarray], List[int], int, int]:
+    """
+    Carga clips reales (.npz) para aprendizaje supervisado y semi-supervisado en la nube:
+    - Etiquetas humanas (labels.json): peso 3x (más copias con Data Augmentation) para que tus
+      correcciones en el Dashboard dominen el aprendizaje.
+    - Clips auto-verificados de alta confianza (auto_verified=True en el .npz): peso 1x.
+    Retorna (xs, ys, human_count, auto_count).
+    """
     xs: List[np.ndarray] = []
     ys: List[int] = []
+    human_count = 0
+    auto_count = 0
     if not dataset_dir.is_dir():
-        return xs, ys
+        return xs, ys, 0, 0
 
     label_overrides: Dict[str, str] = {}
     if labels_path and labels_path.is_file():
@@ -223,18 +231,33 @@ def load_real_dataset(
             data = np.load(str(npz_file), allow_pickle=False)
             kps = data["keypoints"]
             clip_id = npz_file.stem
-            raw_label = str(label_overrides.get(clip_id) or data.get("label", ""))
+            is_human = clip_id in label_overrides
+            is_auto_verified = bool(data["auto_verified"]) if "auto_verified" in data else False
+            if is_human:
+                raw_label = str(label_overrides[clip_id])
+            elif is_auto_verified:
+                raw_label = str(data["label"]) if "label" in data else ""
+            else:
+                continue
+
             if raw_label not in CLASS_TO_IDX:
                 continue
             cls_idx = CLASS_TO_IDX[raw_label]
+            # Tus correcciones humanas pesan 3x más que los clips auto-etiquetados
+            reps = max(2, aug_factor * 2) if is_human else max(1, aug_factor // 2)
+            if is_human:
+                human_count += 1
+            else:
+                auto_count += 1
+
             xs.append(extract_sequence_features(kps, SEQ_LEN))
             ys.append(cls_idx)
-            for _ in range(aug_factor):
+            for _ in range(reps):
                 xs.append(extract_sequence_features(augment_keypoints_sequence(kps, rng), SEQ_LEN))
                 ys.append(cls_idx)
         except Exception as exc:
             print(f"[WARN] Clip ignorado {npz_file.name}: {exc}")
-    return xs, ys
+    return xs, ys, human_count, auto_count
 
 
 def train(
@@ -256,8 +279,12 @@ def train(
     ys: List[int] = []
 
     if dataset_dir is not None:
-        real_x, real_y = load_real_dataset(dataset_dir, labels_path, rng, aug_factor=5)
-        print(f"[DATA] Clips reales cargados (con augmentation): {len(real_x)}")
+        real_x, real_y, n_human, n_auto = load_real_dataset(dataset_dir, labels_path, rng, aug_factor=5)
+        print(
+            f"[DATA] Clips reales cargados (con augmentation): {len(real_x)} "
+            f"(humanos={n_human}, auto_verificados={n_auto})",
+            flush=True,
+        )
         xs.extend(real_x)
         ys.extend(real_y)
 

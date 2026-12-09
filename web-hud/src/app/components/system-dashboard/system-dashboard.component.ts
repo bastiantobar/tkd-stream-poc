@@ -13,6 +13,7 @@ import {
 import { Subject, catchError, forkJoin, interval, of, takeUntil } from 'rxjs';
 import {
   ActionClassLabel,
+  AutoLearnState,
   BrokerTelemetry,
   CloudVideoItem,
   DatasetClipItem,
@@ -93,6 +94,7 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
   readonly datasetCount = signal<number>(0);
   readonly labeledCount = signal<number>(0);
   readonly modelMeta = signal<DatasetModelMeta | null>(null);
+  readonly autoLearnState = signal<AutoLearnState | null>(null);
   readonly datasetClips = signal<DatasetClipItem[]>([]);
   readonly savingClipId = signal<string | null>(null);
   readonly retraining = signal<boolean>(false);
@@ -402,6 +404,7 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
           this.datasetCount.set(dataset.count || 0);
           this.labeledCount.set(dataset.labeledCount || 0);
           this.modelMeta.set(dataset.modelMeta || null);
+          this.autoLearnState.set(dataset.autoLearn || null);
           this.datasetClips.set(dataset.clips || []);
         }
 

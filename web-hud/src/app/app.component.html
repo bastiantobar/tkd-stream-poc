@@ -262,6 +262,14 @@
           <span class="clock-label">TIEMPO VIDEO</span>
           <strong class="clock-value">{{ formatSeconds(currentTime()) }}</strong>
 
+          @if (!spectatorMode()) {
+            <div class="sync-offset-ctrl" title="Ajuste fino en vivo del timing de tarjetas (-3.0s adelanta, +3.0s retrasa)">
+              <button type="button" (click)="adjustSyncOffset(-0.25)" aria-label="Adelantar tarjetas">−</button>
+              <span>Sync {{ syncOffsetSec() >= 0 ? '+' : '' }}{{ syncOffsetSec().toFixed(2) }}s</span>
+              <button type="button" (click)="adjustSyncOffset(0.25)" aria-label="Retrasar tarjetas">+</button>
+            </div>
+          }
+
           <div class="clock-pills">
             @if (pendingQueue().length > 0) {
               <span class="queue-pill">

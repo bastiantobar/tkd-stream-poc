@@ -75,6 +75,7 @@ export class AppComponent implements OnInit, OnDestroy {
   );
   readonly scoreboardProfile = signal<ScoreboardProfile>('AUTO');
   readonly videoDuration = signal<number>(0);
+  readonly syncOffsetSec = signal<number>(this.loadSavedSyncOffset());
   readonly inputError = signal<string | null>(null);
   readonly playerMode = signal<'youtube' | 'mp4'>('youtube');
   readonly mp4StreamUrl = signal<string | null>(null);
@@ -433,6 +434,32 @@ export class AppComponent implements OnInit, OnDestroy {
     this.scoreboardProfile.set(profile);
   }
 
+  adjustSyncOffset(delta: number): void {
+    const next = Math.max(-3.0, Math.min(3.0, Math.round((this.syncOffsetSec() + delta) * 100) / 100));
+    this.syncOffsetSec.set(next);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('tkd_sync_offset', String(next));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private loadSavedSyncOffset(): number {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = Number(localStorage.getItem('tkd_sync_offset'));
+        if (Number.isFinite(raw) && raw >= -3.0 && raw <= 3.0) {
+          return raw;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return 0;
+  }
+
   seekToImpact(impactSec: number): void {
     const target = Math.max(0, impactSec - 1.5);
     this.ignoreSeekUntil = Date.now() + 1800;
@@ -707,8 +734,9 @@ export class AppComponent implements OnInit, OnDestroy {
     }
 
     const nowTime = this.safeGetPlayerTime();
-    if (nowTime >= evento.timestampVideo) {
-      if (nowTime - evento.timestampVideo <= 4.5) {
+    const effectiveTs = evento.timestampVideo + this.syncOffsetSec();
+    if (nowTime >= effectiveTs) {
+      if (nowTime - effectiveTs <= 4.5) {
         this.displayEvent(evento, 'SYNC VOD');
       }
       return;
@@ -769,8 +797,9 @@ export class AppComponent implements OnInit, OnDestroy {
     const due: EventoTecnica[] = [];
     const remaining: EventoTecnica[] = [];
 
+    const offset = this.syncOffsetSec();
     for (const ev of queue) {
-      if (t >= ev.timestampVideo) {
+      if (t >= ev.timestampVideo + offset) {
         due.push(ev);
       } else {
         remaining.push(ev);
