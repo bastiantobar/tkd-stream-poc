@@ -55,18 +55,19 @@ export class AppComponent implements OnInit, OnDestroy {
   private readonly eventStream = inject(EventStreamService);
   private readonly ngZone = inject(NgZone);
 
-  @ViewChild('ytPlayerContainer', { static: true })
-  ytPlayerContainer!: ElementRef<HTMLDivElement>;
+  @ViewChild('ytPlayerContainer')
+  ytPlayerContainer?: ElementRef<HTMLDivElement>;
 
-  @ViewChild('mp4Player', { static: true })
-  mp4PlayerRef!: ElementRef<HTMLVideoElement>;
+  @ViewChild('mp4Player')
+  mp4PlayerRef?: ElementRef<HTMLVideoElement>;
 
   @ViewChild('mp4FileInput')
   mp4FileInputRef?: ElementRef<HTMLInputElement>;
 
   videoInput = 'https://www.youtube.com/watch?v=BrAVR_Zo3sQ&t=7508s';
-  readonly activeView = signal<'hud' | 'dashboard'>(
-    typeof window !== 'undefined' && window.location.hash === '#dashboard' ? 'dashboard' : 'hud'
+  readonly isDashboardPage = signal<boolean>(
+    typeof window !== 'undefined' &&
+      (window.location.hash === '#dashboard' || window.location.search.includes('view=dashboard'))
   );
   readonly inputError = signal<string | null>(null);
   readonly playerMode = signal<'youtube' | 'mp4'>('youtube');
@@ -92,17 +93,27 @@ export class AppComponent implements OnInit, OnDestroy {
   readonly pendingQueue = signal<EventoTecnica[]>([]);
   readonly history = signal<EventoHistorial[]>([]);
 
-  readonly chungScore = computed(() =>
-    this.history()
+  readonly chungScore = computed(() => {
+    const hist = this.history();
+    const latestOfficial = hist.find((e) => typeof e.marcadorChung === 'number');
+    if (latestOfficial && typeof latestOfficial.marcadorChung === 'number') {
+      return latestOfficial.marcadorChung;
+    }
+    return hist
       .filter((e) => e.competidor === 'CHUNG')
-      .reduce((acc, e) => acc + (e.puntos || 0), 0)
-  );
+      .reduce((acc, e) => acc + (e.puntos || 0), 0);
+  });
 
-  readonly hongScore = computed(() =>
-    this.history()
+  readonly hongScore = computed(() => {
+    const hist = this.history();
+    const latestOfficial = hist.find((e) => typeof e.marcadorHong === 'number');
+    if (latestOfficial && typeof latestOfficial.marcadorHong === 'number') {
+      return latestOfficial.marcadorHong;
+    }
+    return hist
       .filter((e) => e.competidor === 'HONG')
-      .reduce((acc, e) => acc + (e.puntos || 0), 0)
-  );
+      .reduce((acc, e) => acc + (e.puntos || 0), 0);
+  });
 
   private ytPlayer: YtPlayerInstance | null = null;
   private ytApiPromise: Promise<void> | null = null;
@@ -187,10 +198,12 @@ export class AppComponent implements OnInit, OnDestroy {
         this.mergeCachedEventsIntoQueue(videoId, startSeconds, cached);
       });
 
-    // Bucle reactivo de sincronización VOD cada 100 ms
-    interval(100)
-      .pipe(takeUntil(this.destroy$))
-      .subscribe(() => this.tickSyncLoop());
+    // Bucle reactivo de sincronización VOD cada 100 ms (solo en pestaña Combate HUD)
+    if (!this.isDashboardPage()) {
+      interval(100)
+        .pipe(takeUntil(this.destroy$))
+        .subscribe(() => this.tickSyncLoop());
+    }
 
     this.eventStream.connect();
     this.refreshCloudVideos();
@@ -215,16 +228,6 @@ export class AppComponent implements OnInit, OnDestroy {
           // Silencioso si el almacenamiento cloud aún está en arranque en frío
         },
       });
-  }
-
-  setActiveView(view: 'hud' | 'dashboard'): void {
-    this.activeView.set(view);
-    if (typeof window !== 'undefined') {
-      const targetHash = view === 'dashboard' ? '#dashboard' : '#hud';
-      if (window.location.hash !== targetHash) {
-        window.history.replaceState(null, '', targetHash);
-      }
-    }
   }
 
   triggerMp4UploadPicker(): void {
@@ -395,7 +398,10 @@ export class AppComponent implements OnInit, OnDestroy {
         this.ytPlayer = null;
         this.playerReady.set(false);
 
-        const hostEl = this.ytPlayerContainer.nativeElement;
+        const hostEl = this.ytPlayerContainer?.nativeElement;
+        if (!hostEl) {
+          return;
+        }
         hostEl.innerHTML = '';
         const mountDiv = document.createElement('div');
         mountDiv.id = 'yt-iframe-mount';
@@ -512,7 +518,9 @@ export class AppComponent implements OnInit, OnDestroy {
     if (this.ytPlayer) {
       this.ytPlayer.destroy();
       this.ytPlayer = null;
-      this.ytPlayerContainer.nativeElement.innerHTML = '';
+      if (this.ytPlayerContainer?.nativeElement) {
+        this.ytPlayerContainer.nativeElement.innerHTML = '';
+      }
     }
 
     const previousVideoId = this.currentVideoId();

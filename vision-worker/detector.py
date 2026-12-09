@@ -1168,12 +1168,18 @@ class ScoreboardEventEngine:
         if 1 <= (new_c - hw_c) <= 5:
             delta_c = new_c - hw_c
             next_hw_c = new_c
-            events.append(self._build_score_event("CHUNG", delta_c, new_c, video_ts))
+            ev_c = self._build_score_event("CHUNG", delta_c, new_c, video_ts)
+            ev_c["marcadorChung"] = int(new_c)
+            ev_c["marcadorHong"] = int(new_h)
+            events.append(ev_c)
 
         if 1 <= (new_h - hw_h) <= 5:
             delta_h = new_h - hw_h
             next_hw_h = new_h
-            events.append(self._build_score_event("HONG", delta_h, new_h, video_ts))
+            ev_h = self._build_score_event("HONG", delta_h, new_h, video_ts)
+            ev_h["marcadorChung"] = int(new_c)
+            ev_h["marcadorHong"] = int(new_h)
+            events.append(ev_h)
 
         self.high_water_score = (next_hw_c, next_hw_h)
         return events
@@ -2249,8 +2255,8 @@ def analyze_video_once(
                 )
                 break
 
-            # 1) Lectura del marcador oficial TV (OCR C++ en memoria cada ~0.25s; salta si no cambia)
-            if scoreboard.available and (video_ts - last_ocr_video_ts) >= 0.25:
+            # 1) Lectura del marcador oficial TV (OCR C++ en memoria cada ~0.18s; salta si no cambia)
+            if scoreboard.available and (video_ts - last_ocr_video_ts) >= 0.18:
                 last_ocr_video_ts = video_ts
                 score_events = scoreboard.process_frame(frame, video_ts)
                 if score_events:

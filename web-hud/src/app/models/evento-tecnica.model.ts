@@ -6,6 +6,8 @@ export interface EventoTecnica {
   tecnica: string;
   puntos: number;
   explicacion: string;
+  marcadorChung?: number;
+  marcadorHong?: number;
 }
 
 export interface EventoHistorial extends EventoTecnica {

@@ -35,38 +35,33 @@
   gap: 10px 12px;
 }
 
-.view-switcher {
+.btn-dash-link {
   display: inline-flex;
   align-items: center;
-  padding: 3px;
-  border-radius: 11px;
-  background: rgba(5, 9, 20, 0.8);
-  border: 1px solid var(--border-subtle);
-  gap: 2px;
-}
-
-.view-tab {
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  text-decoration: none;
   font-family: var(--font-sans);
   font-size: 0.76rem;
   font-weight: 700;
-  padding: 6px 11px;
-  border-radius: 8px;
-  cursor: pointer;
+  color: #e0f2fe;
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.25), rgba(139, 92, 246, 0.25));
+  border: 1px solid rgba(96, 165, 250, 0.4);
   transition: all 0.16s ease;
   white-space: nowrap;
 }
 
-.view-tab:hover {
-  color: var(--text-primary);
+.btn-dash-link svg {
+  width: 13px;
+  height: 13px;
 }
 
-.view-tab-active {
-  background: linear-gradient(135deg, rgba(37, 99, 235, 0.9), rgba(79, 70, 229, 0.9));
+.btn-dash-link:hover {
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.5), rgba(139, 92, 246, 0.45));
+  border-color: rgba(147, 197, 253, 0.75);
   color: #fff;
-  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35);
+  transform: translateY(-1px);
 }
 
 .brand {

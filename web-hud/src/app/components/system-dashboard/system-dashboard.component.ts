@@ -15,6 +15,7 @@ import {
   BrokerTelemetry,
   CloudVideoItem,
   DatasetClipItem,
+  EventoTecnica,
   StorageHealth,
   SystemLogEntry,
   WorkerStatus,
@@ -30,6 +31,28 @@ export interface ParsedClipMeta {
   points: number;
   timestampSec: number;
   videoTag: string;
+}
+
+export interface LatencySample {
+  label: string;
+  brokerMs: number;
+  storageMs: number;
+}
+
+export interface TechniqueStat {
+  name: string;
+  count: number;
+  points: number;
+  pct: number;
+  color: string;
+}
+
+export interface MomentumBar {
+  x: number;
+  y: number;
+  height: number;
+  competitor: 'CHUNG' | 'HONG';
+  tooltip: string;
 }
 
 @Component({
@@ -68,6 +91,10 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
   readonly datasetCount = signal<number>(0);
   readonly datasetClips = signal<DatasetClipItem[]>([]);
 
+  readonly latencyHistory = signal<LatencySample[]>([]);
+  readonly combatEvents = signal<EventoTecnica[]>([]);
+  readonly inspectedVideoId = signal<string | null>(null);
+
   readonly logs = signal<SystemLogEntry[]>([]);
   readonly selectedLayer = signal<string>('ALL');
   readonly layerFilters = ['ALL', 'AI', 'WORKER', 'BROKER', 'SSE', 'CACHE', 'STORAGE'];
@@ -92,9 +119,135 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     this.cloudVideos.reduce((acc, item) => acc + (item.sizeBytes || 0), 0)
   );
 
+  // --- Gráfica 1: Serie temporal SVG de latencia (Render vs Modal) ---
+  readonly latencyMaxMs = computed(() => {
+    const samples = this.latencyHistory();
+    const maxVal = samples.reduce((m, s) => Math.max(m, s.brokerMs, s.storageMs), 400);
+    return Math.max(500, Math.ceil(maxVal / 250) * 250);
+  });
+
+  readonly brokerLinePath = computed(() => this.buildSvgLine(this.latencyHistory().map((s) => s.brokerMs)));
+  readonly brokerAreaPath = computed(() => this.buildSvgArea(this.latencyHistory().map((s) => s.brokerMs)));
+  readonly storageLinePath = computed(() => this.buildSvgLine(this.latencyHistory().map((s) => s.storageMs)));
+  readonly storageAreaPath = computed(() => this.buildSvgArea(this.latencyHistory().map((s) => s.storageMs)));
+
+  readonly avgBrokerMs = computed(() => {
+    const arr = this.latencyHistory().map((s) => s.brokerMs).filter((v) => v > 0);
+    return arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
+  });
+
+  readonly avgStorageMs = computed(() => {
+    const arr = this.latencyHistory().map((s) => s.storageMs).filter((v) => v > 0);
+    return arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
+  });
+
+  // --- Gráfica 2: Donut CHUNG vs HONG + Barras de Técnicas ---
+  readonly scoreTotals = computed(() => {
+    const evs = this.combatEvents();
+    const lastOfficial = [...evs].reverse().find(
+      (e) => typeof e.marcadorChung === 'number' && typeof e.marcadorHong === 'number'
+    );
+    const chung = lastOfficial?.marcadorChung ?? evs.filter((e) => e.competidor === 'CHUNG').reduce((s, e) => s + (e.puntos || 0), 0);
+    const hong = lastOfficial?.marcadorHong ?? evs.filter((e) => e.competidor === 'HONG').reduce((s, e) => s + (e.puntos || 0), 0);
+    const total = Math.max(1, chung + hong);
+    const circumference = 2 * Math.PI * 46;
+    const chungDash = (chung / total) * circumference;
+    const hongDash = (hong / total) * circumference;
+    return {
+      chung,
+      hong,
+      hasData: evs.length > 0,
+      circumference,
+      chungDash,
+      hongDash,
+      chungPct: Math.round((chung / total) * 100),
+      hongPct: Math.round((hong / total) * 100),
+    };
+  });
+
+  readonly techniqueStats = computed<TechniqueStat[]>(() => {
+    const evs = this.combatEvents();
+    if (evs.length === 0) {
+      return [];
+    }
+    const palette = ['#38bdf8', '#fb7185', '#a78bfa', '#34d399', '#fbbf24', '#60a5fa'];
+    const map = new Map<string, { count: number; points: number }>();
+    for (const ev of evs) {
+      const key = ev.tecnica || 'Otra técnica';
+      const cur = map.get(key) || { count: 0, points: 0 };
+      cur.count += 1;
+      cur.points += ev.puntos || 0;
+      map.set(key, cur);
+    }
+    const maxCount = Math.max(1, ...Array.from(map.values()).map((v) => v.count));
+    return Array.from(map.entries())
+      .sort((a, b) => b[1].count - a[1].count)
+      .slice(0, 6)
+      .map(([name, val], idx) => ({
+        name,
+        count: val.count,
+        points: val.points,
+        pct: Math.round((val.count / maxCount) * 100),
+        color: palette[idx % palette.length],
+      }));
+  });
+
+  // --- Gráfica 3: Momentum de Impactos + Distribución de Logs por Capa ---
+  readonly momentumBars = computed<MomentumBar[]>(() => {
+    const evs = [...this.combatEvents()].sort((a, b) => (a.timestampVideo || 0) - (b.timestampVideo || 0));
+    if (evs.length === 0) {
+      return [];
+    }
+    const minT = Math.min(...evs.map((e) => e.timestampVideo || 0));
+    const maxT = Math.max(minT + 10, ...evs.map((e) => e.timestampVideo || 0));
+    const span = maxT - minT;
+    const midY = 62;
+
+    return evs.map((ev, i) => {
+      const ratio = span > 0 ? ((ev.timestampVideo || 0) - minT) / span : i / Math.max(1, evs.length - 1);
+      const x = 18 + ratio * 384;
+      const h = Math.min(50, Math.max(12, (ev.puntos || 1) * 10));
+      const isChung = ev.competidor === 'CHUNG';
+      return {
+        x,
+        y: isChung ? midY - h : midY + 2,
+        height: h,
+        competitor: isChung ? 'CHUNG' : 'HONG',
+        tooltip: `${this.formatVideoSec(ev.timestampVideo || 0)} · ${ev.competidor} +${ev.puntos} (${ev.tecnica})`,
+      };
+    });
+  });
+
+  readonly logLayerDistribution = computed(() => {
+    const all = this.logs();
+    if (all.length === 0) {
+      return [];
+    }
+    const colors: Record<string, string> = {
+      AI: '#10b981',
+      WORKER: '#8b5cf6',
+      BROKER: '#3b82f6',
+      CACHE: '#f59e0b',
+      STORAGE: '#38bdf8',
+      SSE: '#f43f5e',
+    };
+    const counts = new Map<string, number>();
+    for (const l of all) {
+      const k = (l.layer || 'BROKER').toUpperCase();
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([layer, count]) => ({
+        layer,
+        count,
+        pct: Math.max(4, Math.round((count / all.length) * 100)),
+        color: colors[layer] || '#94a3b8',
+      }));
+  });
+
   readonly parsedClips = computed<ParsedClipMeta[]>(() =>
     this.datasetClips().slice(0, 12).map((clip) => {
-      // Formato: <vid>_<ts*100>_<chung|hong>_p<delta>
       const m = clip.clipId.match(/^(.+)_(\d{4,7})_(chung|hong)_p(\d+)$/i);
       if (m) {
         return {
@@ -116,15 +269,14 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
   );
 
   ngOnInit(): void {
-    // Escuchar logs en vivo emitidos por SSE desde event-broker + eventos locales del HUD
     this.eventStream.sysLog$
       .pipe(takeUntil(this.destroy$))
       .subscribe((entry) => this.prependLogs([entry]));
 
-    // Si el broker aún no emitió sys_log (ej. versión previa), también reflejar técnicas/estados en vivo
     this.eventStream.eventos$
       .pipe(takeUntil(this.destroy$))
       .subscribe((ev) => {
+        this.combatEvents.update((list) => [...list, ev].slice(-120));
         this.prependLogs([
           {
             id: Date.now() + Math.floor(Math.random() * 1000),
@@ -162,25 +314,13 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     const tStorage = performance.now();
 
     const brokerReq$ = this.eventStream.getBrokerTelemetry().pipe(
-      catchError(() =>
-        // Fallback suave a /health si Render aún está desplegando /telemetry
-        this.eventStream.getBrokerHealth().pipe(
-          catchError(() => of(null))
-        )
-      )
+      catchError(() => this.eventStream.getBrokerHealth().pipe(catchError(() => of(null))))
     );
-
     const logsReq$ = this.eventStream.getBrokerLogs().pipe(
       catchError(() => of(null as SystemLogEntry[] | null))
     );
-
-    const storageReq$ = this.eventStream.getStorageHealth().pipe(
-      catchError(() => of(null))
-    );
-
-    const datasetReq$ = this.eventStream.getDatasetClips().pipe(
-      catchError(() => of(null))
-    );
+    const storageReq$ = this.eventStream.getStorageHealth().pipe(catchError(() => of(null)));
+    const datasetReq$ = this.eventStream.getDatasetClips().pipe(catchError(() => of(null)));
 
     forkJoin({
       broker: brokerReq$,
@@ -191,18 +331,21 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
       .pipe(takeUntil(this.destroy$))
       .subscribe(({ broker, logs, storage, dataset }) => {
         const now = performance.now();
+        const timeLabel = new Date().toLocaleTimeString('es-ES', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
         this.loading.set(false);
-        this.lastUpdatedAt.set(
-          new Date().toLocaleTimeString('es-ES', {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-          })
-        );
+        this.lastUpdatedAt.set(timeLabel);
+
+        let bMs = 0;
+        let sMs = 0;
 
         if (broker) {
           this.brokerOnline.set(true);
-          this.brokerLatencyMs.set(Math.round(now - tBroker));
+          bMs = Math.round(now - tBroker);
+          this.brokerLatencyMs.set(bMs);
           if ('uptimeSeconds' in broker) {
             this.brokerTelemetry.set(broker as BrokerTelemetry);
           } else {
@@ -227,12 +370,17 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
 
         if (storage) {
           this.storageOnline.set(true);
-          this.storageLatencyMs.set(Math.round(now - tStorage));
+          sMs = Math.round(now - tStorage);
+          this.storageLatencyMs.set(sMs);
           this.storageHealth.set(storage);
         } else {
           this.storageOnline.set(false);
           this.storageLatencyMs.set(null);
         }
+
+        this.latencyHistory.update((arr) =>
+          [...arr, { label: timeLabel, brokerMs: bMs, storageMs: sMs }].slice(-20)
+        );
 
         if (dataset) {
           this.datasetCount.set(dataset.count || 0);
@@ -241,19 +389,25 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
 
         if (logs && logs.length > 0) {
           this.prependLogs(logs);
-        } else if (!silent) {
-          this.prependLogs([
-            {
-              id: Date.now(),
-              timestamp: new Date().toISOString(),
-              layer: 'STORAGE',
-              level: storage ? 'OK' : 'WARN',
-              message: storage
-                ? `Health check OK · Broker ${this.brokerLatencyMs() ?? '-'}ms · Storage ${this.storageLatencyMs() ?? '-'}ms`
-                : 'Health check completado con advertencias de conectividad',
-              detail: `Clips IA en /dataset: ${this.datasetCount()} · Videos .mp4: ${this.cloudVideos.length}`,
-            },
-          ]);
+        }
+
+        // Cargar eventos cacheados del combate activo para poblar las gráficas de técnicas y momentum
+        const targetVid =
+          this.brokerTelemetry()?.currentSession?.videoId ||
+          Object.keys(this.brokerTelemetry()?.cachedVideos || {})[0] ||
+          this.currentVideoId ||
+          this.cloudVideos[0]?.videoId ||
+          null;
+        if (targetVid) {
+          this.inspectedVideoId.set(targetVid);
+          this.eventStream
+            .getCachedEvents(targetVid)
+            .pipe(catchError(() => of([] as EventoTecnica[])), takeUntil(this.destroy$))
+            .subscribe((cached) => {
+              if (cached && cached.length > 0) {
+                this.combatEvents.set(cached);
+              }
+            });
         }
 
         if (!silent) {
@@ -283,6 +437,9 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
       .pipe(takeUntil(this.destroy$))
       .subscribe({
         next: () => {
+          if (this.inspectedVideoId() === videoId) {
+            this.combatEvents.set([]);
+          }
           this.prependLogs([
             {
               id: Date.now(),
@@ -313,7 +470,7 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     const payload = {
       capturedAt: new Date().toISOString(),
       sseStatus: this.sseStatus,
-      currentVideoId: this.currentVideoId,
+      inspectedVideoId: this.inspectedVideoId(),
       broker: {
         online: this.brokerOnline(),
         latencyMs: this.brokerLatencyMs(),
@@ -382,6 +539,35 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     const s = Math.floor(safe % 60);
     const cs = Math.floor((safe - Math.floor(safe)) * 100);
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+  }
+
+  private buildSvgLine(values: number[]): string {
+    if (values.length === 0) {
+      return '';
+    }
+    const maxV = this.latencyMaxMs();
+    const padX = 14;
+    const width = 420 - padX * 2;
+    const topY = 12;
+    const baseY = 124;
+    const spanY = baseY - topY;
+
+    const pts = values.map((v, idx) => {
+      const x = values.length === 1 ? padX + width / 2 : padX + (idx / (values.length - 1)) * width;
+      const y = baseY - Math.min(1, Math.max(0, v / maxV)) * spanY;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    return `M ${pts.join(' L ')}`;
+  }
+
+  private buildSvgArea(values: number[]): string {
+    if (values.length < 2) {
+      return '';
+    }
+    const line = this.buildSvgLine(values);
+    const padX = 14;
+    const endX = 420 - padX;
+    return `${line} L ${endX},124 L ${padX},124 Z`;
   }
 
   private prependLogs(incoming: SystemLogEntry[]): void {
