@@ -1709,3 +1709,74 @@
   transform: translateY(-1px);
   border-color: rgba(148, 163, 184, 0.42);
 }
+
+.feedback-toast {
+  margin-bottom: 8px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  color: #a7f3d0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.item-sync {
+  border-left-color: #94a3b8 !important;
+  opacity: 0.88;
+}
+
+.item-pts-sync {
+  background: rgba(148, 163, 184, 0.2) !important;
+  color: #e2e8f0 !important;
+}
+
+.item-edit-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.85);
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+  margin-left: 4px;
+  transition: all 0.14s ease;
+}
+
+.item-edit-btn:hover {
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+
+.item-edit-btn.item-edit-done {
+  border-color: rgba(52, 211, 153, 0.55);
+  color: #6ee7b7;
+}
+
+.quick-fix-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.quick-fix-btn {
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  color: #e0f2fe;
+  border-radius: 7px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.quick-fix-btn:hover {
+  background: rgba(37, 99, 235, 0.45);
+  border-color: #60a5fa;
+}

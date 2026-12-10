@@ -52,6 +52,11 @@ try:
 except ImportError:
     digit_ocr = None
 
+try:
+    import continuous_learner
+except ImportError:
+    continuous_learner = None
+
 # Índices COCO Pose (17 keypoints)
 KP_LEFT_SHOULDER = 5
 KP_RIGHT_SHOULDER = 6
@@ -1063,11 +1068,12 @@ def locate_scoreboard_boxes(
                 dy = rcy - bcy
                 vert_ok = dx <= (0.05 * w_img) and (0.55 * bh) <= dy <= (2.4 * bh)
 
-                # Caso B: alineados horizontalmente (misma fila, lado a lado — OBS / torneos Chile)
+                # Caso B: alineados horizontalmente (misma fila con reloj/separador en medio — OBS / torneos Chile).
+                # Exigir separación >= 1.35 * bw para rechazar banners post-combate ("WINNER 2 - 0") con cajas pegadas.
                 max_h_span = 9.0 if prof == "HORIZONTAL_CHILE" else 5.5
                 horiz_ok = (
                     abs(bcy - rcy) <= (0.05 * h_img)
-                    and (0.65 * bw) <= abs(rcx - bcx) <= (max_h_span * bw)
+                    and (1.35 * bw) <= abs(rcx - bcx) <= (max_h_span * bw)
                 )
 
                 if prof == "WT_VERTICAL" and not vert_ok:
@@ -1394,8 +1400,9 @@ class ScoreboardEventEngine:
     para distinguir todas las formas oficiales de sumar puntos (faltas, puños, patadas, combos).
     """
 
-    def __init__(self, stable_frames: int = 3):
+    def __init__(self, stable_frames: int = 3, emit_sync_events: bool = False):
         self.stable_frames = max(2, int(stable_frames))
+        self.emit_sync_events = bool(emit_sync_events)
         self.confirmed_score: Optional[Tuple[int, int]] = None
         self.high_water_score: Optional[Tuple[int, int]] = None
         self._candidate_score: Optional[Tuple[int, int]] = None
@@ -1408,6 +1415,7 @@ class ScoreboardEventEngine:
         self._last_event_gamjeom: Dict[str, Tuple[float, int, Optional[int]]] = {}
         self._zero_streak_c: int = 0
         self._zero_streak_h: int = 0
+        self._downward_streak: int = 0
 
     def reset(self) -> None:
         self.confirmed_score = None
@@ -1422,6 +1430,7 @@ class ScoreboardEventEngine:
         self._last_event_gamjeom.clear()
         self._zero_streak_c = 0
         self._zero_streak_h = 0
+        self._downward_streak = 0
 
     def record_pose_context(self, competitor: str, technique_name: str, video_ts: float) -> None:
         """Guarda las acciones recientes de YOLOv8-pose para alinear el timestamp al impacto real."""
@@ -1518,12 +1527,51 @@ class ScoreboardEventEngine:
         if new_c == 0 and new_h == 0 and (hw_c > 0 or hw_h > 0):
             self.confirmed_score = (0, 0)
             self.high_water_score = (0, 0)
+            self._downward_streak = 0
             self._gamjeom_counts.clear()
             self._gamjeom_high_water.clear()
             self._gamjeom_increase_ts.clear()
             self._gamjeom_last_delta.clear()
             self._last_event_gamjeom.clear()
+            if self.emit_sync_events:
+                return [
+                    {
+                        "timestampVideo": round(float(video_ts), 2),
+                        "competidor": "CHUNG",
+                        "tecnica": "Inicio de nuevo round",
+                        "puntos": 0,
+                        "explicacion": "Marcador oficial reiniciado a 0 - 0 para el nuevo round.",
+                        "marcadorChung": 0,
+                        "marcadorHong": 0,
+                    }
+                ]
             return []
+
+        # Corrección sostenida a la baja (ej. anulación por Video Replay / mesa durante >= 14 lecturas ~2.5s)
+        if (new_c < hw_c or new_h < hw_h) and (new_c <= hw_c and new_h <= hw_h):
+            self._downward_streak += 1
+            if self._downward_streak >= 14:
+                self._downward_streak = 0
+                self.high_water_score = (new_c, new_h)
+                self.confirmed_score = (new_c, new_h)
+                if self.emit_sync_events:
+                    adjusted_side = "CHUNG" if new_c < hw_c else "HONG"
+                    return [
+                        {
+                            "timestampVideo": round(float(video_ts), 2),
+                            "competidor": adjusted_side,
+                            "tecnica": "Ajuste oficial del marcador",
+                            "puntos": 0,
+                            "explicacion": (
+                                f"Corrección oficial del marcador (mesa / Video Replay): "
+                                f"CHUNG {new_c} - {new_h} HONG."
+                            ),
+                            "marcadorChung": int(new_c),
+                            "marcadorHong": int(new_h),
+                        }
+                    ]
+            return []
+        self._downward_streak = 0
 
         # Ignorar saltos imposibles de OCR (ej. 15 -> 41 por dígito mal leído)
         if (new_c - hw_c) > 5 or (new_h - hw_h) > 5:
@@ -1641,7 +1689,7 @@ class BroadcastScoreboardTracker:
     """
 
     def __init__(self, stable_frames: int = 3, profile: str = "AUTO"):
-        self.engine = ScoreboardEventEngine(stable_frames=stable_frames)
+        self.engine = ScoreboardEventEngine(stable_frames=stable_frames, emit_sync_events=True)
         self.profile = (profile or "AUTO").strip().upper()
         self.blue_box: Optional[Tuple[int, int, int, int]] = None
         self.red_box: Optional[Tuple[int, int, int, int]] = None
@@ -2499,6 +2547,7 @@ def refine_score_events_with_retro_window(
     video_id: str = "",
     scoreboard_engine: Optional[ScoreboardEventEngine] = None,
     scoreboard_ts: Optional[float] = None,
+    feedback_learner: Optional[object] = None,
 ) -> int:
     """
     Análisis retroactivo de alta frecuencia sobre los últimos ~2.6s previos a un punto oficial:
@@ -2508,6 +2557,8 @@ def refine_score_events_with_retro_window(
     Retorna la cantidad de clips guardados para dataset.
     """
     if not score_events or not window_frames or action_net is None:
+        return 0
+    if not any(int(ev.get("puntos") or 0) > 0 for ev in score_events):
         return 0
 
     # Submuestrear suavemente si la ventana supera 20 frames (mantiene ~8-12 FPS efectivos en ~0.4s CPU)
@@ -2563,6 +2614,8 @@ def refine_score_events_with_retro_window(
     for ev in score_events:
         comp_label = str(ev.get("competidor") or "CHUNG")
         delta = int(ev.get("puntos") or 0)
+        if delta <= 0:
+            continue
         gamjeom_active = str(ev.get("tecnica") or "") == "Gam-jeom del rival"
         gj_delta = 1 if gamjeom_active else 0
         opp_gj_total: Optional[int] = None
@@ -2645,7 +2698,9 @@ def refine_score_events_with_retro_window(
                     spin_score=kin.spin_score,
                 ):
                     clips_saved += 1
-            elif cloud_dataset_api:
+                    if feedback_learner is not None and hasattr(feedback_learner, "notify_auto_clip_saved"):
+                        feedback_learner.notify_auto_clip_saved(auto_verified)
+            if cloud_dataset_api:
                 cid, npz_b, jpg_b = _build_training_clip_bytes(
                     video_id=video_id,
                     competitor=comp_label,
@@ -2661,7 +2716,8 @@ def refine_score_events_with_retro_window(
                     spin_score=kin.spin_score,
                 )
                 _upload_clip_to_modal_async(cloud_dataset_api, cid, npz_b, jpg_b, auto_verified)
-                clips_saved += 1
+                if not save_clips_dir:
+                    clips_saved += 1
 
     return clips_saved
 
@@ -3013,6 +3069,10 @@ def main() -> int:
     local_events_sent = 0
 
     watcher: Optional[SessionWatcher] = None
+    learner: Optional[object] = None
+    local_dataset_dir = (
+        str(continuous_learner.DEFAULT_LOCAL_DATASET_DIR) if continuous_learner is not None else None
+    )
     applied_revision = 0
     if follow_remote:
         watcher = SessionWatcher(args.endpoint)
@@ -3026,6 +3086,15 @@ def main() -> int:
             f"[SYNC] Escuchando cambios de URL y seek en {watcher.session_url}",
             flush=True,
         )
+        if continuous_learner is not None and action_clf is not None:
+            learner = continuous_learner.ContinuousFeedbackLearner(
+                events_endpoint=args.endpoint,
+                action_clf=action_clf,
+                status_callback=lambda st, msg: notify_worker_status(
+                    args.endpoint, st, msg, video_id=current_vid, revision=applied_revision
+                ),
+            )
+            learner.start()
 
     cap: Optional[cv2.VideoCapture] = None
     is_live = False
@@ -3255,11 +3324,12 @@ def main() -> int:
                         conf=args.conf,
                         kp_conf=args.kp_conf,
                         pose_imgsz=480,
-                        save_clips_dir=None,
+                        save_clips_dir=local_dataset_dir,
                         cloud_dataset_api=DEFAULT_CLOUD_DATASET_API,
                         video_id=current_vid,
                         scoreboard_engine=scoreboard.engine,
                         scoreboard_ts=video_ts,
+                        feedback_learner=learner,
                     )
                 for ev in score_events:
                     if args.offset != 0.0:
@@ -3338,6 +3408,8 @@ def main() -> int:
     finally:
         if watcher is not None:
             watcher.stop()
+        if learner is not None and hasattr(learner, "stop"):
+            learner.stop()
         if cap is not None:
             cap.release()
         if args.show:

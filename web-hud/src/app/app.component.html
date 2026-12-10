@@ -273,6 +273,10 @@
             }
           </div>
 
+          @if (feedbackToast()) {
+            <div class="feedback-toast" role="status">{{ feedbackToast() }}</div>
+          }
+
           <div class="history-list">
             @if (history().length === 0) {
               <div class="history-empty">
@@ -284,22 +288,51 @@
               @for (item of history(); track item.id) {
                 <article
                   class="history-item history-item-clickable"
-                  [class.item-chung]="item.competidor === 'CHUNG'"
-                  [class.item-hong]="item.competidor === 'HONG'"
+                  [class.item-chung]="item.competidor === 'CHUNG' && item.puntos > 0"
+                  [class.item-hong]="item.competidor === 'HONG' && item.puntos > 0"
+                  [class.item-sync]="item.puntos <= 0"
                   (click)="item.timestampVideo > 0 && seekToImpact(item.timestampVideo)"
                   [title]="item.timestampVideo > 0 ? 'Clic para repetir jugada en ' + formatSeconds(item.timestampVideo) : ''"
                 >
                   <div class="item-top">
                     <span class="item-comp">
-                      {{ item.competidor === 'CHUNG' ? 'CHUNG' : 'HONG' }}
+                      {{ item.puntos <= 0 ? 'MARCADOR' : item.competidor }}
                     </span>
                     <span class="item-meta">
                       {{ item.timestampVideo > 0 ? formatSeconds(item.timestampVideo) : item.recibidoEn }}
                     </span>
-                    <span class="item-pts">+{{ item.puntos }}</span>
+                    @if (item.puntos > 0) {
+                      <span class="item-pts">+{{ item.puntos }}</span>
+                      <button
+                        type="button"
+                        class="item-edit-btn"
+                        [class.item-edit-done]="item.corregido"
+                        (click)="toggleEditItem(item.id, $event)"
+                        title="Corregir esta acción para que la IA aprenda"
+                        aria-label="Corregir acción"
+                      >
+                        {{ item.corregido ? '✓' : '✎' }}
+                      </button>
+                    } @else {
+                      <span class="item-pts item-pts-sync">{{ item.marcadorChung ?? 0 }}-{{ item.marcadorHong ?? 0 }}</span>
+                    }
                   </div>
                   <div class="item-tech">{{ item.tecnica }}</div>
                   <p class="item-exp">{{ item.explicacion }}</p>
+
+                  @if (editingItemId() === item.id) {
+                    <div class="quick-fix-bar" (click)="$event.stopPropagation()">
+                      @for (opt of quickCorrectionOptions; track opt.label) {
+                        <button
+                          type="button"
+                          class="quick-fix-btn"
+                          (click)="applyQuickCorrection(item, opt, $event)"
+                        >
+                          {{ opt.short }}
+                        </button>
+                      }
+                    </div>
+                  }
                 </article>
               }
             }

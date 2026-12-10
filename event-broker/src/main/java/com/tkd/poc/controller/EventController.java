@@ -64,13 +64,30 @@ public class EventController {
             String detail
     ) {}
 
+    public record FeedbackEntry(
+            long id,
+            String timestamp,
+            String videoId,
+            Double timestampVideo,
+            String competidor,
+            String tecnicaOriginal,
+            String tecnicaCorregida,
+            String actionLabel,
+            Integer puntos,
+            Integer marcadorChungReal,
+            Integer marcadorHongReal,
+            boolean triggerRetrain
+    ) {}
+
     // Multicast reactivo no bloqueante: clientes lentos nunca frenan al worker ni al resto de clientes
     private final Sinks.Many<ServerSentEvent<Object>> eventSink =
             Sinks.many().multicast().directBestEffort();
     private final ConcurrentLinkedDeque<StoredSseEvent> replayBuffer = new ConcurrentLinkedDeque<>();
     private final ConcurrentLinkedDeque<SystemLogEntry> systemLogs = new ConcurrentLinkedDeque<>();
+    private final ConcurrentLinkedDeque<FeedbackEntry> feedbackEntries = new ConcurrentLinkedDeque<>();
     private final AtomicLong eventIdSeq = new AtomicLong(0);
     private final AtomicLong logIdSeq = new AtomicLong(0);
+    private final AtomicLong feedbackIdSeq = new AtomicLong(0);
     private final AtomicLong totalEventsIngested = new AtomicLong(0);
     private final AtomicInteger activeSseClients = new AtomicInteger(0);
     private final long startedAtMs = System.currentTimeMillis();
@@ -128,6 +145,7 @@ public class EventController {
         snapshot.put("replayBufferSize", replayBuffer.size());
         snapshot.put("totalEventsIngested", totalEventsIngested.get());
         snapshot.put("cachedVideos", cachedCounts);
+        snapshot.put("feedbackCount", feedbackEntries.size());
         snapshot.put("currentSession", currentSession.get());
         snapshot.put("workerStatus", currentWorkerStatus.get());
         return Mono.just(ResponseEntity.ok(snapshot));
@@ -138,6 +156,91 @@ public class EventController {
         List<SystemLogEntry> latestFirst = new ArrayList<>(systemLogs);
         latestFirst.sort(Comparator.comparingLong(SystemLogEntry::id).reversed());
         return Mono.just(ResponseEntity.ok(latestFirst));
+    }
+
+    @PostMapping("/feedback")
+    public Mono<ResponseEntity<FeedbackEntry>> registrarFeedback(@RequestBody FeedbackEntry req) {
+        if (req == null) {
+            return Mono.just(ResponseEntity.badRequest().build());
+        }
+        long id = feedbackIdSeq.incrementAndGet();
+        String vid = req.videoId() != null ? req.videoId().trim()
+                : (currentSession.get() != null && currentSession.get().videoId() != null ? currentSession.get().videoId() : "");
+        String comp = req.competidor() != null ? req.competidor().trim().toUpperCase() : "CHUNG";
+        String orig = req.tecnicaOriginal() != null ? req.tecnicaOriginal().trim() : "";
+        String corr = req.tecnicaCorregida() != null ? req.tecnicaCorregida().trim() : "";
+        String label = req.actionLabel() != null ? req.actionLabel().trim().toUpperCase() : "";
+
+        FeedbackEntry saved = new FeedbackEntry(
+                id,
+                Instant.now().toString(),
+                vid,
+                req.timestampVideo() != null ? req.timestampVideo() : 0.0,
+                comp,
+                orig,
+                corr,
+                label,
+                req.puntos(),
+                req.marcadorChungReal(),
+                req.marcadorHongReal(),
+                req.triggerRetrain()
+        );
+        feedbackEntries.addLast(saved);
+        while (feedbackEntries.size() > 200) {
+            feedbackEntries.pollFirst();
+        }
+
+        // Actualizar también el evento en caché VOD para que futuras recargas muestren la corrección
+        if (!vid.isEmpty() && !corr.isEmpty() && saved.timestampVideo() != null && saved.timestampVideo() > 0) {
+            CopyOnWriteArrayList<EventoTecnica> list = vodCache.get(vid);
+            if (list != null) {
+                for (int i = 0; i < list.size(); i++) {
+                    EventoTecnica ev = list.get(i);
+                    if (ev.timestampVideo() != null
+                            && Math.abs(ev.timestampVideo() - saved.timestampVideo()) <= 1.2
+                            && (ev.competidor() == null || ev.competidor().equalsIgnoreCase(comp))) {
+                        int newPts = saved.puntos() != null ? saved.puntos() : (ev.puntos() != null ? ev.puntos() : 0);
+                        Integer newC = saved.marcadorChungReal() != null ? saved.marcadorChungReal() : ev.marcadorChung();
+                        Integer newH = saved.marcadorHongReal() != null ? saved.marcadorHongReal() : ev.marcadorHong();
+                        list.set(i, new EventoTecnica(
+                                ev.timestampVideo(),
+                                ev.competidor(),
+                                corr,
+                                newPts,
+                                "Corregido manualmente por el usuario (" + corr + ") · usado para entrenar la IA.",
+                                newC,
+                                newH
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        String msg = saved.triggerRetrain()
+                ? "Reentrenamiento IA solicitado manualmente (#" + id + ")"
+                : "Feedback humano #" + id + ": " + comp + " " + (orig.isEmpty() ? "" : orig + " → ")
+                + (corr.isEmpty() ? label : corr) + " (t=" + saved.timestampVideo() + "s)";
+        recordSystemLog("AI", "OK", msg, "label=" + label + " videoId=" + vid);
+        return Mono.just(ResponseEntity.ok(saved));
+    }
+
+    @GetMapping("/feedback")
+    public Mono<ResponseEntity<List<FeedbackEntry>>> listarFeedback(
+            @RequestParam(name = "sinceId", required = false, defaultValue = "0") long sinceId
+    ) {
+        List<FeedbackEntry> out = new ArrayList<>();
+        for (FeedbackEntry entry : feedbackEntries) {
+            if (entry.id() > sinceId) {
+                out.add(entry);
+            }
+        }
+        if (sinceId <= 0) {
+            out.sort(Comparator.comparingLong(FeedbackEntry::id).reversed());
+        } else {
+            out.sort(Comparator.comparingLong(FeedbackEntry::id));
+        }
+        return Mono.just(ResponseEntity.ok(out));
     }
 
     @PostMapping("/sesion")

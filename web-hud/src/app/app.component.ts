@@ -25,6 +25,7 @@ import {
   takeUntil,
 } from 'rxjs';
 import {
+  ActionClassLabel,
   CloudVideoItem,
   EventoHistorial,
   EventoTecnica,
@@ -99,6 +100,23 @@ export class AppComponent implements OnInit, OnDestroy {
 
   readonly pendingQueue = signal<EventoTecnica[]>([]);
   readonly history = signal<EventoHistorial[]>([]);
+  readonly editingItemId = signal<number | null>(null);
+  readonly feedbackToast = signal<string | null>(null);
+
+  readonly quickCorrectionOptions: Array<{
+    short: string;
+    label: ActionClassLabel | 'GAMJEOM';
+    tecnica: string;
+    puntos: number;
+  }> = [
+    { short: 'Peto +2', label: 'DIRECT_BODY', tecnica: 'Patada al peto', puntos: 2 },
+    { short: 'Cabeza +3', label: 'DIRECT_HEAD', tecnica: 'Patada a la cabeza', puntos: 3 },
+    { short: 'Giro Peto', label: 'SPIN_BODY', tecnica: 'Patada con giro al peto', puntos: 4 },
+    { short: 'Giro Cabeza', label: 'SPIN_HEAD', tecnica: 'Patada con giro a la cabeza', puntos: 5 },
+    { short: 'Puño +1', label: 'PUNCH', tecnica: 'Puño al peto', puntos: 1 },
+    { short: 'Gam-jeom +1', label: 'GAMJEOM', tecnica: 'Gam-jeom del rival', puntos: 1 },
+    { short: 'Combo', label: 'COMBO', tecnica: 'Combinación puntuable', puntos: 3 },
+  ];
 
   readonly chungScore = computed(() => {
     const hist = this.history();
@@ -731,6 +749,53 @@ export class AppComponent implements OnInit, OnDestroy {
   clearHistory(): void {
     this.history.set([]);
     this.pendingQueue.set([]);
+    this.editingItemId.set(null);
+  }
+
+  toggleEditItem(id: number, ev: Event): void {
+    ev.stopPropagation();
+    this.editingItemId.update((cur) => (cur === id ? null : id));
+  }
+
+  applyQuickCorrection(
+    item: EventoHistorial,
+    opt: { short: string; label: ActionClassLabel | 'GAMJEOM'; tecnica: string; puntos: number },
+    ev: Event
+  ): void {
+    ev.stopPropagation();
+    const vid = this.currentVideoId() || '';
+    this.history.update((list) =>
+      list.map((h) =>
+        h.id === item.id
+          ? {
+              ...h,
+              tecnica: opt.tecnica,
+              puntos: opt.puntos,
+              explicacion: `Corregido manualmente (${opt.tecnica}) · enviado para entrenar la IA.`,
+              corregido: true,
+            }
+          : h
+      )
+    );
+    this.editingItemId.set(null);
+    this.feedbackToast.set(`✓ IA aprendiendo: ${item.competidor} → ${opt.tecnica}`);
+    setTimeout(() => this.feedbackToast.set(null), 3500);
+
+    this.eventStream
+      .submitFeedback({
+        videoId: vid,
+        timestampVideo: item.timestampVideo || 0,
+        competidor: item.competidor,
+        tecnicaOriginal: item.tecnica,
+        tecnicaCorregida: opt.tecnica,
+        actionLabel: opt.label,
+        puntos: opt.puntos,
+        marcadorChungReal: item.marcadorChung,
+        marcadorHongReal: item.marcadorHong,
+        triggerRetrain: false,
+      })
+      .pipe(catchError(() => of(null)), takeUntil(this.destroy$))
+      .subscribe();
   }
 
   reanalyzeCurrentVideo(): void {
@@ -939,6 +1004,11 @@ export class AppComponent implements OnInit, OnDestroy {
     };
 
     this.history.update((items) => [entry, ...items].slice(0, 50));
+
+    // Eventos de sincronización (ej. Inicio de nuevo round 0-0 / Ajuste oficial) actualizan el marcador sin tapar el video
+    if ((evento.puntos ?? 0) <= 0) {
+      return;
+    }
 
     this.clearHudTimers();
     this.hudFadingOut.set(false);

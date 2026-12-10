@@ -22,6 +22,22 @@ export interface EventoHistorial extends EventoTecnica {
   id: number;
   recibidoEn: string;
   origen: 'LIVE/TEST' | 'SYNC VOD';
+  corregido?: boolean;
+}
+
+export interface FeedbackEntry {
+  id?: number;
+  timestamp?: string;
+  videoId: string;
+  timestampVideo: number;
+  competidor: Competidor;
+  tecnicaOriginal: string;
+  tecnicaCorregida: string;
+  actionLabel: ActionClassLabel | 'GAMJEOM';
+  puntos?: number;
+  marcadorChungReal?: number;
+  marcadorHongReal?: number;
+  triggerRetrain?: boolean;
 }
 
 export interface SesionVideo {

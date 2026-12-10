@@ -6,6 +6,7 @@
 !vision-worker/models/digit_cnn.pt
 **/cookies.txt
 **/cookies*.txt
+vision-worker/dataset/
 
 # Java / Maven
 **/target/

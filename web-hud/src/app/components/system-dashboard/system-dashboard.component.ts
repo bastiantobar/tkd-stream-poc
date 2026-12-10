@@ -20,6 +20,7 @@ import {
   DatasetClipItem,
   DatasetModelMeta,
   EventoTecnica,
+  FeedbackEntry,
   ScoreboardProfile,
   StorageHealth,
   SystemLogEntry,
@@ -114,6 +115,7 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
   readonly modelMeta = signal<DatasetModelMeta | null>(null);
   readonly autoLearnState = signal<AutoLearnState | null>(null);
   readonly datasetClips = signal<DatasetClipItem[]>([]);
+  readonly humanFeedback = signal<FeedbackEntry[]>([]);
   readonly savingClipId = signal<string | null>(null);
   readonly retraining = signal<boolean>(false);
   readonly retrainMessage = signal<string | null>(null);
@@ -363,15 +365,17 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     );
     const storageReq$ = this.eventStream.getStorageHealth().pipe(catchError(() => of(null)));
     const datasetReq$ = this.eventStream.getDatasetClips().pipe(catchError(() => of(null)));
+    const feedbackReq$ = this.eventStream.getFeedbackList().pipe(catchError(() => of([] as FeedbackEntry[])));
 
     forkJoin({
       broker: brokerReq$,
       logs: logsReq$,
       storage: storageReq$,
       dataset: datasetReq$,
+      feedback: feedbackReq$,
     })
       .pipe(takeUntil(this.destroy$))
-      .subscribe(({ broker, logs, storage, dataset }) => {
+      .subscribe(({ broker, logs, storage, dataset, feedback }) => {
         const now = performance.now();
         const timeLabel = new Date().toLocaleTimeString('es-ES', {
           hour: '2-digit',
@@ -430,6 +434,9 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
           this.modelMeta.set(dataset.modelMeta || null);
           this.autoLearnState.set(dataset.autoLearn || null);
           this.datasetClips.set(dataset.clips || []);
+        }
+        if (feedback && feedback.length >= 0) {
+          this.humanFeedback.set(feedback);
         }
 
         if (logs && logs.length > 0) {
@@ -534,7 +541,43 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
 
   retrainModelInCloud(): void {
     this.retraining.set(true);
-    this.retrainMessage.set('Iniciando entrenamiento de TkdTemporalNet en Modal (6 vCPU, $0)...');
+    this.retrainMessage.set('Iniciando entrenamiento de TkdTemporalNet...');
+
+    const fallbackToWorker = (): void => {
+      this.eventStream
+        .submitFeedback({
+          videoId: this.inspectedVideoId() || '',
+          timestampVideo: 0,
+          competidor: 'CHUNG',
+          tecnicaOriginal: '',
+          tecnicaCorregida: '',
+          actionLabel: 'DIRECT_BODY',
+          triggerRetrain: true,
+        })
+        .pipe(takeUntil(this.destroy$))
+        .subscribe({
+          next: () => {
+            this.retrainMessage.set(
+              'Reentrenamiento disparado en el Worker activo (hot-reload automático en ~10s)...'
+            );
+            setTimeout(() => {
+              this.retraining.set(false);
+              this.refreshAll(true);
+              setTimeout(() => this.retrainMessage.set(null), 5000);
+            }, 10000);
+          },
+          error: () => {
+            this.retraining.set(false);
+            this.retrainMessage.set('No se pudo solicitar el reentrenamiento.');
+          },
+        });
+    };
+
+    if (!this.storageOnline()) {
+      fallbackToWorker();
+      return;
+    }
+
     this.eventStream
       .triggerRetrainActionNet()
       .pipe(takeUntil(this.destroy$))
@@ -560,10 +603,7 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
             setTimeout(() => this.retrainMessage.set(null), 4500);
           }, 22000);
         },
-        error: () => {
-          this.retraining.set(false);
-          this.retrainMessage.set('No se pudo iniciar el reentrenamiento en Modal.');
-        },
+        error: () => fallbackToWorker(),
       });
   }
 

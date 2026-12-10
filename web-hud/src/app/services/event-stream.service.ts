@@ -8,6 +8,7 @@ import {
   CloudVideoItem,
   DatasetResponse,
   EventoTecnica,
+  FeedbackEntry,
   ScoreboardProfile,
   SesionVideo,
   StorageHealth,
@@ -310,6 +311,14 @@ export class EventStreamService {
       {},
       { headers: this.buildAdminHeaders() }
     );
+  }
+
+  submitFeedback(payload: FeedbackEntry): Observable<FeedbackEntry> {
+    return this.http.post<FeedbackEntry>(`${this.brokerBaseUrl}/feedback`, payload);
+  }
+
+  getFeedbackList(): Observable<FeedbackEntry[]> {
+    return this.http.get<FeedbackEntry[]>(`${this.brokerBaseUrl}/feedback`);
   }
 
   getAdminKey(): string {

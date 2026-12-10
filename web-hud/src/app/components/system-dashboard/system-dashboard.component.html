@@ -661,20 +661,38 @@
           </span>
         </div>
         <div class="dataset-head-actions">
-          <span class="count-chip">{{ labeledCount() }} / {{ datasetCount() }} etiquetados</span>
+          <span class="count-chip">{{ humanFeedback().length }} correcciones en vivo</span>
+          <span class="count-chip">{{ labeledCount() }} / {{ datasetCount() }} clips Modal</span>
           <button
             type="button"
             class="dash-btn dash-btn-retrain"
-            [disabled]="retraining() || datasetCount() === 0"
+            [disabled]="retraining()"
             (click)="retrainModelInCloud()"
           >
-            {{ retraining() ? 'Entrenando...' : 'Reentrenar IA en Nube' }}
+            {{ retraining() ? 'Entrenando...' : 'Reentrenar IA ahora' }}
           </button>
         </div>
       </div>
 
       @if (retrainMessage()) {
         <div class="retrain-banner">{{ retrainMessage() }}</div>
+      }
+
+      @if (humanFeedback().length > 0) {
+        <div class="cache-list" style="margin-bottom: 14px;">
+          @for (fb of humanFeedback().slice(0, 8); track fb.id) {
+            <div class="cache-row">
+              <div>
+                <strong class="mono">{{ fb.competidor }} · {{ fb.tecnicaCorregida || fb.actionLabel }}</strong>
+                <span class="cache-count">
+                  {{ fb.videoId || '-' }} · t={{ formatVideoSec(fb.timestampVideo || 0) }}
+                  @if (fb.tecnicaOriginal) { · antes: {{ fb.tecnicaOriginal }} }
+                </span>
+              </div>
+              <span class="count-chip">{{ fb.triggerRetrain ? 'RETRAIN' : fb.actionLabel }}</span>
+            </div>
+          }
+        </div>
       }
 
       @if (parsedClips().length === 0) {

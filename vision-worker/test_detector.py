@@ -533,6 +533,59 @@ def test_referee_gamjeom_signal_detection() -> None:
     assert ref.dark_pants_ratio >= 0.25
 
 
+def test_round_reset_downward_sync_and_continuous_learner() -> None:
+    import tempfile
+    from pathlib import Path
+    import continuous_learner
+
+    # 1) Round reset (0-0) y ajuste sostenido a la baja con emit_sync_events=True
+    sb = detector.ScoreboardEventEngine(stable_frames=2, emit_sync_events=True)
+    sb.update(0, 0, video_ts=1.0)
+    sb.update(0, 0, video_ts=1.2)
+    sb.update(4, 0, video_ts=5.0)
+    sb.update(4, 0, video_ts=5.2)
+    sb.update(4, 0, video_ts=5.4)
+    sb.update(4, 0, video_ts=5.6)
+    assert sb.high_water_score == (4, 0)
+
+    # Anulación oficial sostenida 4-0 -> 2-0 (14 lecturas)
+    adj_evs = []
+    for i in range(16):
+        adj_evs = sb.update(2, 0, video_ts=10.0 + i * 0.2)
+        if adj_evs:
+            break
+    assert len(adj_evs) == 1 and adj_evs[0]["puntos"] == 0
+    assert adj_evs[0]["marcadorChung"] == 2 and adj_evs[0]["marcadorHong"] == 0
+    assert sb.high_water_score == (2, 0)
+
+    # Reinicio limpio de round 2-0 -> 0-0 emite evento sync 0-0
+    sb.update(0, 0, video_ts=50.0)
+    reset_evs = sb.update(0, 0, video_ts=50.2)
+    assert len(reset_evs) == 1 and reset_evs[0]["tecnica"] == "Inicio de nuevo round"
+    assert reset_evs[0]["marcadorChung"] == 0 and reset_evs[0]["marcadorHong"] == 0
+
+    # 2) ContinuousFeedbackLearner empareja corrección humana con clip .npz y guarda labels.json
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ds = Path(tmpdir)
+        (ds / "buJlFf52kSQ_117783_chung_p3.npz").write_bytes(b"fake")
+        learner = continuous_learner.ContinuousFeedbackLearner(
+            events_endpoint="http://127.0.0.1:9999/api/eventos",
+            dataset_dir=ds,
+            human_threshold=5,
+        )
+        triggered = learner.apply_feedback_item(
+            {
+                "videoId": "buJlFf52kSQ",
+                "timestampVideo": 1178.1,
+                "competidor": "CHUNG",
+                "actionLabel": "DIRECT_HEAD",
+            }
+        )
+        assert triggered is False
+        labels = learner._load_labels()
+        assert labels.get("buJlFf52kSQ_117783_chung_p3") == "DIRECT_HEAD"
+
+
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
     test_body_and_head_kick_rules_and_cooldown()
@@ -541,4 +594,5 @@ if __name__ == "__main__":
     test_youtube_cookies_and_live_reconnect()
     test_action_net_and_spin_disambiguation()
     test_referee_gamjeom_signal_detection()
+    test_round_reset_downward_sync_and_continuous_learner()
     print("[OK] Todas las pruebas de vision-worker pasaron correctamente.")

@@ -654,6 +654,14 @@ class ActionNetInference:
     def available(self) -> bool:
         return self._pt_model is not None or self._ov_compiled is not None
 
+    def reload(self, model_path: Optional[str] = None) -> bool:
+        """Recarga los pesos entrenados en caliente (hot-reload) sin reiniciar el worker."""
+        target = model_path or (str(self.model_path) if self.model_path is not None else None)
+        self._pt_model = None
+        self._ov_compiled = None
+        self._load(target)
+        return self.available
+
     def predict(self, kps_seq: np.ndarray) -> Optional[Tuple[str, float, Dict[str, float]]]:
         """Devuelve (clase_predicha, confianza, probs_dict) en < 1 ms."""
         if not self.available:
@@ -806,11 +814,19 @@ def resolve_technique_classification(
                 f"Patada al peto (+2) más penalización (Gam-jeom) a {opponent} (+1){ref_confirm} = +3 puntos "
                 f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
             )
-        if valid_pose and not ankle_near_head and nn_head_ratio < 0.72:
+        clear_body_plus_punch = bool(
+            kinematics is not None
+            and kinematics.valid_frames >= 5
+            and kinematics.max_ankle_above_hip >= 0.04
+            and kinematics.max_wrist_ext >= 0.78
+            and not ankle_near_head
+            and nn_head_ratio < 0.40
+        )
+        if clear_body_plus_punch:
             return (
                 "Combinación peto + puño",
-                f"Combinación puntuable (+3 pts: patada al peto + puño o penalización) sin impacto alto "
-                f"al casco confirmada por el marcador oficial (marcador: {new_total}).",
+                f"Combinación puntuable (+3 pts: patada al peto + puño) confirmada en video y marcador oficial "
+                f"(marcador: {new_total}).",
             )
         return (
             "Patada a la cabeza",
