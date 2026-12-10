@@ -281,8 +281,13 @@
             @if (history().length === 0) {
               <div class="history-empty">
                 <div class="empty-icon" aria-hidden="true">🥋</div>
-                <p>Sin puntos registrados todavía</p>
-                <span>Cuando suba el marcador verás aquí cada patada, puño o Gam-jeom explicado.</span>
+                @if (pendingQueue().length > 0) {
+                  <p>{{ pendingQueue().length }} jugadas detectadas en cola</p>
+                  <span>La próxima tarjeta aparecerá en <strong>{{ formatSeconds(pendingQueue()[0].timestampVideo) }}</strong>.</span>
+                } @else {
+                  <p>Sin puntos registrados todavía</p>
+                  <span>Cuando suba el marcador verás aquí cada patada, puño o Gam-jeom explicado.</span>
+                }
               </div>
             } @else {
               @for (item of history(); track item.id) {

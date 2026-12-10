@@ -913,8 +913,12 @@ export class AppComponent implements OnInit, OnDestroy {
     const nowTime = this.safeGetPlayerTime();
     const effectiveTs = evento.timestampVideo + this.syncOffsetSec();
     if (nowTime >= effectiveTs) {
-      if (nowTime - effectiveTs <= 4.5) {
+      const lagSec = nowTime - effectiveTs;
+      if (lagSec <= 12.0) {
         this.displayEvent(evento, 'SYNC VOD');
+      } else if (lagSec <= 90.0) {
+        // Evento reciente de este tramo que llegó tarde (ej. tras seek): registrar en historial/marcador sin tapar video
+        this.appendHistoryOnly(evento, 'SYNC VOD');
       }
       return;
     }
@@ -989,6 +993,29 @@ export class AppComponent implements OnInit, OnDestroy {
         this.displayEvent(ev, 'SYNC VOD');
       }
     }
+  }
+
+  private appendHistoryOnly(evento: EventoTecnica, origen: 'LIVE/TEST' | 'SYNC VOD'): void {
+    const isDup = this.history().some(
+      (h) =>
+        h.competidor === evento.competidor &&
+        h.tecnica === evento.tecnica &&
+        Math.abs((h.timestampVideo ?? 0) - (evento.timestampVideo ?? 0)) < 0.75
+    );
+    if (isDup) {
+      return;
+    }
+    const entry: EventoHistorial = {
+      ...evento,
+      id: this.historySeq++,
+      recibidoEn: new Date().toLocaleTimeString('es-ES', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }),
+      origen,
+    };
+    this.history.update((items) => [entry, ...items].slice(0, 50));
   }
 
   private displayEvent(evento: EventoTecnica, origen: 'LIVE/TEST' | 'SYNC VOD'): void {
