@@ -1416,6 +1416,7 @@ class ScoreboardEventEngine:
         self._zero_streak_c: int = 0
         self._zero_streak_h: int = 0
         self._downward_streak: int = 0
+        self._last_kick_info: Dict[str, Tuple[float, int, bool]] = {}
 
     def reset(self) -> None:
         self.confirmed_score = None
@@ -1431,6 +1432,33 @@ class ScoreboardEventEngine:
         self._zero_streak_c = 0
         self._zero_streak_h = 0
         self._downward_streak = 0
+        self._last_kick_info.clear()
+
+    def record_classified_kick(
+        self, competitor: str, video_ts: float, delta: int, had_spin: bool
+    ) -> None:
+        """Guarda la última patada puntuada para detectar bono técnico +2 dividido en Daedo."""
+        self._last_kick_info[competitor] = (float(video_ts), int(delta), bool(had_spin))
+
+    def is_recent_spin_bonus_candidate(
+        self, competitor: str, video_ts: float, delta: int, has_new_kick: bool
+    ) -> bool:
+        """
+        Detecta cuando Daedo/WT suma un giro en 2 pasos (+2 peto o +3 cabeza y 0.8..2.6s después
+        los jueces suman +2 de bono técnico sin que haya existido una nueva patada).
+        """
+        if delta != 2:
+            return False
+        prev = self._last_kick_info.get(competitor)
+        if prev is None:
+            return False
+        prev_ts, prev_delta, prev_spin = prev
+        dt = float(video_ts) - prev_ts
+        if not (0.25 <= dt <= 2.8):
+            return False
+        if prev_delta in (2, 3) and (prev_spin or not has_new_kick):
+            return True
+        return False
 
     def record_pose_context(self, competitor: str, technique_name: str, video_ts: float) -> None:
         """Guarda las acciones recientes de YOLOv8-pose para alinear el timestamp al impacto real."""
@@ -1703,6 +1731,8 @@ class BroadcastScoreboardTracker:
         self._last_full_ocr_ts: float = -999.0
         self._last_gamjeom_ts: float = -999.0
         self._last_locked_anchor: Optional[Tuple[int, int]] = None
+        self._last_valid_scoreboard_ts: float = -999.0
+        self._halftime_cleared: bool = False
 
     @property
     def available(self) -> bool:
@@ -1725,6 +1755,40 @@ class BroadcastScoreboardTracker:
         self._last_full_ocr_ts = -999.0
         self._last_gamjeom_ts = -999.0
         self._last_locked_anchor = None
+        self._last_valid_scoreboard_ts = -999.0
+        self._halftime_cleared = False
+
+    def _maybe_emit_halftime_clear(self, video_ts: float, gap_sec: float = 8.0) -> List[Dict[str, object]]:
+        """
+        Si el marcador oficial desaparece (entre-tiempo, descanso entre rounds, cartel WINNER o
+        cámara al coach) durante >= gap_sec tras haber puntaje activo, limpia el marcador a 0 - 0.
+        """
+        if self._halftime_cleared or self._last_valid_scoreboard_ts < 0:
+            return []
+        if (video_ts - self._last_valid_scoreboard_ts) < gap_sec:
+            return []
+        hw = self.engine.high_water_score
+        if hw is None or (hw[0] == 0 and hw[1] == 0):
+            return []
+        self._halftime_cleared = True
+        self.engine.reset()
+        self._last_blue_val = None
+        self._last_red_val = None
+        print(
+            f"[SCOREBOARD] Entre-tiempo / fin de round detectado en t={video_ts:.2f}s -> marcador limpiado a 0 - 0",
+            flush=True,
+        )
+        return [
+            {
+                "timestampVideo": round(float(video_ts), 2),
+                "competidor": "CHUNG",
+                "tecnica": "Entre-tiempo / Fin de round",
+                "puntos": 0,
+                "explicacion": "Descanso entre rounds detectado: marcador limpiado a 0 - 0.",
+                "marcadorChung": 0,
+                "marcadorHong": 0,
+            }
+        ]
 
     @staticmethod
     def _box_has_color_fill(roi_bgr: np.ndarray, is_blue: bool) -> bool:
@@ -1753,11 +1817,11 @@ class BroadcastScoreboardTracker:
 
         if self.blue_box is None or self.red_box is None:
             if (video_ts - self._last_locate_ts) < 0.4:
-                return []
+                return self._maybe_emit_halftime_clear(video_ts)
             self._last_locate_ts = video_ts
             found = locate_scoreboard_boxes(frame, profile=self.profile)
             if found is None:
-                return []
+                return self._maybe_emit_halftime_clear(video_ts)
             self.blue_box, self.red_box = found
             new_anchor = (self.blue_box[0], self.blue_box[1])
             # Si apareció un marcador en una posición completamente distinta (ej. falso positivo previo o nuevo layout),
@@ -1789,7 +1853,7 @@ class BroadcastScoreboardTracker:
                 self.blue_box = None
                 self.red_box = None
                 self._miss_streak = 0
-            return []
+            return self._maybe_emit_halftime_clear(video_ts)
 
         blue_gray = cv2.cvtColor(blue_roi, cv2.COLOR_BGR2GRAY)
         red_gray = cv2.cvtColor(red_roi, cv2.COLOR_BGR2GRAY)
@@ -1831,9 +1895,11 @@ class BroadcastScoreboardTracker:
                 self.blue_box = None
                 self.red_box = None
                 self._miss_streak = 0
-            return []
+            return self._maybe_emit_halftime_clear(video_ts)
 
         self._miss_streak = 0
+        self._last_valid_scoreboard_ts = video_ts
+        self._halftime_cleared = False
         was_none = self.engine.confirmed_score is None
         events = self.engine.update(c_val, r_val, video_ts)
         if was_none and self.engine.confirmed_score is not None:
@@ -2637,6 +2703,17 @@ def refine_score_events_with_retro_window(
         kin = action_net.analyze_sequence_kinematics(att_seq, used_ts, opp_seq, kp_conf=kp_conf)
         nn_pred = action_clf.predict(att_seq) if (action_clf is not None and getattr(action_clf, "available", False)) else None
 
+        has_new_kick = bool(kin.valid_frames >= 4 and kin.max_ankle_above_hip >= 0.04)
+        spin_bonus_cand = bool(
+            scoreboard_engine is not None
+            and scoreboard_engine.is_recent_spin_bonus_candidate(
+                comp_label,
+                float(scoreboard_ts) if scoreboard_ts is not None else float(ev.get("timestampVideo") or 0.0),
+                delta,
+                has_new_kick=has_new_kick,
+            )
+        )
+
         tecnica, explicacion = action_net.resolve_technique_classification(
             delta=delta,
             new_total=new_total,
@@ -2647,11 +2724,19 @@ def refine_score_events_with_retro_window(
             gamjeom_delta=gj_delta,
             opponent_gamjeom_total=opp_gj_total,
             referee_signal=ref_sig,
+            recent_spin_bonus_candidate=spin_bonus_cand,
         )
         ev["tecnica"] = tecnica
         ev["explicacion"] = explicacion
-        # Alinear timestampVideo al impacto real detectado en la ventana retroactiva (excepto faltas puras)
-        is_pure_gamjeom = tecnica in ("Gam-jeom del rival", "Doble Gam-jeom del rival")
+        if scoreboard_engine is not None and delta >= 2 and not spin_bonus_cand:
+            scoreboard_engine.record_classified_kick(
+                comp_label,
+                float(scoreboard_ts) if scoreboard_ts is not None else float(ev.get("timestampVideo") or 0.0),
+                delta,
+                had_spin=bool(kin.has_real_spin or "giro" in tecnica.lower()),
+            )
+        # Alinear timestampVideo al impacto real detectado en la ventana retroactiva (excepto faltas puras y bono técnico)
+        is_pure_gamjeom = tecnica in ("Gam-jeom del rival", "Doble Gam-jeom del rival", "Bono técnico por giro")
         if delta >= 2 and not is_pure_gamjeom and kin.valid_frames >= 3:
             ev["timestampVideo"] = round(max(0.0, kin.impact_ts), 2)
 
@@ -2661,27 +2746,45 @@ def refine_score_events_with_retro_window(
             and not is_pure_gamjeom
             and tecnica != "Falta (Gam-jeom) o puño"
         ):
+            is_complex_combo = bool(
+                kin.same_leg_chain
+                or kin.alternating_chain
+                or kin.mixed_spin_combo
+                or kin.height_change != "NONE"
+            )
             auto_label = (
-                "SPIN_HEAD" if tecnica == "Patada con giro a la cabeza"
-                else "SPIN_BODY" if tecnica in ("Patada con giro al peto", "Giro al peto + Gam-jeom")
+                "SPIN_HEAD" if "giro a la cabeza" in tecnica.lower()
+                else "SPIN_BODY" if ("giro al peto" in tecnica.lower() or "giro" in tecnica.lower() and delta in (2, 4))
+                else "COMBO" if (is_complex_combo or "combinación" in tecnica.lower() or "encadenada" in tecnica.lower() or "devolución" in tecnica.lower())
                 else "DIRECT_HEAD" if tecnica in ("Patada a la cabeza", "Cabeza + Gam-jeom")
                 else "DIRECT_BODY" if tecnica in ("Patada al peto", "Patada al peto + Gam-jeom")
                 else "PUNCH" if tecnica in ("Puño al peto", "Puño + Gam-jeom")
                 else "COMBO"
             )
-            # Auto-verificación de alta confianza para Self-Training automático en Modal
+            # En esta fase de ensayo: auto-verificación más amplia pero con deduplicación inteligente
             auto_verified = bool(
-                kin.valid_frames >= 6
+                kin.valid_frames >= 5
                 and gj_delta == 0
                 and (
                     (auto_label == "DIRECT_BODY" and kin.peak_zone == "BODY")
-                    or (auto_label == "DIRECT_HEAD" and kin.peak_zone == "HEAD" and kin.max_ankle_above_shoulder >= 0.0)
-                    or (auto_label == "PUNCH" and kin.max_wrist_ext >= 0.85 and kin.max_ankle_above_hip < 0.08)
+                    or (auto_label == "DIRECT_HEAD" and (kin.peak_zone == "HEAD" or delta == 3))
+                    or (auto_label == "PUNCH" and kin.max_wrist_ext >= 0.78 and kin.max_ankle_above_hip < 0.12)
                     or (auto_label in ("SPIN_BODY", "SPIN_HEAD") and kin.has_real_spin)
-                    or (auto_label == "COMBO" and not kin.has_real_spin and kin.distinct_kicks >= 2)
+                    or (auto_label == "COMBO" and (is_complex_combo or kin.distinct_kicks >= 2))
                 )
             )
-            if save_clips_dir:
+            is_dup_clip = bool(
+                feedback_learner is not None
+                and hasattr(feedback_learner, "is_duplicate_clip")
+                and feedback_learner.is_duplicate_clip(
+                    video_id=video_id,
+                    competitor=comp_label,
+                    impact_ts=float(ev["timestampVideo"]),
+                    kps_seq=att_seq,
+                    auto_label=auto_label,
+                )
+            )
+            if not is_dup_clip and save_clips_dir:
                 if _save_training_clip(
                     save_dir=save_clips_dir,
                     video_id=video_id,
@@ -2699,8 +2802,8 @@ def refine_score_events_with_retro_window(
                 ):
                     clips_saved += 1
                     if feedback_learner is not None and hasattr(feedback_learner, "notify_auto_clip_saved"):
-                        feedback_learner.notify_auto_clip_saved(auto_verified)
-            if cloud_dataset_api:
+                        feedback_learner.notify_auto_clip_saved(auto_verified, att_seq, auto_label)
+            if not is_dup_clip and cloud_dataset_api:
                 cid, npz_b, jpg_b = _build_training_clip_bytes(
                     video_id=video_id,
                     competitor=comp_label,

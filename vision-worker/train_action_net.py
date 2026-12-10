@@ -117,6 +117,10 @@ def _synthesize_single_sequence(
     peak_t = float(rng.uniform(0.35, 0.72))
     kick_width = float(rng.uniform(0.11, 0.19))
     use_right_leg = bool(rng.random() < 0.5)
+    # Variantes realistas para COMBO: 0=devolución misma pierna + cambio altura, 1=encadenada alterna L->R, 2=directa + giro
+    combo_variant = int(rng.integers(0, 3)) if cls_name == "COMBO" else -1
+    # Variante lateral (Dwit Chagui de costado) para giros
+    side_spin = bool(cls_name in ("SPIN_BODY", "SPIN_HEAD") and rng.random() < 0.45)
 
     for i in range(n_frames):
         u = i / float(max(1, n_frames - 1))
@@ -126,13 +130,21 @@ def _synthesize_single_sequence(
         sh_y = hip_y - torso_h
 
         # Ángulo de rotación del torso:
-        # - Directa / combo / puño: permanece mirando al rival (±25°)
-        # - Giro (SPIN_BODY / SPIN_HEAD): rotación completa de ~180°..320° cruzando 0 con inversión de hombros y caderas
+        # - Directa / puño: permanece mirando al rival (±25°)
+        # - Giro (SPIN_BODY / SPIN_HEAD): rotación 180°..320° (incluyendo Dwit Chagui de perfil lateral)
+        # - Combo mixto (combo_variant == 2): patada directa inicial + giro en la segunda acción
         if cls_name in ("SPIN_BODY", "SPIN_HEAD"):
             spin_prog = 1.0 / (1.0 + math.exp(-14.0 * (u - (peak_t - 0.06))))
-            yaw = spin_prog * math.pi * float(rng.uniform(1.05, 1.65))
-            s_half = stance_w * 0.55 * math.cos(yaw) * facing
-            h_half = stance_w * 0.45 * math.cos(yaw - 0.18) * facing
+            yaw = spin_prog * math.pi * float(rng.uniform(0.95, 1.65))
+            width_scale = 0.38 if side_spin else 0.55
+            s_half = stance_w * width_scale * math.cos(yaw) * facing
+            h_half = stance_w * (width_scale * 0.85) * math.cos(yaw - 0.18) * facing
+        elif cls_name == "COMBO" and combo_variant == 2:
+            p2 = min(0.84, peak_t + 0.18)
+            spin_prog = 1.0 / (1.0 + math.exp(-14.0 * (u - (p2 - 0.05))))
+            yaw = spin_prog * math.pi * float(rng.uniform(1.0, 1.4))
+            s_half = stance_w * 0.50 * math.cos(yaw) * facing
+            h_half = stance_w * 0.42 * math.cos(yaw - 0.15) * facing
         else:
             wobble = math.sin((u - peak_t) * 3.0) * 0.15
             s_half = stance_w * 0.52 * (1.0 - abs(wobble)) * facing
@@ -151,16 +163,33 @@ def _synthesize_single_sequence(
         kps[i, KP_LEFT_WRIST, :2] = [cx + facing * torso_h * 0.35, sh_y + torso_h * 0.35]
         kps[i, KP_RIGHT_WRIST, :2] = [cx + facing * torso_h * 0.45, sh_y + torso_h * 0.30]
 
-        # Perfil temporal de extensión de patada (gaussiana simple o doble para COMBO)
+        # Perfil temporal de extensión de patada (simple, devolución misma pierna, encadenada alterna o giro mixto)
+        frame_right_leg = use_right_leg
         if cls_name == "COMBO":
             p1 = max(0.20, peak_t - 0.18)
             p2 = min(0.84, peak_t + 0.18)
-            ext1 = math.exp(-0.5 * ((u - p1) / (kick_width * 0.78)) ** 2)
-            ext2 = math.exp(-0.5 * ((u - p2) / (kick_width * 0.78)) ** 2)
-            kick_ext = max(ext1, ext2)
-            # Primer golpe al peto, segundo a la cabeza o peto
-            is_head_phase = ext2 >= ext1 and rng.random() < 0.7
-            target_y = (sh_y - torso_h * 0.22) if is_head_phase else (hip_y - torso_h * 0.45)
+            ext1 = math.exp(-0.5 * ((u - p1) / (kick_width * 0.72)) ** 2)
+            ext2 = math.exp(-0.5 * ((u - p2) / (kick_width * 0.72)) ** 2)
+            if combo_variant == 0:
+                # Devolución con la misma pierna sin bajar completamente el pie + cambio de altura (peto -> cabeza)
+                rechamber = 0.48 if (p1 < u < p2) else 0.0
+                kick_ext = max(ext1, ext2, rechamber)
+                is_head_phase = u >= (p1 + p2) * 0.5
+                target_y = (sh_y - torso_h * 0.22) if is_head_phase else (hip_y - torso_h * 0.42)
+            elif combo_variant == 1:
+                # Encadenada alterna (pierna derecha luego izquierda, con o sin cambio de altura)
+                kick_ext = max(ext1, ext2)
+                if ext2 > ext1:
+                    frame_right_leg = not use_right_leg
+                is_head_phase = ext2 >= ext1 and rng.random() < 0.65
+                target_y = (sh_y - torso_h * 0.22) if is_head_phase else (hip_y - torso_h * 0.45)
+            else:
+                # Patada directa + giro encadenado
+                kick_ext = max(ext1, ext2)
+                if ext2 > ext1:
+                    frame_right_leg = not use_right_leg
+                is_head_phase = ext2 >= ext1 and rng.random() < 0.55
+                target_y = (sh_y - torso_h * 0.20) if is_head_phase else (hip_y - torso_h * 0.45)
         elif cls_name == "PUNCH":
             punch_ext = math.exp(-0.5 * ((u - peak_t) / 0.12) ** 2)
             kick_ext = 0.0
@@ -186,7 +215,7 @@ def _synthesize_single_sequence(
         kick_knee_x = (cx + kick_ank_x) * 0.5
         kick_knee_y = (hip_y + kick_ank_y) * 0.5 - torso_h * 0.12 * kick_ext
 
-        if use_right_leg:
+        if frame_right_leg:
             kps[i, KP_LEFT_KNEE, :2] = stand_knee
             kps[i, KP_LEFT_ANKLE, :2] = stand_ank
             kps[i, KP_RIGHT_KNEE, :2] = [kick_knee_x, kick_knee_y]

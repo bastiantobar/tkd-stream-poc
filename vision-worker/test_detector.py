@@ -586,6 +586,108 @@ def test_round_reset_downward_sync_and_continuous_learner() -> None:
         assert labels.get("buJlFf52kSQ_117783_chung_p3") == "DIRECT_HEAD"
 
 
+def test_complex_kicks_spin_bonus_halftime_and_dedup() -> None:
+    import tempfile
+    from pathlib import Path
+    import action_net
+    import continuous_learner
+    import train_action_net
+
+    rng = np.random.default_rng(77)
+
+    # 1) Giro real con delta=+2 (antes de bono técnico Daedo) NO debe llamarse 'Patada al peto'
+    spin_body_seq = train_action_net._synthesize_single_sequence("SPIN_BODY", rng)
+    ts_seq = [20.0 + i * 0.08 for i in range(len(spin_body_seq))]
+    kin_sb = action_net.analyze_sequence_kinematics(spin_body_seq, ts_seq)
+    assert kin_sb.has_real_spin is True
+    t_spin2, _ = action_net.resolve_technique_classification(
+        delta=2, new_total=4, competitor="CHUNG", kinematics=kin_sb, neural_pred=None
+    )
+    assert t_spin2 == "Patada con giro al peto", f"Esperado giro al peto en +2, obtenido {t_spin2}"
+
+    # 2) Bono técnico dividido Daedo (+2 sin nueva patada 1.2s después del giro)
+    sb_eng = detector.ScoreboardEventEngine(stable_frames=2)
+    sb_eng.record_classified_kick("CHUNG", video_ts=22.0, delta=2, had_spin=True)
+    assert sb_eng.is_recent_spin_bonus_candidate("CHUNG", video_ts=23.2, delta=2, has_new_kick=False) is True
+    t_bonus, _ = action_net.resolve_technique_classification(
+        delta=2,
+        new_total=6,
+        competitor="CHUNG",
+        kinematics=None,
+        neural_pred=None,
+        recent_spin_bonus_candidate=True,
+    )
+    assert t_bonus == "Bono técnico por giro"
+
+    # 3) Devolución con la misma pierna + cambio de altura (peto -> cabeza)
+    n_f = 18
+    same_leg_seq = np.zeros((n_f, 17, 3), dtype=np.float32)
+    same_leg_ts = [30.0 + i * 0.10 for i in range(n_f)]
+    for i in range(n_f):
+        k = _make_keypoints(shoulder_y=180.0, hip_y=280.0, ankle_y=390.0, x_center=300.0)
+        # Pico 1 (i=4): pierna derecha al peto (y=240); valle recámara (i=8, y=300); Pico 2 (i=12): misma pierna a cabeza (y=155)
+        if i == 4:
+            k[16][1] = 240.0
+        elif i in (3, 5):
+            k[16][1] = 265.0
+        elif i == 12:
+            k[16][1] = 155.0
+        elif i in (11, 13):
+            k[16][1] = 195.0
+        else:
+            k[16][1] = 310.0
+        same_leg_seq[i] = k
+    kin_sl = action_net.analyze_sequence_kinematics(same_leg_seq, same_leg_ts)
+    assert kin_sl.same_leg_chain is True and kin_sl.height_change == "BODY_TO_HEAD"
+    t_sl, _ = action_net.resolve_technique_classification(
+        delta=3, new_total=9, competitor="HONG", kinematics=kin_sl, neural_pred=None
+    )
+    assert t_sl == "Devolución misma pierna · cambio de altura", f"Obtenido {t_sl}"
+
+    # 4) Patadas encadenadas alternas (izquierda -> derecha)
+    alt_seq = np.zeros((n_f, 17, 3), dtype=np.float32)
+    for i in range(n_f):
+        k = _make_keypoints(shoulder_y=180.0, hip_y=280.0, ankle_y=390.0, x_center=300.0)
+        k[15][1] = 235.0 if i == 4 else 390.0  # pierna izquierda al peto
+        k[16][1] = 235.0 if i == 11 else 390.0  # pierna derecha al peto
+        alt_seq[i] = k
+    kin_alt = action_net.analyze_sequence_kinematics(alt_seq, same_leg_ts)
+    assert kin_alt.alternating_chain is True
+    t_alt, _ = action_net.resolve_technique_classification(
+        delta=4, new_total=13, competitor="CHUNG", kinematics=kin_alt, neural_pred=None
+    )
+    assert t_alt == "Patadas encadenadas al peto", f"Obtenido {t_alt}"
+
+    # 5) Limpieza automática del marcador en entre-tiempo (>= 8s sin marcador visible)
+    tracker = detector.BroadcastScoreboardTracker(stable_frames=2)
+    tracker.engine.confirmed_score = (13, 5)
+    tracker.engine.high_water_score = (13, 5)
+    tracker._last_valid_scoreboard_ts = 100.0
+    blank_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    assert tracker.process_frame(blank_frame, video_ts=104.0) == []
+    ht_evs = tracker.process_frame(blank_frame, video_ts=109.0)
+    assert len(ht_evs) == 1 and ht_evs[0]["tecnica"] == "Entre-tiempo / Fin de round"
+    assert ht_evs[0]["marcadorChung"] == 0 and ht_evs[0]["marcadorHong"] == 0
+    assert tracker.engine.high_water_score is None
+
+    # 6) Deduplicación temporal y biomecánica en ContinuousFeedbackLearner
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ds = Path(tmpdir)
+        (ds / "FightX_005000_chung_p2.npz").write_bytes(b"fake")
+        learner = continuous_learner.ContinuousFeedbackLearner(
+            events_endpoint="http://127.0.0.1:9999/api/eventos",
+            dataset_dir=ds,
+            auto_threshold=8,
+        )
+        # Mismo video + competidor dentro de ±2.0s -> duplicado temporal
+        assert learner.is_duplicate_clip("FightX", "CHUNG", 51.2, spin_body_seq, "SPIN_BODY") is True
+        # Nuevo timestamp pero aún sin firma -> NO duplicado
+        assert learner.is_duplicate_clip("FightX", "CHUNG", 95.0, spin_body_seq, "SPIN_BODY") is False
+        learner.notify_auto_clip_saved(True, spin_body_seq, "SPIN_BODY")
+        # Misma secuencia biomecánica exacta en otro timestamp -> duplicado biomecánico filtrado
+        assert learner.is_duplicate_clip("FightY", "HONG", 140.0, spin_body_seq, "SPIN_BODY") is True
+
+
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
     test_body_and_head_kick_rules_and_cooldown()
@@ -595,4 +697,5 @@ if __name__ == "__main__":
     test_action_net_and_spin_disambiguation()
     test_referee_gamjeom_signal_detection()
     test_round_reset_downward_sync_and_continuous_learner()
+    test_complex_kicks_spin_bonus_halftime_and_dedup()
     print("[OK] Todas las pruebas de vision-worker pasaron correctamente.")

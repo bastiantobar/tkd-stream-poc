@@ -15,8 +15,9 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional
 
+import numpy as np
 import requests
 
 VALID_ACTION_LABELS = {
@@ -48,7 +49,7 @@ class ContinuousFeedbackLearner:
         dataset_dir: Optional[Path] = None,
         model_path: Optional[Path] = None,
         human_threshold: int = 3,
-        auto_threshold: int = 15,
+        auto_threshold: int = 8,
         poll_interval: float = 4.0,
         status_callback: Optional[Callable[[str, str], None]] = None,
     ):
@@ -58,7 +59,7 @@ class ContinuousFeedbackLearner:
         self.dataset_dir = Path(dataset_dir or DEFAULT_LOCAL_DATASET_DIR)
         self.model_path = Path(model_path or DEFAULT_LOCAL_MODEL_PATH)
         self.human_threshold = max(1, int(human_threshold))
-        self.auto_threshold = max(5, int(auto_threshold))
+        self.auto_threshold = max(3, int(auto_threshold))
         self.poll_interval = max(1.5, float(poll_interval))
         self.status_callback = status_callback
 
@@ -68,8 +69,10 @@ class ContinuousFeedbackLearner:
         self._last_feedback_id = 0
         self._thread: Optional[threading.Thread] = None
         self._session = requests.Session()
+        self._recent_sigs: Dict[str, List[np.ndarray]] = {}
         self.dataset_dir.mkdir(parents=True, exist_ok=True)
         self._state = self._load_state()
+        self._warm_signatures_from_disk()
 
     def _state_path(self) -> Path:
         return self.dataset_dir / "auto_learn_state.json"
@@ -137,17 +140,79 @@ class ContinuousFeedbackLearner:
     def stop(self) -> None:
         self._stop_event.set()
 
-    def notify_auto_clip_saved(self, auto_verified: bool) -> None:
-        if not auto_verified:
-            return
+    def _compute_signature(self, kps_seq: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        if kps_seq is None or len(kps_seq) == 0:
+            return None
+        try:
+            import action_net
+
+            feats = action_net.extract_sequence_features(kps_seq)
+            vec = np.concatenate([feats.mean(axis=0), feats.max(axis=0)], axis=0).astype(np.float32)
+            norm = float(np.linalg.norm(vec))
+            return (vec / norm) if norm > 1e-6 else None
+        except Exception:
+            return None
+
+    def _warm_signatures_from_disk(self) -> None:
+        try:
+            for path in list(self.dataset_dir.glob("*.npz"))[-120:]:
+                with np.load(path, allow_pickle=False) as data:
+                    kps = data["keypoints"] if "keypoints" in data else None
+                    lbl = str(data["label"]) if "label" in data else "UNKNOWN"
+                sig = self._compute_signature(kps)
+                if sig is not None:
+                    self._recent_sigs.setdefault(lbl, []).append(sig)
+        except Exception:
+            pass
+
+    def is_duplicate_clip(
+        self,
+        video_id: str,
+        competitor: str,
+        impact_ts: float,
+        kps_seq: Optional[np.ndarray] = None,
+        auto_label: str = "",
+        time_tol_sec: float = 2.0,
+        sim_threshold: float = 0.965,
+    ) -> bool:
+        """
+        Filtra acciones repetidas antes de guardar al dataset automático:
+          1) Deduplicación temporal: mismo videoId + competidor dentro de ±2.0s.
+          2) Deduplicación biomecánica: similitud coseno >= 0.965 dentro de la misma clase.
+        """
+        if self.find_matching_clip(video_id, competitor, impact_ts, max_diff_sec=time_tol_sec) is not None:
+            return True
+        sig = self._compute_signature(kps_seq)
+        if sig is not None and auto_label:
+            with self._lock:
+                existing = self._recent_sigs.get(auto_label, [])
+                for prev_sig in existing[-60:]:
+                    if float(np.dot(sig, prev_sig)) >= sim_threshold:
+                        return True
+        return False
+
+    def notify_auto_clip_saved(
+        self,
+        auto_verified: bool,
+        kps_seq: Optional[np.ndarray] = None,
+        auto_label: str = "",
+    ) -> None:
+        sig = self._compute_signature(kps_seq)
         should_train = False
         with self._lock:
+            if sig is not None and auto_label:
+                bucket = self._recent_sigs.setdefault(auto_label, [])
+                bucket.append(sig)
+                if len(bucket) > 80:
+                    del bucket[:-80]
+            if not auto_verified:
+                return
             self._state["pendingAuto"] = int(self._state.get("pendingAuto", 0)) + 1
             self._save_state()
             if int(self._state["pendingAuto"]) >= self.auto_threshold and not self._retraining:
                 should_train = True
         if should_train:
-            self.trigger_retrain_async("auto-verified clips")
+            self.trigger_retrain_async(f"{self.auto_threshold} clips reales únicos")
 
     def find_matching_clip(
         self, video_id: str, competitor: str, timestamp_video: float, max_diff_sec: float = 4.5
@@ -234,15 +299,17 @@ class ContinuousFeedbackLearner:
                 import train_action_net
 
                 print(f"[AUTO-LEARN] Iniciando reentrenamiento de TkdTemporalNet ({reason})...", flush=True)
-                result = train_action_net.train_model(
-                    dataset_dir=str(self.dataset_dir),
-                    output_path=str(self.model_path),
+                best_acc = train_action_net.train(
+                    out_path=self.model_path,
+                    dataset_dir=self.dataset_dir,
+                    labels_path=self._labels_path(),
+                    synthetic_per_class=200,
                     epochs=26,
-                    samples_per_class=160,
                     seed=int(time.time()) % 10000,
                 )
-                val_acc = float(result.get("val_acc", 0.0))
-                labeled_n = int(result.get("labeled_clips", 0))
+                val_acc = float(best_acc) * 100.0
+                labeled_n = len(self._load_labels())
+                total_clips = len(list(self.dataset_dir.glob("*.npz")))
                 if self.action_clf is not None and hasattr(self.action_clf, "reload"):
                     self.action_clf.reload(str(self.model_path))
 
@@ -256,7 +323,7 @@ class ContinuousFeedbackLearner:
 
                 msg = (
                     f"Red IA reentrenada automáticamente (val_acc={val_acc:.1f}%, "
-                    f"{labeled_n} clips reales) · recargada en vivo"
+                    f"{total_clips} clips reales, {labeled_n} etiquetas) · recargada en vivo"
                 )
                 print(f"[AUTO-LEARN] {msg}", flush=True)
                 if self.status_callback is not None:
