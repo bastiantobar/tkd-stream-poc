@@ -1,4 +1,5 @@
 import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
 import {
   Component,
   EventEmitter,
@@ -19,6 +20,7 @@ import {
   DatasetClipItem,
   DatasetModelMeta,
   EventoTecnica,
+  ScoreboardProfile,
   StorageHealth,
   SystemLogEntry,
   WorkerStatus,
@@ -61,7 +63,7 @@ export interface MomentumBar {
 @Component({
   selector: 'app-system-dashboard',
   standalone: true,
-  imports: [CommonModule],
+  imports: [CommonModule, FormsModule],
   templateUrl: './system-dashboard.component.html',
   styleUrl: './system-dashboard.component.css',
 })
@@ -74,10 +76,26 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
   @Input() currentVideoId: string | null = null;
   @Input() cloudVideos: CloudVideoItem[] = [];
   @Input() hudEventsCount = 0;
+  @Input() scoreboardProfile: ScoreboardProfile = 'AUTO';
+  @Input() syncOffsetSec = 0;
+  @Input() liveTestMode = false;
+  @Input() uploadingVideo = false;
+  @Input() uploadProgress = 0;
+  @Input() uploadMessage: string | null = null;
 
   @Output() simulateRequested = new EventEmitter<void>();
   @Output() videosRefreshRequested = new EventEmitter<void>();
+  @Output() profileChange = new EventEmitter<ScoreboardProfile>();
+  @Output() syncOffsetAdjust = new EventEmitter<number>();
+  @Output() syncOffsetReset = new EventEmitter<void>();
+  @Output() toggleLiveModeRequested = new EventEmitter<void>();
+  @Output() uploadMp4Requested = new EventEmitter<void>();
+  @Output() cancelUploadRequested = new EventEmitter<void>();
+  @Output() selectCloudVideoRequested = new EventEmitter<CloudVideoItem>();
+  @Output() deleteCloudVideoRequested = new EventEmitter<{ video: CloudVideoItem; event: Event }>();
+  @Output() reanalyzeRequested = new EventEmitter<void>();
 
+  readonly activeTab = signal<'overview' | 'controls' | 'logs' | 'dataset'>('overview');
   readonly loading = signal<boolean>(false);
   readonly autoRefresh = signal<boolean>(true);
   readonly lastUpdatedAt = signal<string>('--:--:--');
@@ -127,6 +145,12 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     }
     return all.filter((entry) => (entry.layer || '').toUpperCase() === filter);
   });
+
+  readonly recentLogsPreview = computed(() => this.logs().slice(0, 6));
+
+  setTab(tab: 'overview' | 'controls' | 'logs' | 'dataset'): void {
+    this.activeTab.set(tab);
+  }
 
   readonly cachedVideosEntries = computed(() => {
     const map = this.brokerTelemetry()?.cachedVideos || {};

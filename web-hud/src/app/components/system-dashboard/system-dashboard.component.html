@@ -1,24 +1,19 @@
-<section class="dash-root" aria-label="Panel independiente de observabilidad, gráficas y logs">
-  <!-- Cabecera dedicada (pestaña 100% independiente sin elementos del HUD) -->
+<section class="dash-root" aria-label="Centro de control, gráficas, controles técnicos y logs">
+  <!-- Cabecera limpia y compacta -->
   <header class="dash-header">
     <div class="dash-title-group">
       <div class="dash-brand-row">
         <div class="dash-badge">WT</div>
         <div>
-          <div class="dash-kicker">OBSERVABILIDAD EN VIVO · ARQUITECTURA 100% NUBE ($0/MES)</div>
-          <h2>Centro de Control, Gráficas &amp; Logs</h2>
+          <div class="dash-kicker">TKD STREAM · CENTRO DE CONTROL</div>
+          <h2>Dashboard &amp; Operaciones</h2>
         </div>
       </div>
-      <p>
-        Monitoreo aislado en tiempo real de <strong>Vercel HUD</strong>,
-        <strong>Render WebFlux</strong>, <strong>Modal CombatAnalyzer</strong> (OpenVINO + tesserocr + TkdTemporalNet)
-        y <strong>Modal Storage</strong>.
-      </p>
     </div>
 
     <div class="dash-actions">
       <a class="dash-btn dash-btn-ghost" href="#hud" target="_blank" rel="noopener">
-        ← Abrir Combate HUD ↗
+        ← Reproductor HUD ↗
       </a>
 
       <button
@@ -27,7 +22,7 @@
         [disabled]="loading()"
         (click)="refreshAll()"
       >
-        {{ loading() ? 'Consultando...' : 'Refrescar ahora' }}
+        {{ loading() ? 'Actualizando...' : 'Refrescar' }}
       </button>
 
       <button
@@ -39,39 +34,30 @@
         Auto 12s: {{ autoRefresh() ? 'ON' : 'OFF' }}
       </button>
 
-      <button type="button" class="dash-btn" (click)="simulateRequested.emit()">
-        Probar SSE
-      </button>
-
       <button type="button" class="dash-btn" (click)="copyDiagnosticJson()">
-        {{ copiedDiag() ? 'Copiado ✓' : 'Copiar JSON' }}
+        {{ copiedDiag() ? 'Copiado ✓' : 'JSON' }}
       </button>
     </div>
   </header>
 
-  <!-- Tarjetas de salud en vivo de las 4 capas -->
-  <div class="pipeline-grid">
+  <!-- Tira compacta de salud de las 4 capas (siempre visible) -->
+  <div class="pipeline-grid pipeline-compact">
     <article class="layer-card" [class.layer-ok]="sseStatus === 'connected'" [class.layer-warn]="sseStatus !== 'connected'">
       <div class="layer-top">
         <span class="layer-step">CAPA 1 · FRONTEND</span>
         <span class="status-badge" [class.badge-ok]="sseStatus === 'connected'" [class.badge-warn]="sseStatus !== 'connected'">
-          {{ sseStatus === 'connected' ? 'SSE ACTIVO' : sseStatus === 'connecting' ? 'CONECTANDO' : 'RECONECTANDO' }}
+          {{ sseStatus === 'connected' ? 'SSE OK' : 'CONECTANDO' }}
         </span>
       </div>
-      <h3>Vercel · Web HUD</h3>
-      <p class="layer-tech">Angular 18 · Signals · RxJS · Subida paralela 3x</p>
+      <h3>Vercel HUD</h3>
       <div class="layer-metrics">
         <div class="metric-row">
-          <span>Combate observado</span>
+          <span>Combate</span>
           <strong class="truncate">{{ inspectedVideoId() || 'Ninguno' }}</strong>
         </div>
         <div class="metric-row">
-          <span>Eventos analizados</span>
+          <span>Impactos</span>
           <strong>{{ combatEvents().length }}</strong>
-        </div>
-        <div class="metric-row">
-          <span>Último muestreo</span>
-          <strong>{{ lastUpdatedAt() }}</strong>
         </div>
       </div>
     </article>
@@ -83,23 +69,15 @@
           {{ brokerOnline() ? 'UP · ' + (brokerLatencyMs() ?? 0) + ' ms' : 'DURMIENDO' }}
         </span>
       </div>
-      <h3>Render · Event Broker</h3>
-      <p class="layer-tech">Spring Boot 3.3 WebFlux · Netty · Sinks SSE</p>
+      <h3>Render WebFlux</h3>
       <div class="layer-metrics">
         <div class="metric-row">
-          <span>Clientes SSE</span>
-          <strong>{{ brokerTelemetry()?.activeSseClients ?? 0 }}</strong>
+          <span>SSE / Eventos</span>
+          <strong>{{ brokerTelemetry()?.activeSseClients ?? 0 }} · {{ brokerTelemetry()?.totalEventsIngested ?? 0 }}</strong>
         </div>
         <div class="metric-row">
-          <span>Eventos / Replay</span>
-          <strong>{{ brokerTelemetry()?.totalEventsIngested ?? 0 }} / {{ brokerTelemetry()?.replayBufferSize ?? 0 }}</strong>
-        </div>
-        <div class="metric-row">
-          <span>Uptime / Webhook</span>
-          <strong>
-            {{ formatUptime(brokerTelemetry()?.uptimeSeconds) }} ·
-            {{ brokerTelemetry()?.cloudWorkerConfigured ? 'Modal OK' : 'Local' }}
-          </strong>
+          <span>Uptime</span>
+          <strong>{{ formatUptime(brokerTelemetry()?.uptimeSeconds) }}</strong>
         </div>
       </div>
     </article>
@@ -121,207 +99,493 @@
           {{ brokerTelemetry()?.workerStatus?.status || workerStatus?.status || 'IDLE' }}
         </span>
       </div>
-      <h3>Modal · CombatAnalyzer</h3>
-      <p class="layer-tech">6 vCPU OpenVINO · tesserocr C++ · TkdTemporalNet</p>
+      <h3>Vision Worker</h3>
       <div class="layer-metrics">
         <div class="metric-row">
-          <span>Estado actual</span>
+          <span>Estado</span>
           <strong class="truncate" [title]="brokerTelemetry()?.workerStatus?.message || workerStatus?.message || 'En espera'">
-            {{ brokerTelemetry()?.workerStatus?.message || workerStatus?.message || 'En espera de combate' }}
+            {{ brokerTelemetry()?.workerStatus?.message || workerStatus?.message || 'En espera' }}
           </strong>
         </div>
         <div class="metric-row">
-          <span>Video / Revisión</span>
-          <strong>
-            {{ brokerTelemetry()?.workerStatus?.videoId || workerStatus?.videoId || '-' }}
-            · rev {{ brokerTelemetry()?.workerStatus?.revision ?? workerStatus?.revision ?? 0 }}
-          </strong>
-        </div>
-        <div class="metric-row">
-          <span>Pipeline IA</span>
-          <strong>Buffer 2.65s (15 FPS) + BiGRU</strong>
+          <span>Revisión</span>
+          <strong>rev {{ brokerTelemetry()?.workerStatus?.revision ?? workerStatus?.revision ?? 0 }}</strong>
         </div>
       </div>
     </article>
 
     <article class="layer-card" [class.layer-ok]="storageOnline()" [class.layer-err]="!storageOnline()">
       <div class="layer-top">
-        <span class="layer-step">CAPA 4 · STORAGE &amp; IA</span>
+        <span class="layer-step">CAPA 4 · STORAGE</span>
         <span class="status-badge" [class.badge-ok]="storageOnline()" [class.badge-err]="!storageOnline()">
-          {{ storageOnline() ? 'UP · ' + (storageLatencyMs() ?? 0) + ' ms' : 'SIN RESPUESTA' }}
+          {{ storageOnline() ? 'UP · ' + (storageLatencyMs() ?? 0) + ' ms' : 'INACTIVA' }}
         </span>
       </div>
-      <h3>Modal · Volume &amp; Dataset</h3>
-      <p class="layer-tech">FastAPI · os.pwrite · ffmpeg +faststart · Range 206</p>
+      <h3>Modal Volume</h3>
       <div class="layer-metrics">
         <div class="metric-row">
           <span>Videos .mp4</span>
           <strong>{{ cloudVideos.length }} ({{ formatBytes(totalStorageBytes()) }})</strong>
         </div>
         <div class="metric-row">
-          <span>Clips IA reales</span>
-          <strong>{{ datasetCount() }} clips (.npz + .jpg)</strong>
-        </div>
-        <div class="metric-row">
-          <span>Storage</span>
-          <strong>{{ storageHealth()?.storage || 'modal-volume' }}</strong>
+          <span>Clips IA</span>
+          <strong>{{ datasetCount() }} clips</strong>
         </div>
       </div>
     </article>
   </div>
 
-  <!-- FILA DE 3 GRÁFICAS VISUALES EN VIVO -->
-  <div class="charts-grid">
-    <!-- Gráfica 1: Latencia en vivo Render vs Modal -->
-    <section class="panel chart-card">
-      <div class="panel-header">
-        <div>
-          <h3>Latencia de Servicios en Vivo</h3>
-          <span class="panel-sub">Histórico de respuesta HTTP (ms) · últimos {{ latencyHistory().length }} muestreos</span>
+  <!-- Navegación segmentada del Dashboard -->
+  <nav class="dash-tabs" role="tablist" aria-label="Secciones del dashboard">
+    <button
+      type="button"
+      role="tab"
+      class="dash-tab"
+      [class.dash-tab-active]="activeTab() === 'overview'"
+      (click)="setTab('overview')"
+    >
+      <span>Resumen &amp; Gráficas</span>
+    </button>
+    <button
+      type="button"
+      role="tab"
+      class="dash-tab"
+      [class.dash-tab-active]="activeTab() === 'controls'"
+      (click)="setTab('controls')"
+    >
+      <span>Controles &amp; Videos</span>
+      @if (uploadingVideo) {
+        <span class="tab-pill">{{ uploadProgress }}%</span>
+      }
+    </button>
+    <button
+      type="button"
+      role="tab"
+      class="dash-tab"
+      [class.dash-tab-active]="activeTab() === 'logs'"
+      (click)="setTab('logs')"
+    >
+      <span>Consola de Logs</span>
+      <span class="tab-pill">{{ logs().length }}</span>
+    </button>
+    <button
+      type="button"
+      role="tab"
+      class="dash-tab"
+      [class.dash-tab-active]="activeTab() === 'dataset'"
+      (click)="setTab('dataset')"
+    >
+      <span>Dataset IA</span>
+      @if (datasetCount() > 0) {
+        <span class="tab-pill">{{ labeledCount() }}/{{ datasetCount() }}</span>
+      }
+    </button>
+  </nav>
+
+  <!-- ======================================================
+       TAB 1: RESUMEN & GRÁFICAS (2x2 amplio y equilibrado)
+       ====================================================== -->
+  @if (activeTab() === 'overview') {
+    <div class="dash-grid-2">
+      <!-- Gráfica 1: Balance CHUNG vs HONG + Técnicas -->
+      <section class="panel chart-card">
+        <div class="panel-header">
+          <div>
+            <h3>Balance CHUNG vs HONG &amp; Técnicas</h3>
+            <span class="panel-sub">
+              @if (inspectedVideoId()) { Combate: <code>{{ inspectedVideoId() }}</code> } @else { Esperando combate }
+            </span>
+          </div>
+          <span class="count-chip">{{ combatEvents().length }} impactos</span>
         </div>
-        <div class="chart-legend">
-          <span class="leg-item"><i class="leg-dot leg-cyan"></i>Render {{ avgBrokerMs() }}ms</span>
-          <span class="leg-item"><i class="leg-dot leg-violet"></i>Modal {{ avgStorageMs() }}ms</span>
-        </div>
-      </div>
 
-      <svg class="svg-chart" viewBox="0 0 420 140" preserveAspectRatio="none" role="img" aria-label="Gráfica de latencia en milisegundos">
-        <defs>
-          <linearGradient id="gradBroker" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.38" />
-            <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02" />
-          </linearGradient>
-          <linearGradient id="gradStorage" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.34" />
-            <stop offset="100%" stop-color="#a78bfa" stop-opacity="0.02" />
-          </linearGradient>
-        </defs>
+        <div class="donut-layout donut-layout-wide">
+          <div class="donut-wrap">
+            <svg viewBox="0 0 120 120" class="donut-svg" role="img" aria-label="Balance de puntaje azul vs rojo">
+              <circle cx="60" cy="60" r="46" fill="none" stroke="rgba(148,163,184,0.14)" stroke-width="13" />
+              @if (scoreTotals().hasData) {
+                <circle
+                  cx="60"
+                  cy="60"
+                  r="46"
+                  fill="none"
+                  stroke="#3b82f6"
+                  stroke-width="13"
+                  stroke-linecap="round"
+                  [attr.stroke-dasharray]="scoreTotals().chungDash + ' ' + scoreTotals().circumference"
+                  transform="rotate(-90 60 60)"
+                />
+                <circle
+                  cx="60"
+                  cy="60"
+                  r="46"
+                  fill="none"
+                  stroke="#f43f5e"
+                  stroke-width="13"
+                  stroke-linecap="round"
+                  [attr.stroke-dasharray]="scoreTotals().hongDash + ' ' + scoreTotals().circumference"
+                  [attr.stroke-dashoffset]="-scoreTotals().chungDash"
+                  transform="rotate(-90 60 60)"
+                />
+              }
+            </svg>
+            <div class="donut-center">
+              <strong class="donut-score">
+                <span class="c-blue">{{ scoreTotals().chung }}</span>
+                <span class="c-sep">-</span>
+                <span class="c-red">{{ scoreTotals().hong }}</span>
+              </strong>
+              <span class="donut-sub">OFICIAL</span>
+            </div>
+          </div>
 
-        <!-- Rejilla horizontal -->
-        <line x1="14" y1="12" x2="406" y2="12" class="chart-grid" />
-        <line x1="14" y1="68" x2="406" y2="68" class="chart-grid" />
-        <line x1="14" y1="124" x2="406" y2="124" class="chart-grid" />
-        <text x="16" y="23" class="chart-axis">{{ latencyMaxMs() }}ms</text>
-        <text x="16" y="79" class="chart-axis">{{ latencyMaxMs() / 2 }}ms</text>
-
-        @if (storageAreaPath()) {
-          <path [attr.d]="storageAreaPath()" fill="url(#gradStorage)" />
-        }
-        @if (brokerAreaPath()) {
-          <path [attr.d]="brokerAreaPath()" fill="url(#gradBroker)" />
-        }
-        @if (storageLinePath()) {
-          <path [attr.d]="storageLinePath()" fill="none" stroke="#a78bfa" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
-        }
-        @if (brokerLinePath()) {
-          <path [attr.d]="brokerLinePath()" fill="none" stroke="#38bdf8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
-        }
-      </svg>
-    </section>
-
-    <!-- Gráfica 2: Donut CHUNG vs HONG + Distribución de Técnicas -->
-    <section class="panel chart-card">
-      <div class="panel-header">
-        <div>
-          <h3>Balance CHUNG vs HONG &amp; Técnicas</h3>
-          <span class="panel-sub">
-            @if (inspectedVideoId()) { Combate: <code>{{ inspectedVideoId() }}</code> } @else { Esperando combate }
-          </span>
-        </div>
-        <span class="count-chip">{{ combatEvents().length }} impactos</span>
-      </div>
-
-      <div class="donut-layout">
-        <div class="donut-wrap">
-          <svg viewBox="0 0 120 120" class="donut-svg" role="img" aria-label="Balance de puntaje azul vs rojo">
-            <circle cx="60" cy="60" r="46" fill="none" stroke="rgba(148,163,184,0.14)" stroke-width="13" />
-            @if (scoreTotals().hasData) {
-              <circle
-                cx="60"
-                cy="60"
-                r="46"
-                fill="none"
-                stroke="#3b82f6"
-                stroke-width="13"
-                stroke-linecap="round"
-                [attr.stroke-dasharray]="scoreTotals().chungDash + ' ' + scoreTotals().circumference"
-                transform="rotate(-90 60 60)"
-              />
-              <circle
-                cx="60"
-                cy="60"
-                r="46"
-                fill="none"
-                stroke="#f43f5e"
-                stroke-width="13"
-                stroke-linecap="round"
-                [attr.stroke-dasharray]="scoreTotals().hongDash + ' ' + scoreTotals().circumference"
-                [attr.stroke-dashoffset]="-scoreTotals().chungDash"
-                transform="rotate(-90 60 60)"
-              />
+          <div class="tech-bars">
+            @if (techniqueStats().length === 0) {
+              <div class="empty-box compact">Analiza un combate para ver el desglose de técnicas.</div>
+            } @else {
+              @for (stat of techniqueStats(); track stat.name) {
+                <div class="tech-row">
+                  <div class="tech-row-top">
+                    <span class="truncate">{{ stat.name }}</span>
+                    <strong class="mono">{{ stat.count }}x · +{{ stat.points }}</strong>
+                  </div>
+                  <div class="tech-track">
+                    <div class="tech-fill" [style.width.%]="stat.pct" [style.background]="stat.color"></div>
+                  </div>
+                </div>
+              }
             }
-          </svg>
-          <div class="donut-center">
-            <strong class="donut-score">
-              <span class="c-blue">{{ scoreTotals().chung }}</span>
-              <span class="c-sep">-</span>
-              <span class="c-red">{{ scoreTotals().hong }}</span>
-            </strong>
-            <span class="donut-sub">OFICIAL</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Gráfica 2: Momentum de Impactos -->
+      <section class="panel chart-card">
+        <div class="panel-header">
+          <div>
+            <h3>Momentum del Combate</h3>
+            <span class="panel-sub">CHUNG azul (arriba) vs HONG rojo (abajo) en el tiempo</span>
+          </div>
+          <span class="panel-sub mono">{{ lastUpdatedAt() }}</span>
+        </div>
+
+        <svg class="svg-chart svg-chart-tall" viewBox="0 0 420 126" role="img" aria-label="Línea de tiempo de impactos">
+          <line x1="14" y1="62" x2="406" y2="62" stroke="rgba(148,163,184,0.32)" stroke-dasharray="3 3" />
+          <text x="16" y="18" class="chart-axis c-blue-txt">CHUNG ▲</text>
+          <text x="16" y="118" class="chart-axis c-red-txt">HONG ▼</text>
+
+          @for (bar of momentumBars(); track bar.x + '-' + bar.y) {
+            <rect
+              [attr.x]="bar.x - 4"
+              [attr.y]="bar.y"
+              width="8"
+              [attr.height]="bar.height"
+              rx="3"
+              [attr.fill]="bar.competitor === 'CHUNG' ? '#38bdf8' : '#fb7185'"
+              opacity="0.92"
+            >
+              <title>{{ bar.tooltip }}</title>
+            </rect>
+          }
+        </svg>
+      </section>
+
+      <!-- Gráfica 3: Latencia Render vs Modal -->
+      <section class="panel chart-card">
+        <div class="panel-header">
+          <div>
+            <h3>Latencia de Servicios</h3>
+            <span class="panel-sub">Últimos {{ latencyHistory().length }} muestreos HTTP (ms)</span>
+          </div>
+          <div class="chart-legend">
+            <span class="leg-item"><i class="leg-dot leg-cyan"></i>Render {{ avgBrokerMs() }}ms</span>
+            <span class="leg-item"><i class="leg-dot leg-violet"></i>Modal {{ avgStorageMs() }}ms</span>
           </div>
         </div>
 
-        <div class="tech-bars">
-          @if (techniqueStats().length === 0) {
-            <div class="empty-box compact">Analiza un combate para ver el desglose de patadas.</div>
+        <svg class="svg-chart svg-chart-tall" viewBox="0 0 420 140" preserveAspectRatio="none" role="img" aria-label="Gráfica de latencia en milisegundos">
+          <defs>
+            <linearGradient id="gradBroker" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.38" />
+              <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02" />
+            </linearGradient>
+            <linearGradient id="gradStorage" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.34" />
+              <stop offset="100%" stop-color="#a78bfa" stop-opacity="0.02" />
+            </linearGradient>
+          </defs>
+
+          <line x1="14" y1="12" x2="406" y2="12" class="chart-grid" />
+          <line x1="14" y1="68" x2="406" y2="68" class="chart-grid" />
+          <line x1="14" y1="124" x2="406" y2="124" class="chart-grid" />
+          <text x="16" y="23" class="chart-axis">{{ latencyMaxMs() }}ms</text>
+          <text x="16" y="79" class="chart-axis">{{ latencyMaxMs() / 2 }}ms</text>
+
+          @if (storageAreaPath()) {
+            <path [attr.d]="storageAreaPath()" fill="url(#gradStorage)" />
+          }
+          @if (brokerAreaPath()) {
+            <path [attr.d]="brokerAreaPath()" fill="url(#gradBroker)" />
+          }
+          @if (storageLinePath()) {
+            <path [attr.d]="storageLinePath()" fill="none" stroke="#a78bfa" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          }
+          @if (brokerLinePath()) {
+            <path [attr.d]="brokerLinePath()" fill="none" stroke="#38bdf8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+          }
+        </svg>
+      </section>
+
+      <!-- Vista rápida de actividad reciente -->
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h3>Actividad Reciente</h3>
+            <span class="panel-sub">Últimos eventos del sistema y detecciones IA</span>
+          </div>
+          <button type="button" class="mini-btn" (click)="setTab('logs')">Ver consola →</button>
+        </div>
+
+        <div class="log-stream log-stream-compact">
+          @if (recentLogsPreview().length === 0) {
+            <div class="empty-box compact">Sin actividad reciente todavía.</div>
           } @else {
-            @for (stat of techniqueStats(); track stat.name) {
-              <div class="tech-row">
-                <div class="tech-row-top">
-                  <span class="truncate">{{ stat.name }}</span>
-                  <strong class="mono">{{ stat.count }}x · +{{ stat.points }}</strong>
-                </div>
-                <div class="tech-track">
-                  <div class="tech-fill" [style.width.%]="stat.pct" [style.background]="stat.color"></div>
+            @for (entry of recentLogsPreview(); track entry.id + '-' + entry.timestamp) {
+              <div class="log-line" [class]="'lvl-' + (entry.level || 'INFO').toLowerCase()">
+                <span class="log-time">{{ formatLogTime(entry.timestamp) }}</span>
+                <span class="log-layer" [class]="'layer-tag-' + (entry.layer || 'BROKER').toLowerCase()">
+                  {{ entry.layer }}
+                </span>
+                <div class="log-body">
+                  <div class="log-msg">{{ entry.message }}</div>
                 </div>
               </div>
             }
           }
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
+  }
 
-    <!-- Gráfica 3: Momentum del Combate + Logs por Capa -->
-    <section class="panel chart-card">
+  <!-- ======================================================
+       TAB 2: CONTROLES TÉCNICOS & BIBLIOTECA .MP4
+       (Todo lo que antes saturaba el reproductor)
+       ====================================================== -->
+  @if (activeTab() === 'controls') {
+    <div class="dash-grid-2">
+      <!-- Columna izquierda: Controles del Reproductor + Caché + Guía WT -->
+      <div class="stack-col">
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h3>Controles del Reproductor &amp; Sincronización</h3>
+              <span class="panel-sub">Los cambios se aplican en vivo a la pestaña del reproductor</span>
+            </div>
+          </div>
+
+          <div class="control-list">
+            <div class="control-row">
+              <div>
+                <strong>Perfil de marcador</strong>
+                <span class="control-hint">Layout OCR usado por el worker de visión</span>
+              </div>
+              <select
+                class="dash-select"
+                [ngModel]="scoreboardProfile"
+                (ngModelChange)="profileChange.emit($event)"
+              >
+                <option value="AUTO">Auto (WT + Daedo Chile)</option>
+                <option value="WT_VERTICAL">World Taekwondo Oficial</option>
+                <option value="HORIZONTAL_CHILE">Chile / Daedo / OBS</option>
+                <option value="POSE_ONLY">Solo Pose (sin marcador)</option>
+              </select>
+            </div>
+
+            <div class="control-row">
+              <div>
+                <strong>Ajuste fino de timing (Sync)</strong>
+                <span class="control-hint">Adelanta (−) o retrasa (+) las tarjetas en el video</span>
+              </div>
+              <div class="sync-ctrl-group">
+                <button type="button" class="mini-btn" (click)="syncOffsetAdjust.emit(-0.25)">−0.25s</button>
+                <strong class="mono sync-readout">{{ syncOffsetSec >= 0 ? '+' : '' }}{{ syncOffsetSec.toFixed(2) }}s</strong>
+                <button type="button" class="mini-btn" (click)="syncOffsetAdjust.emit(0.25)">+0.25s</button>
+                @if (syncOffsetSec !== 0) {
+                  <button type="button" class="mini-btn" (click)="syncOffsetReset.emit()">Reset</button>
+                }
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div>
+                <strong>Modo de disparo de tarjetas</strong>
+                <span class="control-hint">Sync VOD respeta el tiempo del video · Live dispara al instante</span>
+              </div>
+              <button
+                type="button"
+                class="dash-btn"
+                [class.dash-btn-active]="liveTestMode"
+                (click)="toggleLiveModeRequested.emit()"
+              >
+                {{ liveTestMode ? 'Live Inmediato' : 'Sync VOD' }}
+              </button>
+            </div>
+
+            <div class="control-actions-bar">
+              <button type="button" class="dash-btn" (click)="simulateRequested.emit()">
+                ⚡ Simular evento SSE
+              </button>
+              <button type="button" class="dash-btn" (click)="reanalyzeRequested.emit()">
+                ↻ Re-analizar combate actual
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h3>Caché VOD Activa (Render)</h3>
+              <span class="panel-sub">Eventos en memoria listos para reproducción instantánea</span>
+            </div>
+          </div>
+
+          @if (cachedVideosEntries().length === 0) {
+            <div class="empty-box compact">No hay videos cacheados en memoria todavía.</div>
+          } @else {
+            <div class="cache-list">
+              @for (item of cachedVideosEntries(); track item.videoId) {
+                <div class="cache-row">
+                  <div>
+                    <strong class="mono">{{ item.videoId }}</strong>
+                    <span class="cache-count">{{ item.count }} técnicas</span>
+                  </div>
+                  <button type="button" class="mini-btn mini-btn-danger" (click)="clearVideoCache(item.videoId)">
+                    Limpiar caché
+                  </button>
+                </div>
+              }
+            </div>
+          }
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h3>Guía Oficial de Puntajes WT</h3>
+              <span class="panel-sub">Referencia rápida de técnicas y penalizaciones</span>
+            </div>
+          </div>
+          <div class="wt-rules-grid">
+            <div class="wt-rule"><strong>+1</strong><span>Puño al peto o Gam-jeom (falta del rival · 5 faltas = descalificación)</span></div>
+            <div class="wt-rule"><strong>+2</strong><span>Patada directa válida al peto</span></div>
+            <div class="wt-rule"><strong>+3</strong><span>Patada directa válida a la cabeza</span></div>
+            <div class="wt-rule"><strong>+4</strong><span>Patada con giro al peto</span></div>
+            <div class="wt-rule"><strong>+5</strong><span>Patada con giro a la cabeza</span></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Columna derecha: Biblioteca Nube .mp4 + Flujo de Arquitectura -->
+      <div class="stack-col">
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h3>Biblioteca Nube .MP4 (Modal Volume)</h3>
+              <span class="panel-sub">Sube o selecciona combates .mp4 sin bloqueos de YouTube</span>
+            </div>
+            <button
+              type="button"
+              class="dash-btn dash-btn-primary"
+              [disabled]="uploadingVideo"
+              (click)="uploadMp4Requested.emit()"
+            >
+              {{ uploadingVideo ? 'Subiendo ' + uploadProgress + '%' : '+ Subir .mp4' }}
+            </button>
+          </div>
+
+          @if (uploadingVideo) {
+            <div class="upload-box">
+              <div class="upload-box-top">
+                <span>{{ uploadMessage || 'Subiendo archivo...' }} · <strong>{{ uploadProgress }}%</strong></span>
+                <button type="button" class="mini-btn mini-btn-danger" (click)="cancelUploadRequested.emit()">Cancelar</button>
+              </div>
+              <div class="tech-track">
+                <div class="tech-fill" [style.width.%]="uploadProgress" style="background: #38bdf8;"></div>
+              </div>
+            </div>
+          }
+
+          @if (cloudVideos.length === 0) {
+            <div class="empty-box compact">
+              No hay archivos .mp4 disponibles en Modal Volume (o Capa 4 inactiva).
+            </div>
+          } @else {
+            <div class="cache-list">
+              @for (vid of cloudVideos; track vid.videoId) {
+                <div class="cache-row">
+                  <div class="min-w-0">
+                    <strong class="truncate">{{ vid.filename }}</strong>
+                    <span class="cache-count">{{ formatBytes(vid.sizeBytes) }}</span>
+                  </div>
+                  <div class="row-btns">
+                    <button type="button" class="mini-btn" (click)="selectCloudVideoRequested.emit(vid)">
+                      ▶ Cargar en HUD
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn mini-btn-danger"
+                      (click)="deleteCloudVideoRequested.emit({ video: vid, event: $event })"
+                    >
+                      Eliminar
+                    </button>
+                  </div>
+                </div>
+              }
+            </div>
+          }
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h3>Arquitectura &amp; Endpoints</h3>
+              <span class="panel-sub">Flujo reactivo de extremo a extremo</span>
+            </div>
+          </div>
+          <ol class="flow-steps">
+            <li><strong>OCR Marcador + Gam-jeom:</strong> lee el marcador oficial y faltas cada 0.18s (`tesserocr` / `ScoreDigitCNN`).</li>
+            <li><strong>Ventana retroactiva (2.65s – 5.2s):</strong> analiza pose de competidores + señal gestual del árbitro central.</li>
+            <li><strong>TkdTemporalNet (BiGRU):</strong> verifica altura, giro real de torso y distingue combos sin giro.</li>
+            <li><strong>Broker WebFlux (Render):</strong> cachea por `videoId` y distribuye en vivo por SSE al HUD.</li>
+          </ol>
+          <div class="endpoints-box">
+            <div><span>Broker:</span> <code class="truncate">{{ endpoints.brokerUrl }}</code></div>
+            <div><span>Storage:</span> <code class="truncate">{{ endpoints.storageUrl }}</code></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  }
+
+  <!-- ======================================================
+       TAB 3: CONSOLA COMPLETA DE LOGS
+       ====================================================== -->
+  @if (activeTab() === 'logs') {
+    <section class="panel console-panel">
       <div class="panel-header">
         <div>
-          <h3>Momentum de Impactos &amp; Actividad</h3>
-          <span class="panel-sub">Azul (arriba) vs Rojo (abajo) en el tiempo del video</span>
+          <h3>Consola de Logs en Vivo</h3>
+          <span class="panel-sub">Eventos SSE, worker IA, caché VOD y cambios de sesión</span>
+        </div>
+        <div class="console-tools">
+          <span class="count-chip">{{ filteredLogs().length }} líneas</span>
+          <button type="button" class="mini-btn" (click)="clearVisibleLogs()">Limpiar</button>
         </div>
       </div>
 
-      <svg class="svg-chart momentum-svg" viewBox="0 0 420 126" role="img" aria-label="Línea de tiempo de impactos">
-        <line x1="14" y1="62" x2="406" y2="62" stroke="rgba(148,163,184,0.32)" stroke-dasharray="3 3" />
-        <text x="16" y="18" class="chart-axis c-blue-txt">CHUNG ▲</text>
-        <text x="16" y="118" class="chart-axis c-red-txt">HONG ▼</text>
-
-        @for (bar of momentumBars(); track bar.x + '-' + bar.y) {
-          <rect
-            [attr.x]="bar.x - 4"
-            [attr.y]="bar.y"
-            width="8"
-            [attr.height]="bar.height"
-            rx="3"
-            [attr.fill]="bar.competitor === 'CHUNG' ? '#38bdf8' : '#fb7185'"
-            opacity="0.9"
-          >
-            <title>{{ bar.tooltip }}</title>
-          </rect>
-        }
-      </svg>
-
       @if (logLayerDistribution().length > 0) {
-        <div class="stacked-section">
+        <div class="stacked-section stacked-top">
           <div class="stacked-bar">
             @for (seg of logLayerDistribution(); track seg.layer) {
               <div
@@ -339,22 +603,6 @@
           </div>
         </div>
       }
-    </section>
-  </div>
-
-  <!-- Consola de Logs en vivo + Caché / Arquitectura -->
-  <div class="dash-main-grid">
-    <section class="panel console-panel">
-      <div class="panel-header">
-        <div>
-          <h3>Consola de Logs en Vivo</h3>
-          <span class="panel-sub">Eventos SSE, triggers a Modal, cambios de estado y acciones IA</span>
-        </div>
-        <div class="console-tools">
-          <span class="count-chip">{{ filteredLogs().length }} líneas</span>
-          <button type="button" class="mini-btn" (click)="clearVisibleLogs()">Limpiar</button>
-        </div>
-      </div>
 
       <div class="filter-bar">
         @for (layer of layerFilters; track layer) {
@@ -369,10 +617,10 @@
         }
       </div>
 
-      <div class="log-stream">
+      <div class="log-stream log-stream-tall">
         @if (filteredLogs().length === 0) {
           <div class="empty-box">
-            Sin logs aún en esta categoría. Carga un video o pulsa <strong>Probar SSE</strong>.
+            Sin logs aún en esta categoría. Carga un video o pulsa <strong>Simular evento SSE</strong> en Controles.
           </div>
         } @else {
           @for (entry of filteredLogs(); track entry.id + '-' + entry.timestamp) {
@@ -392,145 +640,99 @@
         }
       </div>
     </section>
+  }
 
-    <aside class="side-panels">
-      <section class="panel">
-        <div class="panel-header">
-          <div>
-            <h3>Caché VOD Activa (Render)</h3>
-            <span class="panel-sub">Puntos listos en RAM para sincronización instantánea</span>
-          </div>
+  <!-- ======================================================
+       TAB 4: AUTO-DATASET & ENTRENAMIENTO IA
+       ====================================================== -->
+  @if (activeTab() === 'dataset') {
+    <section class="panel dataset-panel">
+      <div class="panel-header">
+        <div>
+          <h3>Auto-Dataset &amp; Entrenamiento IA (<code>TkdTemporalNet</code>)</h3>
+          <span class="panel-sub">
+            Reentrenamiento automático en nube cada <strong>5 correcciones</strong> o <strong>20 clips auto-verificados</strong>.
+            @if (autoLearnState()) {
+              · <strong>Cola:</strong> {{ autoLearnState()!.pendingHuman }}/5 humanas · {{ autoLearnState()!.pendingAuto }}/20 auto (corridas: {{ autoLearnState()!.autoTrainRuns }})
+            }
+            @if (modelMeta()) {
+              · <strong>Modelo:</strong> val_acc {{ modelMeta()!.valAcc }}% ({{ modelMeta()!.labeledClips }} clips reales)
+            }
+          </span>
         </div>
+        <div class="dataset-head-actions">
+          <span class="count-chip">{{ labeledCount() }} / {{ datasetCount() }} etiquetados</span>
+          <button
+            type="button"
+            class="dash-btn dash-btn-retrain"
+            [disabled]="retraining() || datasetCount() === 0"
+            (click)="retrainModelInCloud()"
+          >
+            {{ retraining() ? 'Entrenando...' : 'Reentrenar IA en Nube' }}
+          </button>
+        </div>
+      </div>
 
-        @if (cachedVideosEntries().length === 0) {
-          <div class="empty-box compact">No hay videos cacheados en memoria todavía.</div>
-        } @else {
-          <div class="cache-list">
-            @for (item of cachedVideosEntries(); track item.videoId) {
-              <div class="cache-row">
-                <div>
-                  <strong class="mono">{{ item.videoId }}</strong>
-                  <span class="cache-count">{{ item.count }} técnicas</span>
+      @if (retrainMessage()) {
+        <div class="retrain-banner">{{ retrainMessage() }}</div>
+      }
+
+      @if (parsedClips().length === 0) {
+        <div class="empty-box compact">Aún no hay clips disponibles en <code>/dataset</code>.</div>
+      } @else {
+        <div class="clips-grid">
+          @for (item of parsedClips(); track item.clip.clipId) {
+            <article class="clip-card" [class.clip-labeled]="!!item.clip.savedLabel">
+              <div class="clip-head">
+                <span
+                  class="clip-comp"
+                  [class.comp-chung]="item.competitor === 'CHUNG'"
+                  [class.comp-hong]="item.competitor === 'HONG'"
+                >
+                  {{ item.competitor }} @if (item.points > 0) { +{{ item.points }} }
+                </span>
+                <div class="clip-head-right">
+                  <span class="mono clip-ts">{{ formatVideoSec(item.timestampSec) }}</span>
+                  <button
+                    type="button"
+                    class="clip-del-btn"
+                    (click)="deleteClip(item.clip.clipId)"
+                    title="Eliminar clip"
+                    aria-label="Eliminar clip"
+                  >
+                    ×
+                  </button>
                 </div>
-                <button type="button" class="mini-btn mini-btn-danger" (click)="clearVideoCache(item.videoId)">
-                  Limpiar
-                </button>
               </div>
-            }
-          </div>
-        }
-      </section>
 
-      <section class="panel">
-        <div class="panel-header">
-          <div>
-            <h3>Flujo de Arquitectura</h3>
-            <span class="panel-sub">Cómo coopera cada capa en cada punto</span>
-          </div>
-        </div>
-        <ol class="flow-steps">
-          <li><strong>Subida (+faststart):</strong> 3 bloques paralelos de 4 MB → <code>os.pwrite</code> + <code>ffmpeg</code>.</li>
-          <li><strong>Broker WebFlux:</strong> verifica caché VOD y dispara el webhook a Modal sin bloquear.</li>
-          <li><strong>tesserocr C++ (0.18s):</strong> detecta el marcador oficial y congela 2.65s a 15 FPS.</li>
-          <li><strong>OpenVINO + TkdTemporalNet:</strong> alinea el impacto real y valida giro vs. combo.</li>
-          <li><strong>Push SSE:</strong> entrega el evento con marcador oficial exacto al HUD.</li>
-        </ol>
-        <div class="endpoints-box">
-          <div><span>Broker:</span> <code class="truncate">{{ endpoints.brokerUrl }}</code></div>
-          <div><span>Storage:</span> <code class="truncate">{{ endpoints.storageUrl }}</code></div>
-        </div>
-      </section>
-    </aside>
-  </div>
-
-  <!-- Galería + Etiquetador 1-clic + Reentrenamiento Cloud de la Red Neuronal -->
-  <section class="panel dataset-panel">
-    <div class="panel-header">
-      <div>
-        <h3>Auto-Dataset &amp; Entrenamiento IA (<code>TkdTemporalNet</code>)</h3>
-        <span class="panel-sub">
-          Aprendizaje automático activo en Modal ($0): cada <strong>5 correcciones tuyas</strong> o <strong>20 clips auto-verificados</strong> reentrena la red neuronal en la nube sin usar tu PC.
-          @if (autoLearnState()) {
-            · <strong>Cola auto-aprendizaje:</strong> {{ autoLearnState()!.pendingHuman }}/5 correcciones · {{ autoLearnState()!.pendingAuto }}/20 clips (corridas: {{ autoLearnState()!.autoTrainRuns }})
-          }
-          @if (modelMeta()) {
-            · <strong>Último modelo:</strong> val_acc {{ modelMeta()!.valAcc }}% ({{ modelMeta()!.labeledClips }} clips reales)
-          }
-        </span>
-      </div>
-      <div class="dataset-head-actions">
-        <span class="count-chip">{{ labeledCount() }} / {{ datasetCount() }} etiquetados</span>
-        <button
-          type="button"
-          class="dash-btn dash-btn-retrain"
-          [disabled]="retraining() || datasetCount() === 0"
-          (click)="retrainModelInCloud()"
-          title="Reentrenar TkdTemporalNet en Modal Free usando los clips etiquetados + data augmentation"
-        >
-          {{ retraining() ? 'Entrenando en Modal...' : 'Reentrenar IA en Nube ($0)' }}
-        </button>
-      </div>
-    </div>
-
-    @if (retrainMessage()) {
-      <div class="retrain-banner">{{ retrainMessage() }}</div>
-    }
-
-    @if (parsedClips().length === 0) {
-      <div class="empty-box compact">Aún no hay clips en <code>/dataset</code>.</div>
-    } @else {
-      <div class="clips-grid">
-        @for (item of parsedClips(); track item.clip.clipId) {
-          <article class="clip-card" [class.clip-labeled]="!!item.clip.savedLabel">
-            <div class="clip-head">
-              <span
-                class="clip-comp"
-                [class.comp-chung]="item.competitor === 'CHUNG'"
-                [class.comp-hong]="item.competitor === 'HONG'"
-              >
-                {{ item.competitor }} @if (item.points > 0) { +{{ item.points }} }
-              </span>
-              <div class="clip-head-right">
-                <span class="mono clip-ts">{{ formatVideoSec(item.timestampSec) }}</span>
-                <button
-                  type="button"
-                  class="clip-del-btn"
-                  (click)="deleteClip(item.clip.clipId)"
-                  title="Eliminar clip del dataset"
-                  aria-label="Eliminar clip"
-                >
-                  ×
-                </button>
-              </div>
-            </div>
-
-            @if (item.clip.thumbUrl) {
-              <img class="clip-thumb" [src]="item.clip.thumbUrl" [alt]="'Impacto ' + item.clip.clipId" loading="lazy" />
-            }
-
-            <div class="clip-label-grid">
-              @for (opt of actionLabelChoices; track opt.id) {
-                <button
-                  type="button"
-                  class="clip-lbl-btn"
-                  [class.clip-lbl-active]="item.clip.savedLabel === opt.id"
-                  [disabled]="savingClipId() === item.clip.clipId"
-                  (click)="labelClip(item.clip.clipId, opt.id)"
-                >
-                  {{ opt.short }}
-                </button>
+              @if (item.clip.thumbUrl) {
+                <img class="clip-thumb" [src]="item.clip.thumbUrl" [alt]="'Impacto ' + item.clip.clipId" loading="lazy" />
               }
-            </div>
 
-            <div class="clip-foot">
-              <span class="truncate" [title]="item.clip.clipId">{{ item.videoTag }}</span>
-              <a class="clip-link" [href]="item.clip.npzUrl" target="_blank" rel="noopener">
-                .npz ({{ formatBytes(item.clip.sizeBytes) }})
-              </a>
-            </div>
-          </article>
-        }
-      </div>
-    }
-  </section>
+              <div class="clip-label-grid">
+                @for (opt of actionLabelChoices; track opt.id) {
+                  <button
+                    type="button"
+                    class="clip-lbl-btn"
+                    [class.clip-lbl-active]="item.clip.savedLabel === opt.id"
+                    [disabled]="savingClipId() === item.clip.clipId"
+                    (click)="labelClip(item.clip.clipId, opt.id)"
+                  >
+                    {{ opt.short }}
+                  </button>
+                }
+              </div>
+
+              <div class="clip-foot">
+                <span class="truncate" [title]="item.clip.clipId">{{ item.videoTag }}</span>
+                <a class="clip-link" [href]="item.clip.npzUrl" target="_blank" rel="noopener">
+                  .npz ({{ formatBytes(item.clip.sizeBytes) }})
+                </a>
+              </div>
+            </article>
+          }
+        </div>
+      }
+    </section>
+  }
 </section>

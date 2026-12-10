@@ -73,7 +73,7 @@ export class AppComponent implements OnInit, OnDestroy {
   readonly spectatorMode = signal<boolean>(
     typeof window !== 'undefined' && window.location.search.includes('modo=tv')
   );
-  readonly scoreboardProfile = signal<ScoreboardProfile>('AUTO');
+  readonly scoreboardProfile = signal<ScoreboardProfile>(this.loadSavedProfile());
   readonly videoDuration = signal<number>(0);
   readonly syncOffsetSec = signal<number>(this.loadSavedSyncOffset());
   readonly inputError = signal<string | null>(null);
@@ -91,7 +91,7 @@ export class AppComponent implements OnInit, OnDestroy {
 
   readonly sseStatus = signal<SseConnectionState>('connecting');
   readonly workerStatus = signal<WorkerStatus | null>(null);
-  readonly liveTestMode = signal<boolean>(false);
+  readonly liveTestMode = signal<boolean>(this.loadSavedLiveMode());
 
   readonly activeHudEvent = signal<EventoTecnica | null>(null);
   readonly hudFadingOut = signal<boolean>(false);
@@ -220,8 +220,39 @@ export class AppComponent implements OnInit, OnDestroy {
   private readonly destroy$ = new Subject<void>();
   private readonly immediateSync$ = new Subject<SessionSyncRequest>();
   private readonly seekSync$ = new Subject<SessionSyncRequest>();
+  private readonly onStorageEvent = (ev: StorageEvent): void => {
+    this.ngZone.run(() => {
+      if (ev.key === 'tkd_sync_offset' && ev.newValue !== null) {
+        const val = Number(ev.newValue);
+        if (Number.isFinite(val) && val >= -3.0 && val <= 3.0) {
+          this.syncOffsetSec.set(val);
+        }
+      } else if (ev.key === 'tkd_scoreboard_profile' && ev.newValue) {
+        this.scoreboardProfile.set(ev.newValue as ScoreboardProfile);
+      } else if (ev.key === 'tkd_live_mode' && ev.newValue !== null) {
+        const nextLive = ev.newValue === 'true';
+        if (nextLive !== this.liveTestMode()) {
+          this.toggleSyncMode(false);
+        }
+      } else if (ev.key === 'tkd_play_cloud_video' && ev.newValue && !this.isDashboardPage()) {
+        try {
+          const vid = JSON.parse(ev.newValue) as CloudVideoItem;
+          if (vid?.videoId && vid?.streamUrl) {
+            this.selectCloudVideo(vid);
+          }
+        } catch {
+          // ignore malformed payload
+        }
+      } else if (ev.key === 'tkd_reanalyze_ts' && ev.newValue && !this.isDashboardPage()) {
+        this.reanalyzeCurrentVideo();
+      }
+    });
+  };
 
   ngOnInit(): void {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', this.onStorageEvent);
+    }
     this.eventStream.status$
       .pipe(takeUntil(this.destroy$))
       .subscribe((status) => this.sseStatus.set(status));
@@ -301,6 +332,9 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', this.onStorageEvent);
+    }
     this.uploadAbortController?.abort();
     this.destroy$.next();
     this.destroy$.complete();
@@ -432,6 +466,13 @@ export class AppComponent implements OnInit, OnDestroy {
 
   onProfileChange(profile: ScoreboardProfile): void {
     this.scoreboardProfile.set(profile);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('tkd_scoreboard_profile', profile);
+      }
+    } catch {
+      // ignore
+    }
   }
 
   adjustSyncOffset(delta: number): void {
@@ -443,6 +484,43 @@ export class AppComponent implements OnInit, OnDestroy {
       }
     } catch {
       // ignore
+    }
+  }
+
+  resetSyncOffset(): void {
+    this.syncOffsetSec.set(0);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('tkd_sync_offset', '0');
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  openCloudVideoFromDashboard(vid: CloudVideoItem): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('tkd_play_cloud_video', JSON.stringify(vid));
+      }
+    } catch {
+      // ignore
+    }
+    if (!this.isDashboardPage()) {
+      this.selectCloudVideo(vid);
+    }
+  }
+
+  requestReanalyzeFromDashboard(): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('tkd_reanalyze_ts', String(Date.now()));
+      }
+    } catch {
+      // ignore
+    }
+    if (!this.isDashboardPage()) {
+      this.reanalyzeCurrentVideo();
     }
   }
 
@@ -458,6 +536,31 @@ export class AppComponent implements OnInit, OnDestroy {
       // ignore
     }
     return 0;
+  }
+
+  private loadSavedProfile(): ScoreboardProfile {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem('tkd_scoreboard_profile');
+        if (raw === 'AUTO' || raw === 'WT_VERTICAL' || raw === 'HORIZONTAL_CHILE' || raw === 'POSE_ONLY') {
+          return raw;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return 'AUTO';
+  }
+
+  private loadSavedLiveMode(): boolean {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        return localStorage.getItem('tkd_live_mode') === 'true';
+      }
+    } catch {
+      // ignore
+    }
+    return false;
   }
 
   seekToImpact(impactSec: number): void {
@@ -593,9 +696,18 @@ export class AppComponent implements OnInit, OnDestroy {
       });
   }
 
-  toggleSyncMode(): void {
+  toggleSyncMode(persist = true): void {
     const next = !this.liveTestMode();
     this.liveTestMode.set(next);
+    if (persist) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('tkd_live_mode', String(next));
+        }
+      } catch {
+        // ignore
+      }
+    }
     if (next && this.pendingQueue().length > 0) {
       const flushed = [...this.pendingQueue()];
       this.pendingQueue.set([]);

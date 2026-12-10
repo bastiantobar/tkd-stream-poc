@@ -1,4 +1,12 @@
-<div class="broadcast-shell">
+<div class="broadcast-shell" [class.shell-tv]="spectatorMode()">
+  <input
+    #mp4FileInput
+    type="file"
+    accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v"
+    hidden
+    (change)="onMp4FileSelected($event)"
+  />
+
   @if (isDashboardPage()) {
     <!-- Vista 100% dedicada al Dashboard (en su propia pestaña, sin componentes del HUD) -->
     <app-system-dashboard
@@ -7,512 +15,297 @@
       [currentVideoId]="currentVideoId()"
       [cloudVideos]="cloudVideos()"
       [hudEventsCount]="history().length"
+      [scoreboardProfile]="scoreboardProfile()"
+      [syncOffsetSec]="syncOffsetSec()"
+      [liveTestMode]="liveTestMode()"
+      [uploadingVideo]="uploadingVideo()"
+      [uploadProgress]="uploadProgress()"
+      [uploadMessage]="uploadMessage()"
       (simulateRequested)="simulateEvent()"
       (videosRefreshRequested)="refreshCloudVideos()"
+      (profileChange)="onProfileChange($event)"
+      (syncOffsetAdjust)="adjustSyncOffset($event)"
+      (syncOffsetReset)="resetSyncOffset()"
+      (toggleLiveModeRequested)="toggleSyncMode()"
+      (uploadMp4Requested)="triggerMp4UploadPicker()"
+      (cancelUploadRequested)="cancelUpload()"
+      (selectCloudVideoRequested)="openCloudVideoFromDashboard($event)"
+      (deleteCloudVideoRequested)="removeCloudVideo($event.video, $event.event)"
+      (reanalyzeRequested)="requestReanalyzeFromDashboard()"
     ></app-system-dashboard>
   } @else {
-  <!-- Barra superior de control -->
-  <header class="topbar">
-    <div class="brand-group">
-      <div class="brand">
-        <div class="brand-badge" aria-hidden="true">
-          <span>WT</span>
+    <!-- Barra superior minimalista -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand">
+          <div class="brand-badge" aria-hidden="true"><span>WT</span></div>
+          <div class="brand-text">
+            <h1>TKD HUD</h1>
+          </div>
         </div>
-        <div class="brand-text">
-          <h1>TKD STREAM HUD</h1>
-          <span>TAEKWONDO LIVE EXPLAINER</span>
-        </div>
-      </div>
 
-      <div
-        class="sse-pill"
-        [class.sse-ok]="sseStatus() === 'connected'"
-        [class.sse-warn]="sseStatus() === 'connecting'"
-        [class.sse-err]="sseStatus() === 'error'"
-        title="Estado de la conexión en tiempo real con event-broker"
-      >
-        <span class="dot"></span>
-        <span>
-          @switch (sseStatus()) {
-            @case ('connected') { EN VIVO · SSE }
-            @case ('connecting') { CONECTANDO... }
-            @default { RECONECTANDO }
-          }
+        <span
+          class="sse-dot-pill"
+          [class.sse-ok]="sseStatus() === 'connected'"
+          [class.sse-warn]="sseStatus() === 'connecting'"
+          [class.sse-err]="sseStatus() === 'error'"
+          [title]="sseStatus() === 'connected' ? 'Conexión en vivo activa' : 'Conectando con el servidor'"
+        >
+          <span class="dot"></span>
+          <span>{{ sseStatus() === 'connected' ? 'EN VIVO' : 'CONECTANDO' }}</span>
         </span>
       </div>
 
       @if (!spectatorMode()) {
-        <a
-          class="btn-dash-link"
-          href="#dashboard"
-          target="_blank"
-          rel="noopener"
-          title="Abrir el Dashboard de Observabilidad, Gráficas y Etiquetador IA en una pestaña independiente"
-        >
-          <span>Dashboard</span>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-            <polyline stroke-linecap="round" stroke-linejoin="round" points="15 3 21 3 21 9" />
-            <line stroke-linecap="round" stroke-linejoin="round" x1="10" y1="14" x2="21" y2="3" />
-          </svg>
-        </a>
-      }
-    </div>
+        <form class="url-controls" (ngSubmit)="loadBroadcast()">
+          <div class="input-wrap">
+            <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+              <path stroke-linecap="round" stroke-linejoin="round" d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+            </svg>
+            <input
+              type="text"
+              name="videoInput"
+              [(ngModel)]="videoInput"
+              placeholder="Pega un enlace de YouTube o video .mp4..."
+              autocomplete="off"
+            />
+          </div>
 
-    @if (!spectatorMode()) {
-      <form class="url-controls" (ngSubmit)="loadBroadcast()">
-        <div class="input-wrap">
-          <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-            <path stroke-linecap="round" stroke-linejoin="round" d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-          </svg>
-          <input
-            type="text"
-            name="videoInput"
-            [(ngModel)]="videoInput"
-            placeholder="Pega una URL de YouTube, enlace .mp4 directo o sube un combate..."
-            autocomplete="off"
-          />
-        </div>
-
-        <select
-          class="profile-select"
-          name="scoreboardProfile"
-          [ngModel]="scoreboardProfile()"
-          (ngModelChange)="onProfileChange($event)"
-          title="Perfil de marcador de la transmisión (Auto, World Taekwondo, Chile OBS horizontal o Solo Pose)"
-        >
-          <option value="AUTO">Marcador: Auto</option>
-          <option value="WT_VERTICAL">WT Oficial</option>
-          <option value="HORIZONTAL_CHILE">Chile / OBS</option>
-          <option value="POSE_ONLY">Solo Pose</option>
-        </select>
-
-        <div class="url-buttons">
           <button type="submit" class="btn-primary">
             <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M8 5v14l11-7z" />
             </svg>
             <span>Cargar</span>
           </button>
+        </form>
+      }
 
-          <button
-            type="button"
-            class="btn-upload"
-            [disabled]="uploadingVideo()"
-            (click)="triggerMp4UploadPicker()"
-            title="Subir combate .mp4 a la nube (Modal Volume, sin bloqueos de YouTube)"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline stroke-linecap="round" stroke-linejoin="round" points="17 8 12 3 7 8" />
-              <line stroke-linecap="round" stroke-linejoin="round" x1="12" y1="3" x2="12" y2="15" />
-            </svg>
-            <span>{{ uploadingVideo() ? 'Subiendo ' + uploadProgress() + '%' : 'Subir .mp4' }}</span>
-          </button>
-        </div>
-
-        <input
-          #mp4FileInput
-          type="file"
-          accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v"
-          hidden
-          (change)="onMp4FileSelected($event)"
-        />
-      </form>
-    }
-
-    <div class="status-actions">
-      <button
-        type="button"
-        class="btn-mode"
-        [class.mode-tv]="spectatorMode()"
-        (click)="toggleSpectatorMode()"
-        title="Alternar entre Modo Espectador (pantalla TV limpia solo lectura) y Modo Admin"
-      >
-        <span>{{ spectatorMode() ? 'Vista TV · Salir' : 'Vista TV' }}</span>
-      </button>
-
-      @if (!spectatorMode()) {
+      <div class="status-actions">
         <button
           type="button"
           class="btn-mode"
-          [class.mode-live]="liveTestMode()"
-          (click)="toggleSyncMode()"
-          title="Alternar entre sincronización exacta con el tiempo del video (Sync VOD) y disparo inmediato (Live)"
+          [class.mode-tv]="spectatorMode()"
+          (click)="toggleSpectatorMode()"
+          title="Alternar pantalla limpia de transmisión"
         >
-          <span class="mode-dot"></span>
-          <span>{{ liveTestMode() ? 'Live Inmediato' : 'Sync VOD' }}</span>
+          <span>{{ spectatorMode() ? 'Salir Vista TV' : 'Vista TV' }}</span>
         </button>
 
-        <button type="button" class="btn-sim" (click)="simulateEvent()" title="Probar tarjeta HUD con un evento simulado">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-            <polygon stroke-linecap="round" stroke-linejoin="round" points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-          </svg>
-          <span>Simular</span>
-        </button>
-      }
-    </div>
-  </header>
-
-  @if (sseStatus() !== 'connected') {
-    <div class="wake-banner" role="status">
-      <span class="pulse-mini"></span>
-      <span>
-        Activando servidor de transmisión en la nube (Render Free tarda ~15–30s al despertar tras inactividad)...
-      </span>
-    </div>
-  }
-
-  @if (inputError()) {
-    <div class="error-banner" role="alert">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-        <circle cx="12" cy="12" r="10" />
-        <line x1="12" y1="8" x2="12" y2="12" />
-        <line x1="12" y1="16" x2="12.01" y2="16" />
-      </svg>
-      <span>{{ inputError() }}</span>
-    </div>
-  }
-
-  @if (uploadingVideo() || cloudVideos().length > 0) {
-    <section class="cloud-library-bar" aria-label="Biblioteca de combates en la nube">
-      <div class="cloud-lib-header">
-        <div class="cloud-lib-title">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" />
-          </svg>
-          <span>BIBLIOTECA NUBE .MP4</span>
-          @if (cloudVideos().length > 0) {
-            <span class="count-badge">{{ cloudVideos().length }}</span>
-          }
-        </div>
-        @if (uploadingVideo()) {
-          <div class="upload-header-right">
-            <span class="upload-progress-text">
-              {{ uploadMessage() }} · <strong>{{ uploadProgress() }}%</strong>
-            </span>
-            <button
-              type="button"
-              class="btn-ghost btn-ghost-danger"
-              (click)="cancelUpload()"
-              title="Cancelar subida en curso"
-            >
-              Cancelar
-            </button>
-          </div>
+        @if (!spectatorMode()) {
+          <a
+            class="btn-dash-link"
+            href="#dashboard"
+            target="_blank"
+            rel="noopener"
+            title="Abrir Dashboard: gráficas, controles de sincronización, biblioteca .mp4, logs e IA"
+          >
+            <span>Dashboard</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+              <polyline stroke-linecap="round" stroke-linejoin="round" points="15 3 21 3 21 9" />
+              <line stroke-linecap="round" stroke-linejoin="round" x1="10" y1="14" x2="21" y2="3" />
+            </svg>
+          </a>
         }
       </div>
+    </header>
 
-      @if (uploadingVideo()) {
-        <div class="upload-progress-track">
-          <div class="upload-progress-fill" [style.width.%]="uploadProgress()"></div>
+    @if (inputError()) {
+      <div class="error-banner" role="alert">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="8" x2="12" y2="12" />
+          <line x1="12" y1="16" x2="12.01" y2="16" />
+        </svg>
+        <span>{{ inputError() }}</span>
+      </div>
+    }
+
+    <!-- Cuerpo principal: Marcador limpio + Video + Feed lateral -->
+    <main class="broadcast-grid" [class.grid-tv]="spectatorMode()">
+      <section class="stage-column">
+        <!-- Marcador olímpico limpio (sin controles ni texto técnico) -->
+        <div class="scoreboard-bar scoreboard-clean">
+          <div class="competitor-score chung-side">
+            <div class="side-meta">
+              <span class="side-dot chung-dot"></span>
+              <div class="side-labels">
+                <span class="side-tag">CHUNG</span>
+                <span class="side-sub">AZUL</span>
+              </div>
+            </div>
+            <strong class="score-value">{{ chungScore() }}</strong>
+          </div>
+
+          <div class="match-clock">
+            <strong class="clock-value">{{ formatSeconds(currentTime()) }}</strong>
+          </div>
+
+          <div class="competitor-score hong-side">
+            <strong class="score-value">{{ hongScore() }}</strong>
+            <div class="side-meta side-meta-right">
+              <div class="side-labels side-labels-right">
+                <span class="side-tag">HONG</span>
+                <span class="side-sub">ROJO</span>
+              </div>
+              <span class="side-dot hong-dot"></span>
+            </div>
+          </div>
         </div>
-      }
 
-      @if (cloudVideos().length > 0) {
-        <div class="cloud-video-chips">
-          @for (vid of cloudVideos(); track vid.videoId) {
-            <div
-              class="cloud-chip"
-              [class.cloud-chip-active]="currentVideoId() === vid.videoId"
-              (click)="selectCloudVideo(vid)"
-              title="Reproducir y analizar en Modal sin bloqueos de YouTube"
-            >
-              <svg class="chip-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M8 5v14l11-7z" />
-              </svg>
-              <span class="cloud-chip-name">{{ vid.filename }}</span>
-              <span class="cloud-chip-size">{{ formatFileSize(vid.sizeBytes) }}</span>
-              @if (!spectatorMode()) {
+        <!-- Reproductor limpio + Tarjeta HUD solo cuando ocurre un punto -->
+        <div class="player-stage">
+          <div
+            #ytPlayerContainer
+            class="yt-player-host"
+            [hidden]="playerMode() !== 'youtube'"
+          ></div>
+
+          <video
+            #mp4Player
+            class="mp4-player-host"
+            [hidden]="playerMode() !== 'mp4'"
+            [src]="mp4StreamUrl() || ''"
+            controls
+            playsinline
+            preload="metadata"
+            (loadedmetadata)="onMp4LoadedMetadata()"
+          ></video>
+
+          @if (!currentVideoId()) {
+            <div class="player-placeholder">
+              <div class="placeholder-inner">
+                <div class="placeholder-kicker">TAEKWONDO WT · EXPLICADOR EN VIVO</div>
+                <h2>Mira el combate y entiende cada punto al instante</h2>
+                <p>
+                  Pega arriba un combate de YouTube o pulsa <strong>Cargar</strong> para comenzar.
+                  Los controles técnicos, gráficas y subida <code>.mp4</code> están en el <strong>Dashboard</strong>.
+                </p>
+                <div class="placeholder-actions">
+                  <button type="button" class="hero-action hero-upload" (click)="loadBroadcast()">
+                    <strong>Cargar combate de prueba</strong>
+                    <span>Torneo Chile · Daedo PSS en vivo</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          }
+
+          <!-- Capa HUD limpia: sin badges fijos sobre el video, solo tarjeta al puntuar -->
+          <div class="hud-overlay hud-overlay-clean">
+            @for (ev of activeHudEvent() ? [activeHudEvent()!] : []; track hudRenderKey()) {
+              <div
+                class="hud-card"
+                [class.hud-chung]="ev.competidor === 'CHUNG'"
+                [class.hud-hong]="ev.competidor === 'HONG'"
+                [class.hud-fading]="hudFadingOut()"
+              >
+                <div class="hud-accent"></div>
+
+                <div class="hud-content">
+                  <div class="hud-header-row">
+                    <span class="hud-competitor-pill">
+                      {{ ev.competidor === 'CHUNG' ? 'CHUNG · AZUL' : 'HONG · ROJO' }}
+                    </span>
+                    <span class="hud-zone-pill">{{ getImpactZoneLabel(ev) }}</span>
+                    @if (ev.timestampVideo > 0) {
+                      <span class="hud-ts">{{ formatSeconds(ev.timestampVideo) }}</span>
+                    }
+                  </div>
+
+                  <div class="hud-main-row">
+                    <div class="hud-technique-name">{{ ev.tecnica }}</div>
+                    <div class="hud-points-badge">+{{ ev.puntos }}</div>
+                  </div>
+
+                  <p class="hud-explanation">{{ ev.explicacion }}</p>
+
+                  <div class="hud-timer-track">
+                    <div class="hud-timer-fill"></div>
+                  </div>
+                </div>
+              </div>
+            }
+          </div>
+        </div>
+
+        <!-- Línea de impactos delgada y discreta (clic para saltar al golpe) -->
+        @if (currentVideoId() && timelineMarkers().length > 0 && !spectatorMode()) {
+          <div class="impact-timeline impact-timeline-slim" aria-label="Puntos detectados en el video">
+            <div class="impact-tl-track">
+              <div class="impact-tl-progress" [style.width.%]="timelineProgressPct()"></div>
+              @for (m of timelineMarkers(); track m.key) {
                 <button
                   type="button"
-                  class="cloud-chip-del"
-                  (click)="removeCloudVideo(vid, $event)"
-                  title="Eliminar video de la nube"
-                  aria-label="Eliminar video"
-                >
-                  ×
-                </button>
+                  class="impact-dot"
+                  [class.dot-chung]="m.competitor === 'CHUNG'"
+                  [class.dot-hong]="m.competitor === 'HONG'"
+                  [class.dot-big]="m.points >= 3"
+                  [style.left.%]="m.leftPct"
+                  (click)="seekToImpact(m.ts)"
+                  [title]="formatSeconds(m.ts) + ' · ' + m.competitor + ' +' + m.points + ' (' + m.tecnica + ')'"
+                ></button>
               }
             </div>
-          }
-        </div>
-      }
-    </section>
-  }
-
-  <!-- Cuerpo principal: Escenario Broadcast + Feed lateral -->
-  <main class="broadcast-grid">
-    <section class="stage-column">
-      <!-- Marcador deportivo olímpico -->
-      <div class="scoreboard-bar">
-        <div class="competitor-score chung-side">
-          <div class="side-meta">
-            <span class="side-dot chung-dot"></span>
-            <div class="side-labels">
-              <span class="side-tag">CHUNG</span>
-              <span class="side-sub">PETO AZUL</span>
-            </div>
           </div>
-          <strong class="score-value">{{ chungScore() }}</strong>
-        </div>
+        }
+      </section>
 
-        <div class="match-clock">
-          <span class="clock-label">TIEMPO VIDEO</span>
-          <strong class="clock-value">{{ formatSeconds(currentTime()) }}</strong>
-
-          @if (!spectatorMode()) {
-            <div class="sync-offset-ctrl" title="Ajuste fino en vivo del timing de tarjetas (-3.0s adelanta, +3.0s retrasa)">
-              <button type="button" (click)="adjustSyncOffset(-0.25)" aria-label="Adelantar tarjetas">−</button>
-              <span>Sync {{ syncOffsetSec() >= 0 ? '+' : '' }}{{ syncOffsetSec().toFixed(2) }}s</span>
-              <button type="button" (click)="adjustSyncOffset(0.25)" aria-label="Retrasar tarjetas">+</button>
-            </div>
-          }
-
-          <div class="clock-pills">
-            @if (pendingQueue().length > 0) {
-              <span class="queue-pill">
-                {{ pendingQueue().length }} en cola
-              </span>
-            }
-            @if (workerStatus() && workerStatus()!.status !== 'IDLE') {
-              <span
-                class="worker-pill"
-                [class.worker-gpu]="workerStatus()!.status === 'STARTING_GPU' || workerStatus()!.status === 'ANALYZING'"
-                [class.worker-ok]="workerStatus()!.status === 'DONE' || workerStatus()!.status === 'CACHED'"
-                [class.worker-err]="workerStatus()!.status === 'ERROR'"
-                [title]="workerStatus()!.message || workerStatus()!.status"
-              >
-                @if (workerStatus()!.status === 'STARTING_GPU' || workerStatus()!.status === 'ANALYZING') {
-                  <span class="pulse-mini"></span>
+      <!-- Panel lateral limpio: solo historial de acciones clicable -->
+      @if (!spectatorMode()) {
+        <aside class="history-panel">
+          <div class="history-header">
+            <div class="history-title-group">
+              <div class="history-title-row">
+                <h2>Puntos del Combate</h2>
+                @if (history().length > 0) {
+                  <span class="count-badge count-neutral">{{ history().length }}</span>
                 }
-                <span class="worker-pill-text">{{ workerStatus()!.message || workerStatus()!.status }}</span>
-              </span>
-            }
-          </div>
-        </div>
-
-        <div class="competitor-score hong-side">
-          <strong class="score-value">{{ hongScore() }}</strong>
-          <div class="side-meta side-meta-right">
-            <div class="side-labels side-labels-right">
-              <span class="side-tag">HONG</span>
-              <span class="side-sub">PETO ROJO</span>
-            </div>
-            <span class="side-dot hong-dot"></span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Escenario del reproductor dual + Capa HUD -->
-      <div class="player-stage">
-        <div
-          #ytPlayerContainer
-          class="yt-player-host"
-          [hidden]="playerMode() !== 'youtube'"
-        ></div>
-
-        <video
-          #mp4Player
-          class="mp4-player-host"
-          [hidden]="playerMode() !== 'mp4'"
-          [src]="mp4StreamUrl() || ''"
-          controls
-          playsinline
-          preload="metadata"
-          (loadedmetadata)="onMp4LoadedMetadata()"
-        ></video>
-
-        @if (!currentVideoId()) {
-          <div class="player-placeholder">
-            <div class="placeholder-inner">
-              <div class="placeholder-kicker">WORLD TAEKWONDO · AI BROADCAST OVERLAY</div>
-              <h2>Entiende cada punto del combate en tiempo real</h2>
-              <p>
-                Sube un combate <strong>.mp4</strong> a la nube o carga una transmisión para ver el
-                marcador oficial y la explicación instantánea de cada patada sobre el video.
-              </p>
-
-              <div class="placeholder-actions">
-                <button type="button" class="hero-action hero-upload" (click)="triggerMp4UploadPicker()">
-                  <strong>Subir combate .mp4</strong>
-                  <span>100% en nube · Sin bloqueos anti-bot</span>
-                </button>
-                <button type="button" class="hero-action hero-sim" (click)="simulateEvent()">
-                  <strong>Probar tarjeta HUD</strong>
-                  <span>Dispara un evento simulado al instante</span>
-                </button>
               </div>
+              <span class="history-subtitle">Haz clic en cualquier jugada para repetirla</span>
             </div>
-          </div>
-        }
 
-        <!-- Capa HUD: position: absolute; pointer-events: none; -->
-        <div class="hud-overlay">
-          <div class="hud-top-badge">
-            <span class="live-chip">
-              <span class="chip-indicator"></span>
-              AI POSE · OCR HUD
-            </span>
-            @if (currentVideoId()) {
-              <span class="time-chip">{{ formatSeconds(currentTime()) }}</span>
-            }
-          </div>
-
-          @for (ev of activeHudEvent() ? [activeHudEvent()!] : []; track hudRenderKey()) {
-            <div
-              class="hud-card"
-              [class.hud-chung]="ev.competidor === 'CHUNG'"
-              [class.hud-hong]="ev.competidor === 'HONG'"
-              [class.hud-fading]="hudFadingOut()"
-            >
-              <div class="hud-accent"></div>
-
-              <div class="hud-content">
-                <div class="hud-header-row">
-                  <span class="hud-competitor-pill">
-                    {{ ev.competidor === 'CHUNG' ? 'CHUNG · AZUL' : 'HONG · ROJO' }}
-                  </span>
-                  <span class="hud-zone-pill">{{ getImpactZoneLabel(ev) }}</span>
-                  @if (hudContextTag()) {
-                    <span class="hud-context-pill">{{ hudContextTag() }}</span>
-                  }
-                  @if (ev.timestampVideo > 0) {
-                    <span class="hud-ts">{{ formatSeconds(ev.timestampVideo) }}</span>
-                  }
-                </div>
-
-                <div class="hud-main-row">
-                  <div class="hud-technique-name">{{ ev.tecnica }}</div>
-                  <div class="hud-points-badge">+{{ ev.puntos }} PTS</div>
-                </div>
-
-                <p class="hud-explanation">{{ ev.explicacion }}</p>
-
-                <div class="hud-timer-track">
-                  <div class="hud-timer-fill"></div>
-                </div>
-              </div>
-            </div>
-          }
-        </div>
-      </div>
-
-      <!-- Timeline interactivo de impactos (clic para saltar 1.5s antes del golpe) -->
-      @if (currentVideoId() && timelineMarkers().length > 0) {
-        <div class="impact-timeline" aria-label="Línea de tiempo interactiva de golpes">
-          <div class="impact-tl-head">
-            <span>LÍNEA DE IMPACTOS · CLIC PARA REPETIR GOLPE</span>
-            <span class="mono">{{ timelineMarkers().length }} acciones</span>
-          </div>
-          <div class="impact-tl-track">
-            <div class="impact-tl-progress" [style.width.%]="timelineProgressPct()"></div>
-            @for (m of timelineMarkers(); track m.key) {
-              <button
-                type="button"
-                class="impact-dot"
-                [class.dot-chung]="m.competitor === 'CHUNG'"
-                [class.dot-hong]="m.competitor === 'HONG'"
-                [class.dot-big]="m.points >= 3"
-                [style.left.%]="m.leftPct"
-                (click)="seekToImpact(m.ts)"
-                [title]="formatSeconds(m.ts) + ' · ' + m.competitor + ' +' + m.points + ' (' + m.tecnica + ')'"
-              ></button>
-            }
-          </div>
-        </div>
-      }
-    </section>
-
-    <!-- Panel lateral: Feed en vivo + Guía rápida WT -->
-    <aside class="history-panel">
-      <div class="history-header">
-        <div class="history-title-group">
-          <div class="history-title-row">
-            <h2>Acciones Detectadas</h2>
             @if (history().length > 0) {
-              <span class="count-badge count-neutral">{{ history().length }}</span>
+              <button type="button" class="btn-ghost btn-ghost-danger" (click)="clearHistory()" title="Limpiar lista">
+                Limpiar
+              </button>
             }
           </div>
-          <span class="history-subtitle">Puntos oficiales y explicación en vivo</span>
-        </div>
 
-        <div class="history-actions">
-          @if (currentVideoId()) {
-            <button
-              type="button"
-              class="btn-ghost"
-              (click)="reanalyzeCurrentVideo()"
-              title="Limpiar caché de este video y volver a analizar en Modal desde el segundo actual"
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
-                <polyline stroke-linecap="round" stroke-linejoin="round" points="23 4 23 10 17 10" />
-                <path stroke-linecap="round" stroke-linejoin="round" d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-              </svg>
-              <span>Re-analizar</span>
-            </button>
-          }
-          @if (history().length > 0) {
-            <button type="button" class="btn-ghost btn-ghost-danger" (click)="clearHistory()" title="Limpiar lista local">
-              Limpiar
-            </button>
-          }
-        </div>
-      </div>
-
-      @if (pendingQueue().length > 0) {
-        <div class="pending-box">
-          <span class="pending-dot"></span>
-          <span>
-            <strong>{{ pendingQueue().length }} en cola sync</strong> · próximo en
-            <code>{{ formatSeconds(pendingQueue()[0].timestampVideo) }}</code>
-          </span>
-        </div>
-      }
-
-      <div class="history-list">
-        @if (history().length === 0) {
-          <div class="history-empty">
-            <div class="empty-icon" aria-hidden="true">🥋</div>
-            <p>Esperando puntos del combate...</p>
-            <span>Carga un video arriba o pulsa <strong>Simular</strong> para ver cómo aparece cada técnica.</span>
-          </div>
-        } @else {
-          @for (item of history(); track item.id) {
-            <article
-              class="history-item"
-              [class.item-chung]="item.competidor === 'CHUNG'"
-              [class.item-hong]="item.competidor === 'HONG'"
-            >
-              <div class="item-top">
-                <span class="item-comp">
-                  {{ item.competidor === 'CHUNG' ? 'CHUNG · AZUL' : 'HONG · ROJO' }}
-                </span>
-                <span class="item-meta">
-                  {{ item.timestampVideo > 0 ? formatSeconds(item.timestampVideo) : item.recibidoEn }}
-                </span>
-                <span class="item-pts">+{{ item.puntos }}</span>
+          <div class="history-list">
+            @if (history().length === 0) {
+              <div class="history-empty">
+                <div class="empty-icon" aria-hidden="true">🥋</div>
+                <p>Sin puntos registrados todavía</p>
+                <span>Cuando suba el marcador verás aquí cada patada, puño o Gam-jeom explicado.</span>
               </div>
-              <div class="item-tech">{{ item.tecnica }}</div>
-              <p class="item-exp">{{ item.explicacion }}</p>
-            </article>
-          }
-        }
-      </div>
-
-      <!-- Mini guía de reglas WT para espectadores nuevos -->
-      <div class="wt-legend" aria-label="Guía rápida de puntajes de Taekwondo WT">
-        <span class="legend-title">GUÍA DE PUNTAJES WT</span>
-        <div class="legend-grid">
-          <span class="legend-chip"><strong>+1</strong> Puño / Falta</span>
-          <span class="legend-chip"><strong>+2</strong> Peto</span>
-          <span class="legend-chip"><strong>+3</strong> Cabeza</span>
-          <span class="legend-chip"><strong>+4</strong> Giro Peto</span>
-          <span class="legend-chip"><strong>+5</strong> Giro Cabeza</span>
-        </div>
-      </div>
-    </aside>
-  </main>
+            } @else {
+              @for (item of history(); track item.id) {
+                <article
+                  class="history-item history-item-clickable"
+                  [class.item-chung]="item.competidor === 'CHUNG'"
+                  [class.item-hong]="item.competidor === 'HONG'"
+                  (click)="item.timestampVideo > 0 && seekToImpact(item.timestampVideo)"
+                  [title]="item.timestampVideo > 0 ? 'Clic para repetir jugada en ' + formatSeconds(item.timestampVideo) : ''"
+                >
+                  <div class="item-top">
+                    <span class="item-comp">
+                      {{ item.competidor === 'CHUNG' ? 'CHUNG' : 'HONG' }}
+                    </span>
+                    <span class="item-meta">
+                      {{ item.timestampVideo > 0 ? formatSeconds(item.timestampVideo) : item.recibidoEn }}
+                    </span>
+                    <span class="item-pts">+{{ item.puntos }}</span>
+                  </div>
+                  <div class="item-tech">{{ item.tecnica }}</div>
+                  <p class="item-exp">{{ item.explicacion }}</p>
+                </article>
+              }
+            }
+          </div>
+        </aside>
+      }
+    </main>
   }
 </div>
