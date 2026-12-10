@@ -2862,31 +2862,26 @@ def refine_score_events_with_retro_window(
             and not is_pure_gamjeom
             and tecnica != "Falta (Gam-jeom) o puño"
         ):
-            is_complex_combo = bool(
-                kin.same_leg_chain
-                or kin.alternating_chain
-                or kin.mixed_spin_combo
-                or kin.height_change != "NONE"
-            )
             auto_label = (
-                "SPIN_HEAD" if "giro a la cabeza" in tecnica.lower()
-                else "SPIN_BODY" if ("giro al peto" in tecnica.lower() or "giro" in tecnica.lower() and delta in (2, 4))
-                else "COMBO" if (is_complex_combo or "combinación" in tecnica.lower() or "encadenada" in tecnica.lower() or "devolución" in tecnica.lower())
-                else "DIRECT_HEAD" if tecnica in ("Patada a la cabeza", "Cabeza + Gam-jeom")
-                else "DIRECT_BODY" if tecnica in ("Patada al peto", "Patada al peto + Gam-jeom")
-                else "PUNCH" if tecnica in ("Puño al peto", "Puño + Gam-jeom")
-                else "COMBO"
+                "SPIN_HEAD" if (delta == 5 and "giro" in tecnica.lower())
+                else "SPIN_BODY" if (delta == 4 and "giro" in tecnica.lower())
+                else "COMBO" if (delta in (4, 5) or "combinación" in tecnica.lower() or "encadenada" in tecnica.lower() or "devolución" in tecnica.lower())
+                else "DIRECT_HEAD" if delta == 3
+                else "DIRECT_BODY" if delta == 2
+                else "PUNCH"
             )
-            # En esta fase de ensayo: auto-verificación más amplia pero con deduplicación inteligente
+            # Regla de pureza para auto-entrenamiento: solo auto-verificamos ground-truth oficial
+            # no ambiguo del marcador WT (evita envenenar la red con falsos giros en +2/+3).
             auto_verified = bool(
                 kin.valid_frames >= 5
                 and gj_delta == 0
                 and (
-                    (auto_label == "DIRECT_BODY" and kin.peak_zone == "BODY")
-                    or (auto_label == "DIRECT_HEAD" and (kin.peak_zone == "HEAD" or delta == 3))
-                    or (auto_label == "PUNCH" and kin.max_wrist_ext >= 0.78 and kin.max_ankle_above_hip < 0.12)
-                    or (auto_label in ("SPIN_BODY", "SPIN_HEAD") and kin.has_real_spin)
-                    or (auto_label == "COMBO" and (is_complex_combo or kin.distinct_kicks >= 2))
+                    (delta == 2 and auto_label == "DIRECT_BODY" and kin.max_ankle_above_hip >= -0.05)
+                    or (delta == 3 and auto_label == "DIRECT_HEAD" and kin.max_ankle_above_hip >= 0.0)
+                    or (delta == 1 and auto_label == "PUNCH" and kin.max_wrist_ext >= 0.80 and kin.max_ankle_above_hip < 0.12)
+                    or (delta == 4 and auto_label == "SPIN_BODY" and kin.has_real_spin and kin.spin_score >= 0.55)
+                    or (delta == 5 and auto_label == "SPIN_HEAD" and kin.has_real_spin and kin.spin_score >= 0.55)
+                    or (delta in (4, 5) and auto_label == "COMBO" and not kin.has_real_spin and kin.distinct_kicks >= 2)
                 )
             )
             is_dup_clip = bool(

@@ -307,11 +307,13 @@ def train(
     xs: List[np.ndarray] = []
     ys: List[int] = []
 
+    n_human_loaded = 0
+    n_auto_loaded = 0
     if dataset_dir is not None:
-        real_x, real_y, n_human, n_auto = load_real_dataset(dataset_dir, labels_path, rng, aug_factor=5)
+        real_x, real_y, n_human_loaded, n_auto_loaded = load_real_dataset(dataset_dir, labels_path, rng, aug_factor=5)
         print(
             f"[DATA] Clips reales cargados (con augmentation): {len(real_x)} "
-            f"(humanos={n_human}, auto_verificados={n_auto})",
+            f"(humanos={n_human_loaded}, auto_verificados={n_auto_loaded})",
             flush=True,
         )
         xs.extend(real_x)
@@ -382,6 +384,8 @@ def train(
             "classes": list(ACTION_CLASSES),
             "seq_len": SEQ_LEN,
             "val_acc": best_acc,
+            "human_clips": n_human_loaded,
+            "auto_clips": n_auto_loaded,
         },
         str(out_path),
     )

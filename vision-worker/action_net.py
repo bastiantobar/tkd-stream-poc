@@ -409,29 +409,41 @@ def analyze_sequence_kinematics(
                 elif p1[3] == "HEAD" and p2[3] == "BODY" and height_change == "NONE":
                     height_change = "HEAD_TO_BODY"
 
-    # Detección mejorada de giro real de torso (180°/360°, incluyendo Dwit Chagui en cámara lateral):
-    # Analiza ±0.80s alrededor del pico de impacto buscando inversión real en hombros y/o caderas.
+    # Detección robusta de giro real de torso (180°/360°) DURANTE el golpe ([-0.48s, +0.30s] del pico):
+    # Usa filtro mediana de 3 frames para eliminar swaps instantáneos de hombros/caderas de YOLO-pose
+    # (que antes disparaban falsos giros en patadas directas y puños).
     def _measure_inversion(dx_series: List[Tuple[int, float]]) -> Tuple[bool, float]:
         local_vals = [
-            val for idx, val in dx_series if abs(timestamps[idx] - impact_ts) <= 0.80
+            val
+            for idx, val in dx_series
+            if (impact_ts - 0.65) <= timestamps[idx] <= (impact_ts + 0.40)
         ]
-        if len(local_vals) < 3:
+        if len(local_vals) < 4:
             return False, 0.0
-        mn, mx = min(local_vals), max(local_vals)
+        # Filtro mediana de 3 puntos para anular intercambios aislados izq/der de 1 frame
+        smoothed: List[float] = []
+        for k in range(len(local_vals)):
+            lo = max(0, k - 1)
+            hi = min(len(local_vals), k + 2)
+            smoothed.append(float(np.median(local_vals[lo:hi])))
+        mn, mx = min(smoothed), max(smoothed)
         sweep = mx - mn
-        # Inversión de perfil real (calibrado para cámaras laterales chilenas y WT)
-        flipped = mn <= -0.14 and mx >= 0.14 and sweep >= 0.44
-        score = min(1.0, max(0.0, (sweep - 0.22) / 0.72)) if (mn < -0.08 and mx > 0.08) else 0.0
+        # Inversión real de 180°/360° sostenida (no un simple giro de cadera de 60° de patada directa)
+        flipped = mn <= -0.16 and mx >= 0.16 and sweep >= 0.50
+        score = min(1.0, max(0.0, (sweep - 0.25) / 0.75)) if (mn < -0.10 and mx > 0.10) else 0.0
         return flipped, score
 
     sh_flip, sh_score = _measure_inversion(shoulder_dxs)
     hip_flip, hip_score = _measure_inversion(hip_dxs)
     spin_score = round(0.55 * sh_score + 0.45 * hip_score, 3)
+    # Solo considerar giro real si efectivamente hubo una patada (tobillo elevado >= 0.02)
     has_real_spin = bool(
-        (sh_flip and (hip_flip or hip_score >= 0.25))
-        or (hip_flip and sh_score >= 0.30)
-        or (sh_flip and sh_score >= 0.65)
-        or (hip_flip and hip_score >= 0.70)
+        max_hip >= 0.02
+        and (
+            (sh_flip and (hip_flip or hip_score >= 0.30))
+            or (hip_flip and sh_score >= 0.35)
+            or (sh_flip and sh_score >= 0.78)
+        )
     )
     mixed_spin_combo = bool(distinct_kicks >= 2 and has_real_spin)
 
@@ -803,15 +815,21 @@ def resolve_technique_classification(
             return f" ({opponent} acumula {gj_total}/5 faltas)."
         return ""
 
-    # Probabilidad condicional de giro vs combinación/directo usando la red neuronal temporal
+    # Fusión Neural-First (TkdTemporalNet manda cuando tiene alta confianza, respaldada por cinemática)
     p_spin = float(probs_map.get("SPIN_HEAD", 0.0) + probs_map.get("SPIN_BODY", 0.0))
-    p_non_spin = float(
-        probs_map.get("COMBO", 0.0)
-        + probs_map.get("DIRECT_HEAD", 0.0)
-        + probs_map.get("DIRECT_BODY", 0.0)
-    )
+    p_combo = float(probs_map.get("COMBO", 0.0))
+    p_direct = float(probs_map.get("DIRECT_HEAD", 0.0) + probs_map.get("DIRECT_BODY", 0.0))
+    p_non_spin = p_combo + p_direct
     nn_spin_ratio = p_spin / (p_spin + p_non_spin) if (p_spin + p_non_spin) > 1e-6 else 0.0
-    spin_confirmed = has_kin_spin or (nn_spin_ratio >= 0.62 and spin_score >= 0.25)
+    nn_says_direct = bool(neural_pred is not None and p_direct >= 0.62 and p_spin < 0.25)
+    nn_says_combo = bool(neural_pred is not None and p_combo >= 0.55)
+    spin_confirmed = bool(
+        not nn_says_direct
+        and (
+            (has_kin_spin and (neural_pred is None or nn_spin_ratio >= 0.35))
+            or (nn_spin_ratio >= 0.75 and spin_score >= 0.35)
+        )
+    )
 
     p_head = float(probs_map.get("DIRECT_HEAD", 0.0) + probs_map.get("SPIN_HEAD", 0.0))
     p_body_combo = float(
@@ -878,34 +896,24 @@ def resolve_technique_classification(
                 f"Bono técnico de +2 pts otorgado por los jueces a la técnica de giro previa "
                 f"(marcador oficial: {new_total}).",
             )
-        if mixed_spin_combo:
-            return (
-                "Combinación con giro al peto",
-                f"Acción compleja encadenada con giro válida al peto (+2 pts; +4 si suma bono técnico) "
-                f"(marcador: {new_total}).",
-            )
-        if spin_confirmed:
+        # Regla oficial WT: un +2 limpio es Patada al peto directa salvo que la red neuronal
+        # confirme con alta confianza una acción compleja (combo) o giro sin bono todavía.
+        if spin_confirmed and nn_spin_ratio >= 0.78 and spin_score >= 0.30:
             return (
                 "Patada con giro al peto",
                 f"Patada giratoria válida al peto (+2 pts; +4 si los jueces suman bono técnico) "
-                f"con rotación de torso confirmada (marcador: {new_total}).",
+                f"confirmada por red neuronal y rotación de torso (marcador: {new_total}).",
             )
-        if same_leg_chain and height_change == "HEAD_TO_BODY":
+        if nn_says_combo and same_leg_chain and height_change == "HEAD_TO_BODY":
             return (
                 "Devolución misma pierna · cambio de altura",
-                f"Acción compleja con la misma pierna sin bajar el pie (cabeza → peto, +2 pts) "
-                f"confirmada por el marcador oficial (marcador: {new_total}).",
-            )
-        if same_leg_chain:
-            return (
-                "Devolución misma pierna al peto",
-                f"Patada con devolución/recámara de la misma pierna válida al peto (+2 pts) "
+                f"Acción compleja con la misma pierna (cabeza → peto, +2 pts) confirmada por la red IA "
                 f"(marcador: {new_total}).",
             )
-        if alternating_chain:
+        if nn_says_combo and same_leg_chain:
             return (
-                "Patadas encadenadas al peto",
-                f"Secuencia de patadas encadenadas (izq ↔ der) válida al peto (+2 pts) "
+                "Devolución misma pierna al peto",
+                f"Patada con devolución de la misma pierna válida al peto (+2 pts) "
                 f"(marcador: {new_total}).",
             )
         return (
@@ -922,35 +930,25 @@ def resolve_technique_classification(
                 f"Patada al peto (+2) más penalización (Gam-jeom) a {opponent} (+1){ref_confirm} = +3 puntos "
                 f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
             )
-        if mixed_spin_combo:
-            return (
-                "Combinación con giro a la cabeza",
-                f"Acción encadenada con giro válida al casco (+3 pts; +5 con bono técnico) "
-                f"(marcador: {new_total}).",
-            )
-        if spin_confirmed:
+        # Regla oficial WT: un +3 limpio es Patada a la cabeza directa; solo se marca como
+        # giro/compleja si la red neuronal + cinemática lo confirman con alta confianza.
+        if spin_confirmed and nn_spin_ratio >= 0.78 and spin_score >= 0.30:
             return (
                 "Patada con giro a la cabeza",
                 f"Patada giratoria válida al casco (+3 pts; +5 si los jueces suman bono técnico) "
-                f"con rotación de torso confirmada (marcador: {new_total}).",
+                f"confirmada por red neuronal y rotación de torso (marcador: {new_total}).",
             )
-        if same_leg_chain and height_change == "BODY_TO_HEAD":
+        if nn_says_combo and same_leg_chain and height_change == "BODY_TO_HEAD":
             return (
                 "Devolución misma pierna · cambio de altura",
                 f"Acción compleja con la misma pierna sin bajar el pie: cambio de altura (peto → cabeza, +3 pts) "
                 f"(marcador: {new_total}).",
             )
-        if alternating_chain and height_change == "BODY_TO_HEAD":
+        if nn_says_combo and alternating_chain and height_change == "BODY_TO_HEAD":
             return (
                 "Encadenada con cambio de altura",
                 f"Patadas encadenadas con cambio de altura (peto → cabeza, +3 pts) "
                 f"confirmada por el marcador oficial (marcador: {new_total}).",
-            )
-        if same_leg_chain:
-            return (
-                "Devolución misma pierna a la cabeza",
-                f"Patada con devolución/recámara de la misma pierna válida al casco (+3 pts) "
-                f"(marcador: {new_total}).",
             )
         clear_body_plus_punch = bool(
             kinematics is not None

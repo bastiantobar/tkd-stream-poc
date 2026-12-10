@@ -595,15 +595,23 @@ def test_complex_kicks_spin_bonus_halftime_and_dedup() -> None:
 
     rng = np.random.default_rng(77)
 
-    # 1) Giro real con delta=+2 (antes de bono técnico Daedo) NO debe llamarse 'Patada al peto'
+    # 1) Patada directa (+2) con red neuronal diciendo DIRECT_BODY NUNCA debe volverse giro/combo
     spin_body_seq = train_action_net._synthesize_single_sequence("SPIN_BODY", rng)
     ts_seq = [20.0 + i * 0.08 for i in range(len(spin_body_seq))]
     kin_sb = action_net.analyze_sequence_kinematics(spin_body_seq, ts_seq)
     assert kin_sb.has_real_spin is True
-    t_spin2, _ = action_net.resolve_technique_classification(
-        delta=2, new_total=4, competitor="CHUNG", kinematics=kin_sb, neural_pred=None
+    nn_direct = ("DIRECT_BODY", 0.88, {"DIRECT_BODY": 0.88, "SPIN_BODY": 0.05, "COMBO": 0.04, "DIRECT_HEAD": 0.02, "SPIN_HEAD": 0.01, "PUNCH": 0.0})
+    t_direct2, _ = action_net.resolve_technique_classification(
+        delta=2, new_total=4, competitor="CHUNG", kinematics=kin_sb, neural_pred=nn_direct
     )
-    assert t_spin2 == "Patada con giro al peto", f"Esperado giro al peto en +2, obtenido {t_spin2}"
+    assert t_direct2 == "Patada al peto", f"Red diciendo DIRECT_BODY debe prevalecer en +2, obtenido {t_direct2}"
+
+    # Giro confirmado en +2 SOLO cuando red neuronal + cinemática coinciden con alta confianza
+    nn_spin = ("SPIN_BODY", 0.90, {"SPIN_BODY": 0.90, "DIRECT_BODY": 0.04, "COMBO": 0.03, "DIRECT_HEAD": 0.01, "SPIN_HEAD": 0.02, "PUNCH": 0.0})
+    t_spin2, _ = action_net.resolve_technique_classification(
+        delta=2, new_total=4, competitor="CHUNG", kinematics=kin_sb, neural_pred=nn_spin
+    )
+    assert t_spin2 == "Patada con giro al peto", f"Esperado giro al peto en +2 con NN+kin, obtenido {t_spin2}"
 
     # 2) Bono técnico dividido Daedo (+2 sin nueva patada 1.2s después del giro)
     sb_eng = detector.ScoreboardEventEngine(stable_frames=2)
@@ -639,10 +647,17 @@ def test_complex_kicks_spin_bonus_halftime_and_dedup() -> None:
         same_leg_seq[i] = k
     kin_sl = action_net.analyze_sequence_kinematics(same_leg_seq, same_leg_ts)
     assert kin_sl.same_leg_chain is True and kin_sl.height_change == "BODY_TO_HEAD"
+    nn_combo = ("COMBO", 0.85, {"COMBO": 0.85, "DIRECT_HEAD": 0.08, "DIRECT_BODY": 0.04, "SPIN_BODY": 0.01, "SPIN_HEAD": 0.01, "PUNCH": 0.01})
     t_sl, _ = action_net.resolve_technique_classification(
-        delta=3, new_total=9, competitor="HONG", kinematics=kin_sl, neural_pred=None
+        delta=3, new_total=9, competitor="HONG", kinematics=kin_sl, neural_pred=nn_combo
     )
     assert t_sl == "Devolución misma pierna · cambio de altura", f"Obtenido {t_sl}"
+    # Y si la red dice DIRECT_HEAD en +3, debe respetar Patada a la cabeza directa
+    nn_head = ("DIRECT_HEAD", 0.86, {"DIRECT_HEAD": 0.86, "COMBO": 0.05, "DIRECT_BODY": 0.04, "SPIN_BODY": 0.02, "SPIN_HEAD": 0.02, "PUNCH": 0.01})
+    t_head_direct, _ = action_net.resolve_technique_classification(
+        delta=3, new_total=9, competitor="HONG", kinematics=kin_sl, neural_pred=nn_head
+    )
+    assert t_head_direct == "Patada a la cabeza", f"Esperado directa a cabeza cuando NN dice DIRECT_HEAD, obtenido {t_head_direct}"
 
     # 4) Patadas encadenadas alternas (izquierda -> derecha)
     alt_seq = np.zeros((n_f, 17, 3), dtype=np.float32)
