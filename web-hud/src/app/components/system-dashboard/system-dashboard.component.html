@@ -612,7 +612,7 @@
             [class.filter-active]="selectedLayer() === layer"
             (click)="selectLayer(layer)"
           >
-            {{ layer === 'ALL' ? 'TODOS' : layer }}
+            {{ layer === 'ALL' ? 'TODOS' : layer === 'BAT' ? 'LOG .BAT' : layer }}
           </button>
         }
       </div>

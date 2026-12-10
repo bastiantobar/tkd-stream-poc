@@ -135,7 +135,7 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
 
   readonly logs = signal<SystemLogEntry[]>([]);
   readonly selectedLayer = signal<string>('ALL');
-  readonly layerFilters = ['ALL', 'AI', 'WORKER', 'BROKER', 'SSE', 'CACHE', 'STORAGE'];
+  readonly layerFilters = ['ALL', 'BAT', 'AI', 'WORKER', 'BROKER', 'SSE', 'CACHE', 'STORAGE'];
 
   readonly endpoints = this.eventStream.getEndpointsInfo();
 
@@ -268,6 +268,7 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
       return [];
     }
     const colors: Record<string, string> = {
+      BAT: '#f97316',
       AI: '#10b981',
       WORKER: '#8b5cf6',
       BROKER: '#3b82f6',

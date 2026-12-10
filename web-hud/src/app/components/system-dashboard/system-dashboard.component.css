@@ -1117,3 +1117,8 @@
     grid-template-columns: 1fr;
   }
 }
+
+.layer-tag-bat {
+  background: rgba(249, 115, 22, 0.22);
+  color: #fdba74;
+}

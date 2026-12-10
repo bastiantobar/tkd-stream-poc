@@ -421,9 +421,50 @@ public class EventController {
         return Mono.just(ResponseEntity.ok(saved));
     }
 
+    public record WorkerLogLine(
+            String level,
+            String message,
+            String detail
+    ) {}
+
+    public record WorkerLogBatch(
+            String source,
+            List<WorkerLogLine> lines
+    ) {}
+
     @GetMapping("/worker/status")
     public Mono<ResponseEntity<WorkerStatus>> obtenerEstadoWorker() {
         return Mono.just(ResponseEntity.ok(currentWorkerStatus.get()));
+    }
+
+    @PostMapping("/worker/log")
+    public Mono<ResponseEntity<Map<String, Object>>> recibirLogsWorker(@RequestBody WorkerLogBatch batch) {
+        if (batch == null || batch.lines() == null || batch.lines().isEmpty()) {
+            return Mono.just(ResponseEntity.ok(Map.of("accepted", 0)));
+        }
+        String layer = (batch.source() != null && !batch.source().isBlank())
+                ? batch.source().trim().toUpperCase()
+                : "BAT";
+        int accepted = 0;
+        for (WorkerLogLine item : batch.lines()) {
+            if (accepted >= 25) {
+                break;
+            }
+            if (item == null || item.message() == null || item.message().isBlank()) {
+                continue;
+            }
+            String msg = item.message().trim();
+            if (msg.length() > 360) {
+                msg = msg.substring(0, 360) + "...";
+            }
+            String lvl = (item.level() != null && !item.level().isBlank())
+                    ? item.level().trim().toUpperCase()
+                    : "INFO";
+            String det = item.detail() != null ? item.detail().trim() : "";
+            recordSystemLog(layer, lvl, msg, det);
+            accepted++;
+        }
+        return Mono.just(ResponseEntity.ok(Map.of("accepted", accepted)));
     }
 
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)

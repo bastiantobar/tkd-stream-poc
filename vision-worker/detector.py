@@ -1952,6 +1952,122 @@ def derive_worker_status_endpoint(events_endpoint: str) -> str:
     return f"{events_endpoint.rstrip('/')}/worker/status"
 
 
+def derive_worker_log_endpoint(events_endpoint: str) -> str:
+    """Deriva la URL /api/eventos/worker/log a partir de --endpoint."""
+    return f"{events_endpoint.rstrip('/')}/worker/log"
+
+
+class _StreamTee:
+    """Wrapper liviano de stdout/stderr que imprime localmente y encola líneas para el Dashboard."""
+
+    def __init__(self, orig_stream, callback, is_err: bool = False):
+        self._orig = orig_stream
+        self._callback = callback
+        self._is_err = is_err
+        self._buf = ""
+
+    def write(self, data: str) -> int:
+        written = self._orig.write(data)
+        if not data:
+            return written
+        self._buf += data
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            cleaned = line.strip()
+            if cleaned:
+                self._callback(cleaned, self._is_err)
+        return written
+
+    def flush(self) -> None:
+        self._orig.flush()
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._orig, "isatty", lambda: False)())
+
+    def __getattr__(self, name: str):
+        return getattr(self._orig, name)
+
+
+class RemoteLogMirror:
+    """
+    Espeja los logs de la consola del .bat hacia event-broker (/api/eventos/worker/log)
+    en lotes asíncronos cada ~1.8s para visualizarlos en vivo en el Dashboard sin frenar el worker.
+    """
+
+    def __init__(self, events_endpoint: str, source: str = "BAT", flush_interval: float = 1.8):
+        self.log_url = derive_worker_log_endpoint(events_endpoint)
+        self.source = source
+        self.flush_interval = max(0.8, float(flush_interval))
+        self._queue: Deque[Dict[str, str]] = deque(maxlen=80)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._session = requests.Session()
+        self._orig_stdout = None
+        self._orig_stderr = None
+        self._last_wait_ts = 0.0
+        self._thread: Optional[threading.Thread] = None
+
+    @staticmethod
+    def _classify_level(line: str, is_err: bool) -> str:
+        up = line.upper()
+        if is_err or "[ERROR]" in up or "TRACEBACK" in up or "[CLOUD ERROR]" in up:
+            return "ERROR"
+        if "[WARN]" in up or "[LIVE RECONNECT]" in up:
+            return "WARN"
+        if "[SCOREBOARD]" in up or "[EVENTO" in up or "[AUTO-LEARN]" in up or "[OK]" in up:
+            return "OK"
+        return "INFO"
+
+    def _enqueue(self, line: str, is_err: bool) -> None:
+        # Evitar inundar el dashboard con líneas repetidas de espera
+        if "Esperando video desde web-hud" in line:
+            now = time.monotonic()
+            if (now - self._last_wait_ts) < 30.0:
+                return
+            self._last_wait_ts = now
+        lvl = self._classify_level(line, is_err)
+        with self._lock:
+            self._queue.append({"level": lvl, "message": line[:340], "detail": ""})
+
+    def start(self) -> None:
+        self._orig_stdout = sys.stdout
+        self._orig_stderr = sys.stderr
+        sys.stdout = _StreamTee(self._orig_stdout, self._enqueue, is_err=False)  # type: ignore[assignment]
+        sys.stderr = _StreamTee(self._orig_stderr, self._enqueue, is_err=True)  # type: ignore[assignment]
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _flush_once(self) -> None:
+        batch: List[Dict[str, str]] = []
+        with self._lock:
+            while self._queue and len(batch) < 20:
+                batch.append(self._queue.popleft())
+        if not batch:
+            return
+        try:
+            self._session.post(
+                self.log_url,
+                json={"source": self.source, "lines": batch},
+                timeout=3.0,
+            )
+        except Exception:
+            pass
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self._flush_once()
+            self._stop.wait(self.flush_interval)
+        self._flush_once()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._orig_stdout is not None:
+            sys.stdout = self._orig_stdout
+        if self._orig_stderr is not None:
+            sys.stderr = self._orig_stderr
+        self._flush_once()
+
+
 def notify_worker_status(
     endpoint: str,
     status: str,
@@ -3138,6 +3254,11 @@ def main() -> int:
         print("[ERROR] Debes indicar --url si usas --no-follow.", file=sys.stderr)
         return 1
 
+    log_mirror: Optional[RemoteLogMirror] = None
+    if args.endpoint and args.endpoint.startswith(("http://", "https://")):
+        log_mirror = RemoteLogMirror(args.endpoint, source="BAT")
+        log_mirror.start()
+
     stride = max(1, int(args.skip) + 1)
     effective_body_frames = (
         args.min_body_frames
@@ -3513,6 +3634,8 @@ def main() -> int:
             watcher.stop()
         if learner is not None and hasattr(learner, "stop"):
             learner.stop()
+        if log_mirror is not None:
+            log_mirror.stop()
         if cap is not None:
             cap.release()
         if args.show:
