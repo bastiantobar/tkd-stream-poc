@@ -1,5 +1,5 @@
 {
-  "installCommand": "npm ci --no-audit --no-fund",
+  "installCommand": "npm install --no-audit --no-fund --prefer-offline",
   "buildCommand": "npm run build",
   "outputDirectory": "dist/web-hud/browser",
   "ignoreCommand": "git rev-parse --verify HEAD^ >/dev/null 2>&1 && git diff --quiet HEAD^ HEAD -- .",
