@@ -143,12 +143,51 @@ def normalize_digit_crop(binary_mask: np.ndarray) -> np.ndarray:
     return out
 
 
+def clean_digit_mask(mask: np.ndarray) -> np.ndarray:
+    """
+    Elimina artefactos pegados a las esquinas/bordes del recorte del marcador
+    (ej. bordes diagonales cian/blancos del gráfico World Taekwondo Grand Prix / Eurovision)
+    conservando únicamente los trazos reales del dígito.
+    """
+    h, w = mask.shape[:2]
+    if h < 6 or w < 6:
+        return mask
+    _, bin_m = cv2.threshold(mask, 120, 255, cv2.THRESH_BINARY)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bin_m, connectivity=8)
+    if num_labels <= 1:
+        return bin_m
+
+    out = np.zeros_like(bin_m)
+    min_h = max(5, int(h * 0.28))
+    min_area = max(8, int(h * w * 0.008))
+    kept_any = False
+
+    for lbl in range(1, num_labels):
+        x, y, cw, ch, area = stats[lbl]
+        if ch < min_h or area < min_area:
+            continue
+        if cw > int(w * 0.92) and ch < int(h * 0.25):
+            continue
+        touches_horiz = (x <= 1) or ((x + cw) >= (w - 1))
+        touches_vert = (y <= 1) or ((y + ch) >= (h - 1))
+        # Descartar triángulos/franjas diagonales pegados a una esquina del recorte
+        if touches_horiz and touches_vert and (ch < int(h * 0.85) or cw < int(w * 0.50)):
+            continue
+        # Descartar bordes finos pegados exclusivamente al borde lateral extremo
+        if touches_horiz and cw <= max(3, int(w * 0.14)) and (x <= 0 or (x + cw) >= w):
+            continue
+        out[labels == lbl] = 255
+        kept_any = True
+
+    return out if kept_any else bin_m
+
+
 def segment_digits(mask: np.ndarray) -> List[np.ndarray]:
     """Segmenta 1 o 2 dígitos (ordenados izquierda->derecha) desde una máscara binaria 0/255."""
     h, w = mask.shape[:2]
     if h < 6 or w < 6:
         return []
-    _, bin_m = cv2.threshold(mask, 120, 255, cv2.THRESH_BINARY)
+    bin_m = clean_digit_mask(mask)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bin_m, connectivity=8)
 
     boxes: List[Tuple[int, int, int, int, int]] = []

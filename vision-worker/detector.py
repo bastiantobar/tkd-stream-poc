@@ -14,6 +14,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import sys
 import threading
 import time
@@ -598,8 +599,8 @@ def evaluate_kick_geometry(
             is_head = True
         elif hip_ref_y is not None and len(knees) >= 1:
             torso_h = max(20.0, hip_ref_y - shoulder_ref_y)
-            # Refuerzo de patada alta en plano abierto: tobillo sobre cadera y rodilla muy alta
-            if min_ankle_y < hip_ref_y and min(knees) <= (hip_ref_y + 0.10 * torso_h):
+            # Refuerzo estricto de patada alta: tobillo casi a altura de hombro y rodilla claramente sobre la cadera
+            if min_ankle_y <= (shoulder_ref_y + 0.12 * torso_h) and min(knees) <= (hip_ref_y - 0.12 * torso_h):
                 is_head = True
 
     is_body = False
@@ -639,7 +640,7 @@ def check_opponent_contact(
     corporal/casco del rival para filtrar patadas al aire en modo solo-pose.
     """
     if opponent is None:
-        return True
+        return False
     ox1, oy1, ox2, oy2 = opponent.bbox
     ow = max(10.0, ox2 - ox1)
     oh = max(10.0, oy2 - oy1)
@@ -905,7 +906,7 @@ def _locate_daedo_large_panels(
     h_img, w_img = frame.shape[:2]
     bands = [
         (0, int(h_img * 0.36), 0, w_img),
-        (int(h_img * 0.64), h_img, 0, w_img),
+        (int(h_img * 0.72), h_img, 0, w_img),
     ]
     kernel = np.ones((5, 5), np.uint8)
 
@@ -925,15 +926,15 @@ def _locate_daedo_large_panels(
             out: List[Tuple[int, int, int, int, float]] = []
             for cnt in cnts:
                 cx, cy, cw, ch = cv2.boundingRect(cnt)
-                if not (int(w_img * 0.05) <= cw <= int(w_img * 0.22)):
+                if not (int(w_img * 0.072) <= cw <= int(w_img * 0.22)):
                     continue
-                if not (int(h_img * 0.075) <= ch <= int(h_img * 0.30)):
+                if not (int(h_img * 0.125) <= ch <= int(h_img * 0.30)):
                     continue
                 asp = cw / float(max(1, ch))
                 if not (0.55 <= asp <= 1.75):
                     continue
                 fill = cv2.contourArea(cnt) / float(max(1, cw * ch))
-                if fill < 0.45:
+                if fill < 0.52:
                     continue
                 # Verificar presencia de dígito blanco o amarillo en el centro del panel
                 ix1, ix2 = cx + int(cw * 0.14), cx + int(cw * 0.86)
@@ -1065,13 +1066,13 @@ def locate_scoreboard_boxes(
     if prof == "HORIZONTAL_CHILE":
         search_bands = [
             (0, int(h_img * 0.34), 0, w_img),
-            (int(h_img * 0.68), h_img, 0, w_img),
+            (int(h_img * 0.72), h_img, 0, w_img),
         ]
     else:
         search_bands = [
             (0, int(h_img * 0.36), 0, int(w_img * 0.65)),
             (0, int(h_img * 0.36), 0, w_img),
-            (int(h_img * 0.70), h_img, 0, w_img),
+            (int(h_img * 0.72), h_img, 0, w_img),
         ]
 
     for y1, y2, x1, x2 in search_bands:
@@ -1123,6 +1124,9 @@ def locate_scoreboard_boxes(
                 if prof == "HORIZONTAL_CHILE" and not horiz_ok:
                     continue
                 if not (vert_ok or horiz_ok):
+                    continue
+                # En la franja inferior exigir mayor solidez para no confundir monitores/carteles de pista
+                if y1 >= int(h_img * 0.65) and (bfill < 0.58 or rfill < 0.58):
                     continue
 
                 top_left_bonus = 1.25 if (bcx < 0.45 * w_img and bcy < 0.30 * h_img) else 1.0
@@ -1197,6 +1201,14 @@ def locate_scoreboard_boxes(
 
 _TESS_LOCAL = threading.local()
 _TESS_LOGGED = False
+_HAS_TESSERACT_BIN: Optional[bool] = None
+
+
+def _has_tesseract_binary() -> bool:
+    global _HAS_TESSERACT_BIN
+    if _HAS_TESSERACT_BIN is None:
+        _HAS_TESSERACT_BIN = shutil.which("tesseract") is not None
+    return _HAS_TESSERACT_BIN
 
 
 def _find_tessdata_dir() -> Optional[str]:
@@ -1314,11 +1326,14 @@ def read_score_digit(roi_bgr: np.ndarray, expected_val: Optional[int] = None) ->
 
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     white_mask = _extract_scoreboard_fg_mask(hsv)
+    if digit_ocr is not None and hasattr(digit_ocr, "clean_digit_mask"):
+        white_mask = digit_ocr.clean_digit_mask(white_mask)
     if int(np.count_nonzero(white_mask)) < 8:
         return None
 
-    # Si no hay tesserocr ni pytesseract (ej. Windows sin Tesseract), usar ScoreDigitCNN directamente (<0.4 ms)
-    if tesserocr is None and pytesseract is None and has_digit_cnn:
+    # Si no hay tesserocr ni binario tesseract instalado (ej. macOS/Windows), usar ScoreDigitCNN directo (<0.4 ms)
+    has_tess = tesserocr is not None or (pytesseract is not None and _has_tesseract_binary())
+    if not has_tess and has_digit_cnn:
         reader = digit_ocr.get_digit_reader()
         return reader.read_mask(white_mask) if reader is not None else None
 
@@ -1780,6 +1795,8 @@ class BroadcastScoreboardTracker:
         self._last_full_ocr_ts: float = -999.0
         self._last_gamjeom_ts: float = -999.0
         self._last_locked_anchor: Optional[Tuple[int, int]] = None
+        self._confirmed_boxes: Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]] = None
+        self._anchor_valid_frames: int = 0
         self._last_valid_scoreboard_ts: float = -999.0
         self._halftime_cleared: bool = False
 
@@ -1804,6 +1821,8 @@ class BroadcastScoreboardTracker:
         self._last_full_ocr_ts = -999.0
         self._last_gamjeom_ts = -999.0
         self._last_locked_anchor = None
+        self._confirmed_boxes = None
+        self._anchor_valid_frames = 0
         self._last_valid_scoreboard_ts = -999.0
         self._halftime_cleared = False
 
@@ -1868,21 +1887,49 @@ class BroadcastScoreboardTracker:
             if (video_ts - self._last_locate_ts) < 0.4:
                 return self._maybe_emit_halftime_clear(video_ts)
             self._last_locate_ts = video_ts
-            found = locate_scoreboard_boxes(frame, profile=self.profile)
-            if found is None:
-                return self._maybe_emit_halftime_clear(video_ts)
-            self.blue_box, self.red_box = found
-            new_anchor = (self.blue_box[0], self.blue_box[1])
-            # Si apareció un marcador en una posición completamente distinta (ej. falso positivo previo o nuevo layout),
-            # reiniciar la máquina de estados para no arrastrar un high_water_score contaminado.
-            if self._last_locked_anchor is not None:
-                if (
-                    abs(new_anchor[0] - self._last_locked_anchor[0]) > 45
-                    or abs(new_anchor[1] - self._last_locked_anchor[1]) > 45
-                ):
-                    self.engine.reset()
-                    self.ever_locked = False
-            self._last_locked_anchor = new_anchor
+
+            # 1) Re-bloqueo instantáneo sobre el ancla confirmada del mismo combate (tras replays o entre-tiempo)
+            relocked_anchor = False
+            if self._confirmed_boxes is not None:
+                cb, cr = self._confirmed_boxes
+                b_roi_a = frame[cb[1] : cb[1] + cb[3], cb[0] : cb[0] + cb[2]]
+                r_roi_a = frame[cr[1] : cr[1] + cr[3], cr[0] : cr[0] + cr[2]]
+                if self._box_has_color_fill(b_roi_a, True) and self._box_has_color_fill(r_roi_a, False):
+                    self.blue_box, self.red_box = cb, cr
+                    relocked_anchor = True
+
+            if not relocked_anchor:
+                found = locate_scoreboard_boxes(frame, profile=self.profile)
+                if found is None:
+                    return self._maybe_emit_halftime_clear(video_ts)
+                cand_b, cand_r = found
+                # Si ya tuvimos un marcador oficial sostenido (>=15 lecturas válidas, ~3s de combate real),
+                # rechazar falsos candidatos en otra zona/tamaño (ej. monitores físicos en pista o carteles post-pelea).
+                if self._anchor_valid_frames >= 15 and self._confirmed_boxes is not None:
+                    ab, _ = self._confirmed_boxes
+                    anchor_area = max(1, ab[2] * ab[3])
+                    cand_area = max(1, cand_b[2] * cand_b[3])
+                    area_ratio = cand_area / float(anchor_area)
+                    if (
+                        abs(cand_b[0] - ab[0]) > 65
+                        or abs(cand_b[1] - ab[1]) > 65
+                        or not (0.45 <= area_ratio <= 2.2)
+                    ):
+                        return self._maybe_emit_halftime_clear(video_ts)
+
+                self.blue_box, self.red_box = cand_b, cand_r
+                new_anchor = (self.blue_box[0], self.blue_box[1])
+                # Si antes hubo un bloqueo breve no consolidado en otra posición, reiniciar solo el engine
+                # SIN borrar self.ever_locked (así nunca se reactiva pose-fallback en medio de un broadcast).
+                if self._last_locked_anchor is not None and self._anchor_valid_frames < 15:
+                    if (
+                        abs(new_anchor[0] - self._last_locked_anchor[0]) > 45
+                        or abs(new_anchor[1] - self._last_locked_anchor[1]) > 45
+                    ):
+                        self.engine.reset()
+                        self._anchor_valid_frames = 0
+                self._last_locked_anchor = new_anchor
+
             self._last_blue_gray = None
             self._last_red_gray = None
             self._last_blue_val = None
@@ -1946,11 +1993,23 @@ class BroadcastScoreboardTracker:
                 self._miss_streak = 0
             return self._maybe_emit_halftime_clear(video_ts)
 
+        # Rechazar falsos bloqueos iniciales en carteles/publicidad con puntajes imposibles (ej. 1 - 53)
+        if self.engine.confirmed_score is None and (max(c_val, r_val) > 35 or abs(c_val - r_val) > 25):
+            self._miss_streak += 1
+            if self._miss_streak >= 8:
+                self.blue_box = None
+                self.red_box = None
+                self._miss_streak = 0
+            return self._maybe_emit_halftime_clear(video_ts)
+
         self._miss_streak = 0
         self._last_valid_scoreboard_ts = video_ts
         self._halftime_cleared = False
         was_none = self.engine.confirmed_score is None
         events = self.engine.update(c_val, r_val, video_ts)
+        if self.engine.confirmed_score is not None:
+            self._anchor_valid_frames += 1
+            self._confirmed_boxes = (self.blue_box, self.red_box)
         if was_none and self.engine.confirmed_score is not None:
             self.ever_locked = True
             # Capturar línea base de Gam-jeom inmediatamente al bloquear el marcador (ej. 0 / 0)
@@ -1963,7 +2022,7 @@ class BroadcastScoreboardTracker:
             ocr_backend = (
                 "tesserocr"
                 if tesserocr is not None
-                else ("digit_cnn" if (pytesseract is None and has_cnn) else "pytesseract")
+                else ("pytesseract" if (pytesseract is not None and _has_tesseract_binary()) else ("digit_cnn" if has_cnn else "none"))
             )
             gj_str = (
                 f" | GJ CHUNG={c_gj_init} HONG={h_gj_init}"
@@ -3494,8 +3553,12 @@ def analyze_video_once(
             # 2) Inferencia YOLOv8-pose:
             # Con marcador oficial bloqueado NO corremos YOLO en tiempos muertos (el buffer retroactivo
             # lo corre a alta frecuencia SOLO sobre la ventana exacta de cada punto -> ~2-3x más rápido).
+            if scoreboard.ever_locked:
+                combat_frames_without_scoreboard = 0
             pose_fallback_active = (not scoreboard.available) or (
-                not scoreboard.ever_locked and combat_frames_without_scoreboard >= 100
+                scoreboard.profile == "AUTO"
+                and not scoreboard.ever_locked
+                and combat_frames_without_scoreboard >= 240
             )
             if pose_fallback_active:
                 run_pose = True
@@ -3552,11 +3615,14 @@ def analyze_video_once(
 
             if (now_wall - last_log_wall) >= 5.0:
                 eff_fps = processed_idx / max(0.1, now_wall - start_wall)
-                mode_tag = (
-                    f"score={scoreboard.engine.confirmed_score}"
-                    if scoreboard.ever_locked
-                    else "mode=buscando-marcador"
-                )
+                if scoreboard.ever_locked:
+                    mode_tag = (
+                        f"score={scoreboard.engine.confirmed_score}"
+                        if (scoreboard.blue_box is not None and scoreboard.engine.confirmed_score is not None)
+                        else "mode=pausa/entre-tiempo"
+                    )
+                else:
+                    mode_tag = "mode=buscando-marcador"
                 print(
                     f"[CLOUD HEARTBEAT] vid={vid} | t={video_ts:.1f}s | {eff_fps:.1f} fps | eventos={events_sent} | {mode_tag}",
                     flush=True,
@@ -3614,7 +3680,7 @@ def main() -> int:
     effective_head_frames = (
         args.min_head_frames
         if args.min_head_frames is not None
-        else max(1, math.ceil(MIN_FRAMES_HEAD_KICK / stride))
+        else max(2, math.ceil(MIN_FRAMES_HEAD_KICK / stride))
     )
 
     device = detect_compute_device(args.device)
@@ -3914,9 +3980,13 @@ def main() -> int:
                     send_event_async(args.endpoint, ev, video_id=current_vid)
                     local_events_sent += 1
 
-            # 2) Pose-only fallback si el video no tiene marcador (o --show activo para ver esqueletos)
+            # 2) Pose-only fallback solo si el perfil es POSE_ONLY o si en AUTO nunca apareció marcador tras combate sostenido
+            if scoreboard.ever_locked:
+                combat_frames_without_scoreboard = 0
             pose_fallback_active = (not scoreboard.available) or (
-                not scoreboard.ever_locked and combat_frames_without_scoreboard >= 100
+                scoreboard.profile == "AUTO"
+                and not scoreboard.ever_locked
+                and combat_frames_without_scoreboard >= 240
             )
             run_pose = pose_fallback_active or args.show or (not scoreboard.ever_locked and processed_idx % 6 == 0)
 
@@ -3961,11 +4031,14 @@ def main() -> int:
             now_wall = time.monotonic()
             if (now_wall - last_log_wall) >= 5.0:
                 eff_fps = processed_idx / max(0.1, now_wall - start_wall)
-                mode_tag = (
-                    f"score={scoreboard.engine.confirmed_score}"
-                    if scoreboard.ever_locked
-                    else "mode=buscando-marcador"
-                )
+                if scoreboard.ever_locked:
+                    mode_tag = (
+                        f"score={scoreboard.engine.confirmed_score}"
+                        if (scoreboard.blue_box is not None and scoreboard.engine.confirmed_score is not None)
+                        else "mode=pausa/entre-tiempo"
+                    )
+                else:
+                    mode_tag = "mode=buscando-marcador"
                 print(
                     f"[HEARTBEAT] vid={current_vid} | t={video_ts:.1f}s | {eff_fps:.1f} fps | eventos={local_events_sent} | {mode_tag}",
                     flush=True,

@@ -815,6 +815,59 @@ def test_simultaneous_swaps_chains_and_wt6() -> None:
     assert float(c_seq[4, 11, 0]) < 520.0 and float(c_seq[5, 11, 0]) < 520.0
     assert float(h_seq[4, 11, 0]) > 700.0 and float(h_seq[5, 11, 0]) > 700.0
 
+    # 5) Limpieza de artefacto diagonal de esquina en marcador WT vertical (evita leer '0' como '4')
+    import digit_ocr
+
+    synthetic_box = np.zeros((34, 52, 3), dtype=np.uint8)
+    synthetic_box[:, :] = (20, 25, 210)  # fondo rojo HONG
+    cv2.putText(synthetic_box, "0", (17, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2, cv2.LINE_AA)
+    # Triángulo diagonal brillante pegado a la esquina inferior derecha (borde del gráfico Eurovision/WT)
+    tri = np.array([[39, 33], [51, 33], [51, 17]], dtype=np.int32)
+    cv2.fillPoly(synthetic_box, [tri], (245, 245, 210))
+    val_clean = detector.read_score_digit(synthetic_box)
+    assert val_clean == 0, f"Se esperaba 0 tras limpiar esquina diagonal, obtenido: {val_clean}"
+    assert digit_ocr.clean_digit_mask is not None
+
+    # 6) Protección de ancla del marcador: un monitor en pista (abajo) tras entre-tiempo
+    # NO debe borrar ever_locked ni reemplazar el marcador oficial arriba-izquierda.
+    tracker = detector.BroadcastScoreboardTracker(stable_frames=2, profile="AUTO")
+    wt_frame = np.full((720, 1280, 3), 25, dtype=np.uint8)
+    cv2.rectangle(wt_frame, (320, 95), (388, 138), (220, 140, 20), -1)
+    cv2.putText(wt_frame, "2", (342, 129), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 3)
+    cv2.rectangle(wt_frame, (320, 144), (388, 187), (35, 35, 225), -1)
+    cv2.putText(wt_frame, "0", (342, 178), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 3)
+    for idx in range(18):
+        tracker.process_frame(wt_frame, video_ts=10.0 + idx * 0.2)
+    assert tracker.ever_locked is True
+    assert tracker._anchor_valid_frames >= 15
+    assert tracker.blue_box is not None and abs(tracker.blue_box[1] - 95) <= 6
+
+    # Simular fin de round / replay con falso monitor abajo-derecha (sin marcador arriba)
+    fake_monitor = np.full((720, 1280, 3), 25, dtype=np.uint8)
+    cv2.rectangle(fake_monitor, (1050, 560), (1120, 602), (220, 140, 20), -1)
+    cv2.putText(fake_monitor, "1", (1074, 593), cv2.FONT_HERSHEY_SIMPLEX, 0.95, (255, 255, 255), 3)
+    cv2.rectangle(fake_monitor, (1150, 560), (1220, 602), (35, 35, 225), -1)
+    cv2.putText(fake_monitor, "0", (1174, 593), cv2.FONT_HERSHEY_SIMPLEX, 0.95, (255, 255, 255), 3)
+    for idx in range(16):
+        tracker.process_frame(fake_monitor, video_ts=20.0 + idx * 0.5)
+    assert tracker.ever_locked is True, "ever_locked no debe borrarse por falsos candidatos en replays"
+    assert tracker.blue_box is None, "El falso monitor inferior debe rechazarse tras consolidar ancla superior"
+
+    # Cuando reaparece el marcador real arriba-izquierda (nuevo round), re-bloquea instantáneamente
+    tracker.process_frame(wt_frame, video_ts=40.0)
+    assert tracker.blue_box is not None and abs(tracker.blue_box[1] - 95) <= 6
+
+    # 7) Patada al peto con rodilla en cámara NO debe disparar falsa patada a la cabeza,
+    # y un atacante solo en escena (opponent=None) no debe pasar check_opponent_contact.
+    chambered_body = _make_keypoints(shoulder_y=180.0, hip_y=300.0, ankle_y=265.0, x_center=300.0)
+    chambered_body[14] = [320.0, 295.0, 0.95]  # rodilla a altura de cadera
+    is_h, is_b = detector.evaluate_kick_geometry(chambered_body)
+    assert is_h is False and is_b is True, f"Patada al peto mal clasificada como cabeza: {(is_h, is_b)}"
+    solo = detector.CompetitorCandidate(
+        bbox=(200.0, 120.0, 300.0, 420.0), area=30000.0, keypoints=chambered_body, label="CHUNG"
+    )
+    assert detector.check_opponent_contact(solo, None) is False
+
 
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
