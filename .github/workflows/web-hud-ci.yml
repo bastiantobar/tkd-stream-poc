@@ -3,8 +3,18 @@ name: web-hud-ci
 on:
   push:
     branches: [main]
+    paths:
+      - "web-hud/**"
+      - ".github/workflows/web-hud-ci.yml"
   pull_request:
     branches: [main]
+    paths:
+      - "web-hud/**"
+      - ".github/workflows/web-hud-ci.yml"
+
+concurrency:
+  group: web-hud-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -25,7 +35,7 @@ jobs:
           cache-dependency-path: web-hud/package-lock.json
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci --no-audit --no-fund
 
       - name: Build production bundle
         run: npm run build

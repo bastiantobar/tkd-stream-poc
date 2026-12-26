@@ -1,10 +1,11 @@
 """
 Ciclo de aprendizaje continuo ($0) para TkdTemporalNet:
-- Escucha correcciones humanas en vivo desde event-broker (GET /api/eventos/feedback).
-- Empareja cada corrección con el clip .npz real guardado en vision-worker/dataset/.
-- Actualiza labels.json (peso 3x humano) y dispara reentrenamiento automático cada 3
-  correcciones humanas, cada 15 clips auto-verificados o al pedirlo desde el Dashboard.
-- Recarga los pesos en caliente (hot-reload) en ActionNetInference sin reiniciar el worker.
+- Escucha correcciones humanas en vivo desde event-broker (GET /api/eventos/feedback) con backoff adaptativo.
+- Mantiene un índice ligero en memoria (refrescado por mtime del directorio) para emparejar clips .npz
+  sin escanear el disco en cada detección.
+- Aplica tope y rotación automática del dataset local (sin borrar nunca clips etiquetados por humanos).
+- Difiere reentrenamientos automáticos mientras el worker está ocupado analizando un combate en vivo,
+  aplica enfriamiento mínimo y recarga los pesos en caliente (hot-reload) sin reiniciar el worker.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import requests
@@ -51,6 +52,9 @@ class ContinuousFeedbackLearner:
         human_threshold: int = 3,
         auto_threshold: int = 8,
         poll_interval: float = 4.0,
+        max_poll_interval: float = 15.0,
+        max_local_clips: int = 250,
+        min_retrain_interval_sec: float = 300.0,
         status_callback: Optional[Callable[[str, str], None]] = None,
     ):
         self.events_endpoint = events_endpoint
@@ -61,18 +65,29 @@ class ContinuousFeedbackLearner:
         self.human_threshold = max(1, int(human_threshold))
         self.auto_threshold = max(3, int(auto_threshold))
         self.poll_interval = max(1.5, float(poll_interval))
+        self.max_poll_interval = max(self.poll_interval, float(max_poll_interval))
+        self.max_local_clips = max(20, int(max_local_clips))
+        self.min_retrain_interval_sec = max(0.0, float(min_retrain_interval_sec))
         self.status_callback = status_callback
 
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._retraining = False
+        self._worker_busy = False
+        self._deferred_retrain_reason: Optional[str] = None
         self._last_feedback_id = 0
         self._thread: Optional[threading.Thread] = None
         self._session = requests.Session()
         self._recent_sigs: Dict[str, List[np.ndarray]] = {}
+        self._signatures_warmed = False
+
+        # Índice en memoria: clip_id -> (vid_lower, timestamp_sec, comp_lower)
+        self._clip_index: Dict[str, Tuple[str, float, str]] = {}
+        self._dir_mtime_ns: int = -1
+
         self.dataset_dir.mkdir(parents=True, exist_ok=True)
         self._state = self._load_state()
-        self._warm_signatures_from_disk()
+        self._refresh_clip_index_if_needed()
 
     def _state_path(self) -> Path:
         return self.dataset_dir / "auto_learn_state.json"
@@ -126,6 +141,42 @@ class ContinuousFeedbackLearner:
             encoding="utf-8",
         )
 
+    def _refresh_clip_index_if_needed(self) -> None:
+        try:
+            mtime_ns = self.dataset_dir.stat().st_mtime_ns
+        except OSError:
+            return
+        with self._lock:
+            if mtime_ns == self._dir_mtime_ns:
+                return
+            idx: Dict[str, Tuple[str, float, str]] = {}
+            try:
+                with os.scandir(self.dataset_dir) as it:
+                    for entry in it:
+                        if not entry.name.endswith(".npz"):
+                            continue
+                        cid = entry.name[:-4]
+                        m = _CLIP_RE.match(cid)
+                        if not m:
+                            continue
+                        c_vid, c_ts_cs, c_comp, _ = m.groups()
+                        idx[cid] = (c_vid.lower(), int(c_ts_cs) / 100.0, c_comp.lower())
+            except OSError:
+                return
+            self._clip_index = idx
+            self._dir_mtime_ns = mtime_ns
+
+    def set_busy(self, busy: bool) -> None:
+        """Indica si el worker está procesando un combate en vivo para diferir reentrenamientos automáticos."""
+        deferred_reason: Optional[str] = None
+        with self._lock:
+            self._worker_busy = bool(busy)
+            if not self._worker_busy and self._deferred_retrain_reason and not self._retraining:
+                deferred_reason = self._deferred_retrain_reason
+                self._deferred_retrain_reason = None
+        if deferred_reason:
+            self.trigger_retrain_async(deferred_reason, force=False)
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
@@ -133,12 +184,17 @@ class ContinuousFeedbackLearner:
         self._thread.start()
         print(
             f"[AUTO-LEARN] Aprendizaje continuo activo en {self.dataset_dir} "
-            f"(reentrena cada {self.human_threshold} correcciones humanas o {self.auto_threshold} clips auto).",
+            f"(reentrena cada {self.human_threshold} correcciones humanas o {self.auto_threshold} clips auto; "
+            f"tope local={self.max_local_clips} clips).",
             flush=True,
         )
 
     def stop(self) -> None:
         self._stop_event.set()
+        try:
+            self._session.close()
+        except Exception:
+            pass
 
     def _compute_signature(self, kps_seq: Optional[np.ndarray]) -> Optional[np.ndarray]:
         if kps_seq is None or len(kps_seq) == 0:
@@ -154,16 +210,58 @@ class ContinuousFeedbackLearner:
             return None
 
     def _warm_signatures_from_disk(self) -> None:
+        if self._signatures_warmed:
+            return
+        self._signatures_warmed = True
         try:
-            for path in list(self.dataset_dir.glob("*.npz"))[-120:]:
-                with np.load(path, allow_pickle=False) as data:
-                    kps = data["keypoints"] if "keypoints" in data else None
-                    lbl = str(data["label"]) if "label" in data else "UNKNOWN"
-                sig = self._compute_signature(kps)
-                if sig is not None:
-                    self._recent_sigs.setdefault(lbl, []).append(sig)
+            candidates = sorted(
+                self.dataset_dir.glob("*.npz"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:60]
+            for path in candidates:
+                if self._stop_event.is_set():
+                    break
+                try:
+                    with np.load(path, allow_pickle=False) as data:
+                        kps = data["keypoints"] if "keypoints" in data else None
+                        lbl = str(data["label"]) if "label" in data else "UNKNOWN"
+                    sig = self._compute_signature(kps)
+                    if sig is not None:
+                        with self._lock:
+                            self._recent_sigs.setdefault(lbl, []).append(sig)
+                except Exception:
+                    continue
         except Exception:
             pass
+
+    def prune_local_dataset_if_needed(self) -> int:
+        """
+        Mantiene el dataset local acotado a `max_local_clips` eliminando primero los clips
+        más antiguos que NO tengan etiqueta humana en labels.json.
+        """
+        try:
+            npz_files = list(self.dataset_dir.glob("*.npz"))
+            excess = len(npz_files) - self.max_local_clips
+            if excess <= 0:
+                return 0
+            labels = self._load_labels()
+            unlabeled = [p for p in npz_files if p.stem not in labels]
+            unlabeled.sort(key=lambda p: p.stat().st_mtime)
+            removed = 0
+            for path in unlabeled[:excess]:
+                try:
+                    path.unlink(missing_ok=True)
+                    path.with_suffix(".jpg").unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    continue
+            if removed > 0:
+                self._dir_mtime_ns = -1
+                self._refresh_clip_index_if_needed()
+            return removed
+        except Exception:
+            return 0
 
     def is_duplicate_clip(
         self,
@@ -177,7 +275,7 @@ class ContinuousFeedbackLearner:
     ) -> bool:
         """
         Filtra acciones repetidas antes de guardar al dataset automático:
-          1) Deduplicación temporal: mismo videoId + competidor dentro de ±2.0s.
+          1) Deduplicación temporal (en memoria): mismo videoId + competidor dentro de ±2.0s.
           2) Deduplicación biomecánica: similitud coseno >= 0.965 dentro de la misma clase.
         """
         if self.find_matching_clip(video_id, competitor, impact_ts, max_diff_sec=time_tol_sec) is not None:
@@ -197,6 +295,8 @@ class ContinuousFeedbackLearner:
         kps_seq: Optional[np.ndarray] = None,
         auto_label: str = "",
     ) -> None:
+        self._refresh_clip_index_if_needed()
+        self.prune_local_dataset_if_needed()
         sig = self._compute_signature(kps_seq)
         should_train = False
         with self._lock:
@@ -212,28 +312,26 @@ class ContinuousFeedbackLearner:
             if int(self._state["pendingAuto"]) >= self.auto_threshold and not self._retraining:
                 should_train = True
         if should_train:
-            self.trigger_retrain_async(f"{self.auto_threshold} clips reales únicos")
+            self.trigger_retrain_async(f"{self.auto_threshold} clips reales únicos", force=False)
 
     def find_matching_clip(
         self, video_id: str, competitor: str, timestamp_video: float, max_diff_sec: float = 4.5
     ) -> Optional[str]:
-        """Busca el clip .npz guardado más cercano a (videoId, competidor, timestampVideo)."""
+        """Busca el clip .npz más cercano en el índice en memoria (refrescado solo si cambió el directorio)."""
+        self._refresh_clip_index_if_needed()
         safe_vid = re.sub(r"[^a-zA-Z0-9_-]", "", video_id or "")[:24].lower()
         comp_low = (competitor or "").strip().lower()
         best_clip: Optional[str] = None
         best_dist = max_diff_sec + 1.0
 
-        for path in self.dataset_dir.glob("*.npz"):
-            cid = path.stem
-            m = _CLIP_RE.match(cid)
-            if not m:
+        with self._lock:
+            snapshot = list(self._clip_index.items())
+
+        for cid, (c_vid, c_ts, c_comp) in snapshot:
+            if safe_vid and safe_vid not in c_vid and c_vid not in safe_vid:
                 continue
-            c_vid, c_ts_cs, c_comp, _ = m.groups()
-            if safe_vid and safe_vid not in c_vid.lower() and c_vid.lower() not in safe_vid:
+            if comp_low and c_comp != comp_low:
                 continue
-            if comp_low and c_comp.lower() != comp_low:
-                continue
-            c_ts = int(c_ts_cs) / 100.0
             dist = abs(c_ts - float(timestamp_video))
             if dist <= max_diff_sec and dist < best_dist:
                 best_dist = dist
@@ -249,8 +347,7 @@ class ContinuousFeedbackLearner:
             pass
 
         if bool(item.get("triggerRetrain")):
-            self.trigger_retrain_async("solicitud manual Dashboard")
-            return True
+            return self.trigger_retrain_async("solicitud manual Dashboard", force=True)
 
         label = str(item.get("actionLabel") or "").strip().upper()
         if label not in VALID_ACTION_LABELS:
@@ -284,19 +381,39 @@ class ContinuousFeedbackLearner:
                 )
 
         if should_train:
-            self.trigger_retrain_async(f"{self.human_threshold} correcciones humanas")
-            return True
+            return self.trigger_retrain_async(f"{self.human_threshold} correcciones humanas", force=False)
         return False
 
-    def trigger_retrain_async(self, reason: str = "auto") -> bool:
+    def trigger_retrain_async(self, reason: str = "auto", force: bool = False) -> bool:
+        now_ts = time.time()
         with self._lock:
             if self._retraining:
                 return False
+            if not force:
+                last_ts = float(self._state.get("lastTrainTs") or 0.0)
+                if (now_ts - last_ts) < self.min_retrain_interval_sec:
+                    self._deferred_retrain_reason = reason
+                    return False
+                if self._worker_busy:
+                    self._deferred_retrain_reason = reason
+                    print(
+                        f"[AUTO-LEARN] Reentrenamiento diferido hasta pausa del combate ({reason}).",
+                        flush=True,
+                    )
+                    return False
             self._retraining = True
+            self._deferred_retrain_reason = None
 
         def _job() -> None:
             try:
+                import torch
                 import train_action_net
+
+                # Limitar hilos CPU del entrenamiento en segundo plano para no ahogar el equipo cliente
+                try:
+                    torch.set_num_threads(min(2, os.cpu_count() or 2))
+                except Exception:
+                    pass
 
                 print(f"[AUTO-LEARN] Iniciando reentrenamiento de TkdTemporalNet ({reason})...", flush=True)
                 best_acc = train_action_net.train(
@@ -338,7 +455,12 @@ class ContinuousFeedbackLearner:
         return True
 
     def _poll_loop(self) -> None:
+        # Calentar firmas en segundo plano sin frenar el arranque del worker
+        self._warm_signatures_from_disk()
+        current_wait = self.poll_interval
+
         while not self._stop_event.is_set():
+            got_items = False
             try:
                 resp = self._session.get(
                     self.feedback_url,
@@ -347,7 +469,8 @@ class ContinuousFeedbackLearner:
                 )
                 if resp.status_code == 200:
                     items = resp.json()
-                    if isinstance(items, list):
+                    if isinstance(items, list) and len(items) > 0:
+                        got_items = True
                         for item in items:
                             if not isinstance(item, dict):
                                 continue
@@ -357,4 +480,10 @@ class ContinuousFeedbackLearner:
                             self.apply_feedback_item(item)
             except Exception:
                 pass
-            self._stop_event.wait(self.poll_interval)
+
+            if got_items:
+                current_wait = self.poll_interval
+            else:
+                current_wait = min(self.max_poll_interval, current_wait * 1.25)
+
+            self._stop_event.wait(current_wait)

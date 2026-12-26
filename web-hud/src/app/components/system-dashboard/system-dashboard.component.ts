@@ -150,8 +150,14 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
 
   readonly recentLogsPreview = computed(() => this.logs().slice(0, 6));
 
+  private autoRefreshTick = 0;
+  private lastDatasetFetchMs = 0;
+
   setTab(tab: 'overview' | 'controls' | 'logs' | 'dataset'): void {
     this.activeTab.set(tab);
+    if (tab === 'dataset' && Date.now() - this.lastDatasetFetchMs > 20_000) {
+      this.refreshDatasetOnly();
+    }
   }
 
   readonly cachedVideosEntries = computed(() => {
@@ -322,16 +328,6 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
       .pipe(takeUntil(this.destroy$))
       .subscribe((ev) => {
         this.combatEvents.update((list) => [...list, ev].slice(-120));
-        this.prependLogs([
-          {
-            id: Date.now() + Math.floor(Math.random() * 1000),
-            timestamp: new Date().toISOString(),
-            layer: 'AI',
-            level: 'OK',
-            message: `${ev.competidor} +${ev.puntos} · ${ev.tecnica} (t=${ev.timestampVideo}s)`,
-            detail: ev.explicacion,
-          },
-        ]);
       });
 
     this.refreshAll();
@@ -339,7 +335,7 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     interval(12000)
       .pipe(takeUntil(this.destroy$))
       .subscribe(() => {
-        if (this.autoRefresh()) {
+        if (this.autoRefresh() && (typeof document === 'undefined' || !document.hidden)) {
           this.refreshAll(true);
         }
       });
@@ -350,10 +346,38 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     this.destroy$.complete();
   }
 
+  refreshDatasetOnly(): void {
+    this.lastDatasetFetchMs = Date.now();
+    forkJoin({
+      dataset: this.eventStream.getDatasetClips(24).pipe(catchError(() => of(null))),
+      feedback: this.eventStream.getFeedbackList().pipe(catchError(() => of([] as FeedbackEntry[]))),
+    })
+      .pipe(takeUntil(this.destroy$))
+      .subscribe(({ dataset, feedback }) => {
+        if (dataset) {
+          this.datasetCount.set(dataset.count || 0);
+          this.labeledCount.set(dataset.labeledCount || 0);
+          this.modelMeta.set(dataset.modelMeta || null);
+          this.autoLearnState.set(dataset.autoLearn || null);
+          this.datasetClips.set(dataset.clips || []);
+        }
+        if (feedback) {
+          this.humanFeedback.set(feedback);
+        }
+      });
+  }
+
   refreshAll(silent = false): void {
     if (!silent) {
       this.loading.set(true);
     }
+    this.autoRefreshTick++;
+
+    const tab = this.activeTab();
+    const fetchLogs = !silent || this.logs().length === 0;
+    const fetchStorage = !silent || tab === 'controls' || this.autoRefreshTick % 3 === 0;
+    const fetchDataset = !silent || tab === 'dataset';
+    const fetchFeedback = !silent || tab === 'dataset';
 
     const tBroker = performance.now();
     const tStorage = performance.now();
@@ -361,12 +385,18 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     const brokerReq$ = this.eventStream.getBrokerTelemetry().pipe(
       catchError(() => this.eventStream.getBrokerHealth().pipe(catchError(() => of(null))))
     );
-    const logsReq$ = this.eventStream.getBrokerLogs().pipe(
-      catchError(() => of(null as SystemLogEntry[] | null))
-    );
-    const storageReq$ = this.eventStream.getStorageHealth().pipe(catchError(() => of(null)));
-    const datasetReq$ = this.eventStream.getDatasetClips().pipe(catchError(() => of(null)));
-    const feedbackReq$ = this.eventStream.getFeedbackList().pipe(catchError(() => of([] as FeedbackEntry[])));
+    const logsReq$ = fetchLogs
+      ? this.eventStream.getBrokerLogs(100).pipe(catchError(() => of(null as SystemLogEntry[] | null)))
+      : of(null as SystemLogEntry[] | null);
+    const storageReq$ = fetchStorage
+      ? this.eventStream.getStorageHealth().pipe(catchError(() => of(null)))
+      : of(this.storageHealth());
+    const datasetReq$ = fetchDataset
+      ? this.eventStream.getDatasetClips(24).pipe(catchError(() => of(null)))
+      : of(null);
+    const feedbackReq$ = fetchFeedback
+      ? this.eventStream.getFeedbackList().pipe(catchError(() => of(null as FeedbackEntry[] | null)))
+      : of(null as FeedbackEntry[] | null);
 
     forkJoin({
       broker: brokerReq$,
@@ -415,14 +445,18 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
           this.brokerLatencyMs.set(null);
         }
 
-        if (storage) {
-          this.storageOnline.set(true);
-          sMs = Math.round(now - tStorage);
-          this.storageLatencyMs.set(sMs);
-          this.storageHealth.set(storage);
+        if (fetchStorage) {
+          if (storage) {
+            this.storageOnline.set(true);
+            sMs = Math.round(now - tStorage);
+            this.storageLatencyMs.set(sMs);
+            this.storageHealth.set(storage);
+          } else {
+            this.storageOnline.set(false);
+            this.storageLatencyMs.set(null);
+          }
         } else {
-          this.storageOnline.set(false);
-          this.storageLatencyMs.set(null);
+          sMs = this.storageLatencyMs() ?? 0;
         }
 
         this.latencyHistory.update((arr) =>
@@ -430,13 +464,14 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
         );
 
         if (dataset) {
+          this.lastDatasetFetchMs = Date.now();
           this.datasetCount.set(dataset.count || 0);
           this.labeledCount.set(dataset.labeledCount || 0);
           this.modelMeta.set(dataset.modelMeta || null);
           this.autoLearnState.set(dataset.autoLearn || null);
           this.datasetClips.set(dataset.clips || []);
         }
-        if (feedback && feedback.length >= 0) {
+        if (feedback !== null) {
           this.humanFeedback.set(feedback);
         }
 

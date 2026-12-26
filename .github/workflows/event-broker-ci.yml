@@ -3,8 +3,18 @@ name: event-broker-ci
 on:
   push:
     branches: [main]
+    paths:
+      - "event-broker/**"
+      - ".github/workflows/event-broker-ci.yml"
   pull_request:
     branches: [main]
+    paths:
+      - "event-broker/**"
+      - ".github/workflows/event-broker-ci.yml"
+
+concurrency:
+  group: event-broker-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
@@ -22,6 +32,7 @@ jobs:
         with:
           distribution: "temurin"
           java-version: "17"
+          cache: "maven"
 
       - name: Run Maven tests
         run: mvn test -B

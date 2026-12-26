@@ -491,9 +491,11 @@ def video_api():
     """
     import json as _json
     import mimetypes
+    import threading
+    import time as _time
     from fastapi import FastAPI, File, HTTPException, Request, UploadFile
     from fastapi.middleware.cors import CORSMiddleware
-    from fastapi.responses import StreamingResponse
+    from fastapi.responses import JSONResponse, StreamingResponse
 
     api = FastAPI(title="TKD Cloud Video Storage")
     api.add_middleware(
@@ -506,6 +508,36 @@ def video_api():
     )
 
     tmp_uploads_dir = Path(tempfile.gettempdir()) / "tkd_uploads"
+    _reload_lock = threading.Lock()
+    _last_reload_ts = 0.0
+
+    def _maybe_reload_volume(force: bool = False, min_interval: float = 8.0) -> None:
+        nonlocal _last_reload_ts
+        now = _time.monotonic()
+        if not force and (now - _last_reload_ts) < min_interval:
+            return
+        with _reload_lock:
+            now = _time.monotonic()
+            if not force and (now - _last_reload_ts) < min_interval:
+                return
+            videos_volume.reload()
+            _last_reload_ts = _time.monotonic()
+
+    def _mark_volume_fresh() -> None:
+        nonlocal _last_reload_ts
+        with _reload_lock:
+            _last_reload_ts = _time.monotonic()
+
+    def _cleanup_stale_uploads(max_age_sec: float = 1800.0) -> None:
+        if not tmp_uploads_dir.is_dir():
+            return
+        cutoff = _time.time() - max_age_sec
+        for entry in tmp_uploads_dir.iterdir():
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _public_base(request: Request) -> str:
         base = str(request.base_url).rstrip("/")
@@ -538,12 +570,15 @@ def video_api():
         return f"{raw_stem}-{short_uid}", ext
 
     @api.get("/health")
-    def health() -> Dict[str, str]:
-        return {"status": "UP", "storage": "modal-volume-faststart"}
+    def health():
+        return JSONResponse(
+            {"status": "UP", "storage": "modal-volume-faststart"},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @api.get("/videos")
-    def list_videos(request: Request) -> List[Dict[str, Any]]:
-        videos_volume.reload()
+    def list_videos(request: Request):
+        _maybe_reload_volume(min_interval=8.0)
         base_dir = Path(VIDEOS_MOUNT_DIR)
         base_dir.mkdir(parents=True, exist_ok=True)
         base_url = _public_base(request)
@@ -553,10 +588,11 @@ def video_api():
             if p.is_file() and p.suffix.lower() in ALLOWED_VIDEO_EXTS
         ]
         items.sort(key=lambda item: item["updatedAt"], reverse=True)
-        return items
+        return JSONResponse(items, headers={"Cache-Control": "no-store"})
 
     @api.post("/videos/upload/init")
     async def init_chunked_upload(request: Request) -> Dict[str, Any]:
+        _cleanup_stale_uploads()
         body = await request.json()
         orig_name = str(body.get("filename") or "combate.mp4")
         total_size = int(body.get("totalSize") or 0)
@@ -641,10 +677,12 @@ def video_api():
         _remux_faststart(part_path, dest_path)
         meta_path.unlink(missing_ok=True)
         videos_volume.commit()
+        _mark_volume_fresh()
         return _serialize_video(dest_path, _public_base(request))
 
     @api.post("/videos/upload")
     async def upload_video(request: Request, file: UploadFile = File(...)) -> Dict[str, Any]:
+        _cleanup_stale_uploads()
         orig_name = file.filename or "combate.mp4"
         video_id, ext = _build_video_id(orig_name)
         tmp_uploads_dir.mkdir(parents=True, exist_ok=True)
@@ -679,12 +717,16 @@ def video_api():
 
         _remux_faststart(raw_tmp, dest_path)
         videos_volume.commit()
+        _mark_volume_fresh()
         return _serialize_video(dest_path, _public_base(request))
 
     @api.get("/videos/{video_id}")
     def stream_video(video_id: str, request: Request):
-        videos_volume.reload()
+        # Evitar reload bloqueante del volumen en cada chunk Range 206; solo recargar si no existe aún en caché local
         path = _find_volume_video_file(video_id)
+        if path is None:
+            _maybe_reload_volume(force=True)
+            path = _find_volume_video_file(video_id)
         if path is None:
             raise HTTPException(status_code=404, detail="Video no encontrado.")
 
@@ -756,9 +798,11 @@ def video_api():
                 raise HTTPException(status_code=401, detail="Clave de administrador requerida.")
 
     @api.get("/dataset")
-    def list_dataset_clips(request: Request) -> Dict[str, Any]:
-        """Lista clips reales (.npz + .jpg), etiquetas guardadas y metadatos del modelo entrenado."""
-        videos_volume.reload()
+    def list_dataset_clips(request: Request, limit: int = 24, offset: int = 0):
+        """Lista clips reales (.npz + .jpg) paginados, etiquetas guardadas y metadatos del modelo entrenado."""
+        _maybe_reload_volume(min_interval=8.0)
+        safe_limit = max(1, min(200, int(limit)))
+        safe_offset = max(0, int(offset))
         ds_dir = Path(VIDEOS_MOUNT_DIR) / ".dataset"
         labels_path = ds_dir / "labels.json"
         meta_path = Path(VIDEOS_MOUNT_DIR) / ".models" / "train_meta.json"
@@ -778,11 +822,19 @@ def video_api():
                 model_meta = None
 
         if not ds_dir.is_dir():
-            return {"count": 0, "labeledCount": 0, "modelMeta": model_meta, "clips": []}
+            return JSONResponse(
+                {"count": 0, "labeledCount": 0, "modelMeta": model_meta, "clips": []},
+                headers={"Cache-Control": "no-store"},
+            )
 
         base_url = _public_base(request)
+        all_npz = sorted(ds_dir.glob("*.npz"), key=lambda p: p.stat().st_mtime, reverse=True)
+        total_count = len(all_npz)
+        labeled_count = sum(1 for p in all_npz if labels_map.get(p.stem))
+        page_npz = all_npz[safe_offset : safe_offset + safe_limit]
+
         clips = []
-        for npz in sorted(ds_dir.glob("*.npz"), key=lambda p: p.stat().st_mtime, reverse=True):
+        for npz in page_npz:
             jpg = npz.with_suffix(".jpg")
             clip_id = npz.stem
             clips.append(
@@ -794,7 +846,6 @@ def video_api():
                     "savedLabel": labels_map.get(clip_id),
                 }
             )
-        labeled_count = sum(1 for c in clips if c["savedLabel"])
         auto_state_path = ds_dir / "auto_learn_state.json"
         auto_learn: Dict[str, Any] = {
             "enabled": True,
@@ -810,13 +861,18 @@ def video_api():
                 auto_learn.update(loaded_state)
             except Exception:
                 pass
-        return {
-            "count": len(clips),
-            "labeledCount": labeled_count,
-            "modelMeta": model_meta,
-            "autoLearn": auto_learn,
-            "clips": clips,
-        }
+        return JSONResponse(
+            {
+                "count": total_count,
+                "labeledCount": labeled_count,
+                "limit": safe_limit,
+                "offset": safe_offset,
+                "modelMeta": model_meta,
+                "autoLearn": auto_learn,
+                "clips": clips,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @api.post("/dataset/upload")
     async def upload_dataset_clip(request: Request) -> Dict[str, Any]:
@@ -853,6 +909,7 @@ def video_api():
 
         auto_state = _record_auto_learn_progress(new_auto=1 if auto_verified else 0)
         videos_volume.commit()
+        _mark_volume_fresh()
         return {
             "saved": True,
             "clipId": clip_id,
@@ -864,14 +921,17 @@ def video_api():
         """Descarga el último modelo TkdTemporalNet entrenado en la nube (Modal Volume)."""
         from fastapi.responses import FileResponse
 
-        videos_volume.reload()
+        _maybe_reload_volume(min_interval=10.0)
         custom_model = Path(VIDEOS_MOUNT_DIR) / ".models" / "tkd_action_net.pt"
+        if not custom_model.is_file():
+            _maybe_reload_volume(force=True)
         if not custom_model.is_file():
             raise HTTPException(status_code=404, detail="Aún no hay modelo reentrenado en la nube.")
         return FileResponse(
             str(custom_model),
             media_type="application/octet-stream",
             filename="tkd_action_net.pt",
+            headers={"Cache-Control": "no-store"},
         )
 
     @api.post("/dataset/label")
@@ -898,6 +958,7 @@ def video_api():
         labels_path.write_text(_json.dumps(labels_map, indent=2), encoding="utf-8")
         auto_state = _record_auto_learn_progress(new_human=1)
         videos_volume.commit()
+        _mark_volume_fresh()
         return {
             "saved": True,
             "clipId": clip_id,
@@ -912,7 +973,7 @@ def video_api():
         clean = _sanitize_video_id(clip_id)
         if not clean:
             raise HTTPException(status_code=400, detail="clipId inválido.")
-        videos_volume.reload()
+        _maybe_reload_volume(force=True)
         ds_dir = Path(VIDEOS_MOUNT_DIR) / ".dataset"
         (ds_dir / f"{clean}.npz").unlink(missing_ok=True)
         (ds_dir / f"{clean}.jpg").unlink(missing_ok=True)
@@ -926,12 +987,13 @@ def video_api():
             except Exception:
                 pass
         videos_volume.commit()
+        _mark_volume_fresh()
         return {"deleted": True, "clipId": clean}
 
     @api.post("/dataset/retrain")
     def trigger_retrain_action_net(request: Request) -> Dict[str, Any]:
         _require_admin(request)
-        videos_volume.reload()
+        _maybe_reload_volume(force=True)
         labels_path = Path(VIDEOS_MOUNT_DIR) / ".dataset" / "labels.json"
         labeled_count = 0
         if labels_path.is_file():
@@ -953,22 +1015,30 @@ def video_api():
         clean = _sanitize_video_id(filename)
         if not clean or Path(clean).suffix.lower() not in (".npz", ".jpg"):
             raise HTTPException(status_code=400, detail="Archivo de dataset inválido.")
-        videos_volume.reload()
         target = Path(VIDEOS_MOUNT_DIR) / ".dataset" / clean
+        if not target.is_file():
+            _maybe_reload_volume(force=True)
         if not target.is_file():
             raise HTTPException(status_code=404, detail="Clip no encontrado.")
         media = "image/jpeg" if target.suffix.lower() == ".jpg" else "application/octet-stream"
-        return FileResponse(str(target), media_type=media, filename=clean)
+        cache_hdr = "public, max-age=86400, immutable" if target.suffix.lower() == ".jpg" else "public, max-age=3600"
+        return FileResponse(
+            str(target),
+            media_type=media,
+            filename=clean,
+            headers={"Cache-Control": cache_hdr},
+        )
 
     @api.delete("/videos/{video_id}")
     def delete_video(video_id: str, request: Request) -> Dict[str, Any]:
         _require_admin(request)
-        videos_volume.reload()
+        _maybe_reload_volume(force=True)
         path = _find_volume_video_file(video_id)
         if path is None:
             raise HTTPException(status_code=404, detail="Video no encontrado.")
         path.unlink(missing_ok=True)
         videos_volume.commit()
+        _mark_volume_fresh()
         return {"deleted": True, "videoId": path.stem}
 
     return api

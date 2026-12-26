@@ -13,31 +13,39 @@
   />
 
   @if (isDashboardPage()) {
-    <!-- Vista 100% dedicada al Dashboard (trazas, telemetría, logs, worker, IA y controles de desarrollo) -->
-    <app-system-dashboard
-      [sseStatus]="sseStatus()"
-      [workerStatus]="workerStatus()"
-      [currentVideoId]="currentVideoId()"
-      [cloudVideos]="cloudVideos()"
-      [hudEventsCount]="history().length"
-      [scoreboardProfile]="scoreboardProfile()"
-      [syncOffsetSec]="syncOffsetSec()"
-      [liveTestMode]="liveTestMode()"
-      [uploadingVideo]="uploadingVideo()"
-      [uploadProgress]="uploadProgress()"
-      [uploadMessage]="uploadMessage()"
-      (simulateRequested)="simulateEvent()"
-      (videosRefreshRequested)="refreshCloudVideos()"
-      (profileChange)="onProfileChange($event)"
-      (syncOffsetAdjust)="adjustSyncOffset($event)"
-      (syncOffsetReset)="resetSyncOffset()"
-      (toggleLiveModeRequested)="toggleSyncMode()"
-      (uploadMp4Requested)="triggerMp4UploadPicker()"
-      (cancelUploadRequested)="cancelUpload()"
-      (selectCloudVideoRequested)="openCloudVideoFromDashboard($event)"
-      (deleteCloudVideoRequested)="removeCloudVideo($event.video, $event.event)"
-      (reanalyzeRequested)="requestReanalyzeFromDashboard()"
-    ></app-system-dashboard>
+    <!-- Vista 100% dedicada al Dashboard cargada bajo demanda (@defer) para no engordar el bundle del espectador -->
+    @defer (on immediate) {
+      <app-system-dashboard
+        [sseStatus]="sseStatus()"
+        [workerStatus]="workerStatus()"
+        [currentVideoId]="currentVideoId()"
+        [cloudVideos]="cloudVideos()"
+        [hudEventsCount]="history().length"
+        [scoreboardProfile]="scoreboardProfile()"
+        [syncOffsetSec]="syncOffsetSec()"
+        [liveTestMode]="liveTestMode()"
+        [uploadingVideo]="uploadingVideo()"
+        [uploadProgress]="uploadProgress()"
+        [uploadMessage]="uploadMessage()"
+        (simulateRequested)="simulateEvent()"
+        (videosRefreshRequested)="refreshCloudVideos()"
+        (profileChange)="onProfileChange($event)"
+        (syncOffsetAdjust)="adjustSyncOffset($event)"
+        (syncOffsetReset)="resetSyncOffset()"
+        (toggleLiveModeRequested)="toggleSyncMode()"
+        (uploadMp4Requested)="triggerMp4UploadPicker()"
+        (cancelUploadRequested)="cancelUpload()"
+        (selectCloudVideoRequested)="openCloudVideoFromDashboard($event)"
+        (deleteCloudVideoRequested)="removeCloudVideo($event.video, $event.event)"
+        (reanalyzeRequested)="requestReanalyzeFromDashboard()"
+      ></app-system-dashboard>
+    } @placeholder {
+      <div class="cinema-hero">
+        <div class="hero-inner">
+          <h2>Cargando Dashboard de Operaciones...</h2>
+        </div>
+      </div>
+    }
   } @else {
     <!-- Escenario 100vw × 100vh estilo Apple TV+ (video edge-to-edge con overlays cristalinos) -->
     <main class="cinema-viewport">
@@ -104,6 +112,21 @@
                 <span class="nav-count-badge">{{ scoringHistory().length }}</span>
               }
             </button>
+
+            @if (currentVideoId()) {
+              <button
+                type="button"
+                class="btn-glass btn-icon-only"
+                (click)="reanalyzeCurrentVideo()"
+                title="Forzar reanálisis ignorando caché VOD"
+                aria-label="Forzar reanálisis sin caché"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 1 1-2.64-6.36" />
+                  <polyline stroke-linecap="round" stroke-linejoin="round" points="21 3 21 9 15 9" />
+                </svg>
+              </button>
+            }
 
             <button
               type="button"

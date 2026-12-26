@@ -869,6 +869,44 @@ def test_simultaneous_swaps_chains_and_wt6() -> None:
     assert detector.check_opponent_contact(solo, None) is False
 
 
+def test_continuous_learner_pruning_and_busy_deferral() -> None:
+    import os
+    import tempfile
+    from pathlib import Path
+    import continuous_learner
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ds = Path(tmpdir)
+        # Crear 24 clips: 1 etiquetado antiguo (debe preservarse) + 23 sin etiqueta
+        labeled_id = "MatchA_000100_chung_p2"
+        labeled_path = ds / f"{labeled_id}.npz"
+        labeled_path.write_bytes(b"labeled")
+        os.utime(labeled_path, (1000, 1000))
+        (ds / "labels.json").write_text(f'{{"{labeled_id}": "DIRECT_BODY"}}', encoding="utf-8")
+
+        for i in range(23):
+            p = ds / f"MatchA_{1000 + i * 100:06d}_hong_p2.npz"
+            p.write_bytes(b"auto")
+            os.utime(p, (2000 + i, 2000 + i))
+
+        learner = continuous_learner.ContinuousFeedbackLearner(
+            events_endpoint="http://127.0.0.1:9999/api/eventos",
+            dataset_dir=ds,
+            max_local_clips=20,
+            min_retrain_interval_sec=0.0,
+        )
+        removed = learner.prune_local_dataset_if_needed()
+        assert removed == 4, f"Debía podar 4 clips excedentes, podó {removed}"
+        assert labeled_path.is_file(), "El clip etiquetado por humano nunca debe eliminarse al podar"
+        assert len(list(ds.glob("*.npz"))) == 20
+
+        # Mientras el worker está ocupado analizando en vivo, retrain automático se difiere
+        learner.set_busy(True)
+        started = learner.trigger_retrain_async("auto_test", force=False)
+        assert started is False
+        assert learner._deferred_retrain_reason == "auto_test"
+
+
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
     test_body_and_head_kick_rules_and_cooldown()
@@ -880,4 +918,5 @@ if __name__ == "__main__":
     test_round_reset_downward_sync_and_continuous_learner()
     test_complex_kicks_spin_bonus_halftime_and_dedup()
     test_simultaneous_swaps_chains_and_wt6()
+    test_continuous_learner_pruning_and_busy_deferral()
     print("[OK] Todas las pruebas de vision-worker pasaron correctamente.")

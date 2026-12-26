@@ -32,6 +32,7 @@ export class EventStreamService {
   private reconnectAttempts = 0;
   private hadConnectedOnce = false;
   private disconnectedSinceLastOpen = false;
+  private includeLogsStream = false;
 
   private readonly eventosSubject = new Subject<EventoTecnica>();
   private readonly statusSubject = new BehaviorSubject<SseConnectionState>('connecting');
@@ -46,7 +47,10 @@ export class EventStreamService {
   readonly reconnected$: Observable<void> = this.reconnectedSubject.asObservable();
   readonly sysLog$: Observable<SystemLogEntry> = this.sysLogSubject.asObservable();
 
-  connect(): void {
+  connect(options?: { includeLogs?: boolean }): void {
+    if (options && typeof options.includeLogs === 'boolean') {
+      this.includeLogsStream = options.includeLogs;
+    }
     this.clearReconnectTimer();
     if (this.eventSource) {
       this.eventSource.close();
@@ -54,7 +58,10 @@ export class EventStreamService {
     }
     this.statusSubject.next('connecting');
 
-    const source = new EventSource(`${this.brokerBaseUrl}/stream`);
+    const streamUrl = this.includeLogsStream
+      ? `${this.brokerBaseUrl}/stream?includeLogs=true`
+      : `${this.brokerBaseUrl}/stream`;
+    const source = new EventSource(streamUrl);
     this.eventSource = source;
 
     const markConnected = () => {
@@ -98,16 +105,18 @@ export class EventStreamService {
       });
     });
 
-    source.addEventListener('sys_log', (event: MessageEvent<string>) => {
-      this.ngZone.run(() => {
-        try {
-          const parsed = JSON.parse(event.data) as SystemLogEntry;
-          this.sysLogSubject.next(parsed);
-        } catch (err) {
-          console.error('[SSE] Error parseando sys_log:', err);
-        }
+    if (this.includeLogsStream) {
+      source.addEventListener('sys_log', (event: MessageEvent<string>) => {
+        this.ngZone.run(() => {
+          try {
+            const parsed = JSON.parse(event.data) as SystemLogEntry;
+            this.sysLogSubject.next(parsed);
+          } catch (err) {
+            console.error('[SSE] Error parseando sys_log:', err);
+          }
+        });
       });
-    });
+    }
 
     source.onerror = () => {
       this.ngZone.run(() => {
@@ -140,19 +149,22 @@ export class EventStreamService {
     url: string,
     videoId: string,
     startSeconds: number,
-    scoreboardProfile: ScoreboardProfile = 'AUTO'
+    scoreboardProfile: ScoreboardProfile = 'AUTO',
+    forceReanalyze = false
   ): Observable<SesionVideo> {
     return this.http.post<SesionVideo>(`${this.brokerBaseUrl}/sesion`, {
       url,
       videoId,
       startSeconds,
       scoreboardProfile,
+      ...(forceReanalyze ? { forceReanalyze: true } : {}),
     });
   }
 
-  getCachedEvents(videoId: string): Observable<EventoTecnica[]> {
+  getCachedEvents(videoId: string, sinceSeconds = 0): Observable<EventoTecnica[]> {
+    const sinceQuery = sinceSeconds > 0 ? `?since=${encodeURIComponent(Math.max(0, sinceSeconds).toFixed(2))}` : '';
     return this.http.get<EventoTecnica[]>(
-      `${this.brokerBaseUrl}/cache/${encodeURIComponent(videoId)}`
+      `${this.brokerBaseUrl}/cache/${encodeURIComponent(videoId)}${sinceQuery}`
     );
   }
 
@@ -357,16 +369,20 @@ export class EventStreamService {
     return this.http.get<Record<string, string>>(`${this.brokerBaseUrl}/health`);
   }
 
-  getBrokerLogs(): Observable<SystemLogEntry[]> {
-    return this.http.get<SystemLogEntry[]>(`${this.brokerBaseUrl}/logs`);
+  getBrokerLogs(limit = 100): Observable<SystemLogEntry[]> {
+    return this.http.get<SystemLogEntry[]>(
+      `${this.brokerBaseUrl}/logs?limit=${encodeURIComponent(limit)}`
+    );
   }
 
   getStorageHealth(): Observable<StorageHealth> {
     return this.http.get<StorageHealth>(`${this.videoApiBaseUrl}/health`);
   }
 
-  getDatasetClips(): Observable<DatasetResponse> {
-    return this.http.get<DatasetResponse>(`${this.videoApiBaseUrl}/dataset`);
+  getDatasetClips(limit = 24): Observable<DatasetResponse> {
+    return this.http.get<DatasetResponse>(
+      `${this.videoApiBaseUrl}/dataset?limit=${encodeURIComponent(limit)}`
+    );
   }
 
   getEndpointsInfo(): { brokerUrl: string; storageUrl: string } {

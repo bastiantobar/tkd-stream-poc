@@ -2479,20 +2479,29 @@ def derive_session_endpoint(events_endpoint: str) -> str:
 
 
 class SessionWatcher:
-    """Consulta en segundo plano /api/eventos/sesion para detectar cambios de URL o seek desde web-hud."""
+    """Consulta en segundo plano /api/eventos/sesion reutilizando conexión HTTP + ETag (304)."""
 
-    def __init__(self, events_endpoint: str, poll_interval: float = 1.2):
+    def __init__(self, events_endpoint: str, poll_interval: float = 1.2, max_idle_interval: float = 2.8):
         self.session_url = derive_session_endpoint(events_endpoint)
         self.poll_interval = poll_interval
+        self.max_idle_interval = max(poll_interval, max_idle_interval)
         self._lock = threading.Lock()
         self._latest: Optional[Dict[str, object]] = None
+        self._etag: Optional[str] = None
+        self._http = requests.Session()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
     def fetch_once(self) -> Optional[Dict[str, object]]:
         try:
-            resp = requests.get(self.session_url, timeout=4.0)
+            headers = {"If-None-Match": self._etag} if self._etag else None
+            resp = self._http.get(self.session_url, headers=headers, timeout=4.0)
+            if resp.status_code == 304:
+                return None
             if resp.status_code == 200:
+                etag = resp.headers.get("ETag")
+                if etag:
+                    self._etag = etag
                 data = resp.json()
                 if isinstance(data, dict) and data.get("url"):
                     with self._lock:
@@ -2510,15 +2519,25 @@ class SessionWatcher:
 
     def stop(self) -> None:
         self._stop_event.set()
+        try:
+            self._http.close()
+        except Exception:
+            pass
 
     def get_latest(self) -> Optional[Dict[str, object]]:
         with self._lock:
             return dict(self._latest) if self._latest is not None else None
 
     def _run(self) -> None:
+        idle_cycles = 0
         while not self._stop_event.is_set():
-            self.fetch_once()
-            self._stop_event.wait(self.poll_interval)
+            updated = self.fetch_once()
+            if updated is not None:
+                idle_cycles = 0
+            else:
+                idle_cycles = min(idle_cycles + 1, 25)
+            wait_sec = self.max_idle_interval if idle_cycles >= 15 else self.poll_interval
+            self._stop_event.wait(wait_sec)
 
 
 def open_video_source(
@@ -3886,6 +3905,8 @@ def main() -> int:
 
             # 2) Si todavía no hay video activo, esperar sin consumir CPU
             if cap is None:
+                if learner is not None and hasattr(learner, "set_busy"):
+                    learner.set_busy(False)
                 now_wall = time.monotonic()
                 if (now_wall - last_wait_log) >= 8.0:
                     print("[SYNC] Esperando video desde web-hud...", flush=True)
@@ -3895,6 +3916,9 @@ def main() -> int:
                     break
                 time.sleep(0.2)
                 continue
+
+            if learner is not None and hasattr(learner, "set_busy"):
+                learner.set_busy(True)
 
             if args.skip > 0:
                 for _ in range(args.skip):

@@ -256,4 +256,95 @@ class EventControllerTest {
                 .jsonPath("$[0].layer").isNotEmpty()
                 .jsonPath("$[0].message").isNotEmpty();
     }
+
+    @Test
+    void cambioDePerfilYForceReanalyzeInvalidanCacheYRetornanEtag304() {
+        String eventPayload = """
+                {
+                  "timestampVideo": 120.0,
+                  "competidor": "CHUNG",
+                  "tecnica": "Patada al peto",
+                  "puntos": 2,
+                  "explicacion": "Impacto válido al peto (+2 pts)."
+                }
+                """;
+        webTestClient.post()
+                .uri("/api/eventos?videoId=ProfileCacheVid")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(eventPayload)
+                .exchange()
+                .expectStatus().isOk();
+
+        // Verificar ETag y 304 Not Modified en GET /cache/{videoId}
+        String etag = webTestClient.get()
+                .uri("/api/eventos/cache/ProfileCacheVid")
+                .exchange()
+                .expectStatus().isOk()
+                .expectHeader().exists("ETag")
+                .returnResult(String.class)
+                .getResponseHeaders()
+                .getETag();
+
+        webTestClient.get()
+                .uri("/api/eventos/cache/ProfileCacheVid")
+                .header("If-None-Match", etag)
+                .exchange()
+                .expectStatus().isNotModified();
+
+        // Cambiar scoreboardProfile de AUTO a HORIZONTAL_CHILE debe invalidar caché automáticamente
+        String switchProfilePayload = """
+                {
+                  "url": "https://www.youtube.com/watch?v=ProfileCacheVid",
+                  "videoId": "ProfileCacheVid",
+                  "startSeconds": 10.0,
+                  "scoreboardProfile": "HORIZONTAL_CHILE"
+                }
+                """;
+        webTestClient.post()
+                .uri("/api/eventos/sesion")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(switchProfilePayload)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.scoreboardProfile").isEqualTo("HORIZONTAL_CHILE");
+
+        webTestClient.get()
+                .uri("/api/eventos/cache/ProfileCacheVid")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.length()").isEqualTo(0);
+
+        // Volver a insertar evento y forzar reanálisis con forceReanalyze=true
+        webTestClient.post()
+                .uri("/api/eventos?videoId=ProfileCacheVid")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(eventPayload)
+                .exchange()
+                .expectStatus().isOk();
+
+        String forcePayload = """
+                {
+                  "url": "https://www.youtube.com/watch?v=ProfileCacheVid",
+                  "videoId": "ProfileCacheVid",
+                  "startSeconds": 10.0,
+                  "scoreboardProfile": "HORIZONTAL_CHILE",
+                  "forceReanalyze": true
+                }
+                """;
+        webTestClient.post()
+                .uri("/api/eventos/sesion")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(forcePayload)
+                .exchange()
+                .expectStatus().isOk();
+
+        webTestClient.get()
+                .uri("/api/eventos/cache/ProfileCacheVid")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.length()").isEqualTo(0);
+    }
 }

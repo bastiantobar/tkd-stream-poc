@@ -7,6 +7,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.codec.ServerSentEvent;
@@ -34,7 +36,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -46,14 +47,120 @@ public class EventController {
     private static final Logger log = LoggerFactory.getLogger(EventController.class);
     private static final int MAX_CACHED_EVENTS_PER_VIDEO = 500;
     private static final int MAX_CACHED_VIDEOS = 25;
+    private static final long VOD_CACHE_TTL_MS = 30L * 60L * 1000L; // 30 minutos
     private static final int MAX_REPLAY_EVENTS = 200;
     private static final int MAX_SYSTEM_LOGS = 150;
     private static final long ACTIVE_ANALYSIS_TTL_MS = 240_000L;
     private static final double ANALYSIS_WINDOW_SECONDS = 890.0;
+    private static final CacheControl NO_STORE = CacheControl.noStore();
 
-    private record AnalysisWindow(double startSeconds, long revision, long updatedAtMs, boolean done) {}
+    private record AnalysisWindow(
+            double startSeconds,
+            long revision,
+            long updatedAtMs,
+            boolean done,
+            String scoreboardProfile
+    ) {}
 
-    private record StoredSseEvent(long id, ServerSentEvent<Object> sse) {}
+    private record StoredSseEvent(long id, String videoId, ServerSentEvent<Object> sse) {}
+
+    private static final class VodCacheEntry {
+        final List<EventoTecnica> events = new ArrayList<>();
+        volatile String scoreboardProfile;
+        volatile long updatedAtMs;
+        volatile long lastAccessMs;
+        final AtomicLong version = new AtomicLong(1);
+
+        VodCacheEntry(String scoreboardProfile, long nowMs) {
+            this.scoreboardProfile = scoreboardProfile;
+            this.updatedAtMs = nowMs;
+            this.lastAccessMs = nowMs;
+        }
+
+        synchronized boolean addIfAbsent(EventoTecnica evento, int maxEvents, long nowMs) {
+            boolean duplicate = events.stream().anyMatch(existing ->
+                    existing.competidor() != null
+                            && existing.competidor().equals(evento.competidor())
+                            && existing.tecnica() != null
+                            && existing.tecnica().equals(evento.tecnica())
+                            && existing.timestampVideo() != null
+                            && evento.timestampVideo() != null
+                            && Math.abs(existing.timestampVideo() - evento.timestampVideo()) < 0.75
+            );
+            if (duplicate || events.size() >= maxEvents) {
+                this.lastAccessMs = nowMs;
+                return false;
+            }
+            events.add(evento);
+            this.updatedAtMs = nowMs;
+            this.lastAccessMs = nowMs;
+            this.version.incrementAndGet();
+            return true;
+        }
+
+        synchronized boolean updateFeedbackMatch(
+                double timestampVideo,
+                String comp,
+                String corr,
+                Integer puntos,
+                Integer marcadorChungReal,
+                Integer marcadorHongReal,
+                long nowMs
+        ) {
+            for (int i = 0; i < events.size(); i++) {
+                EventoTecnica ev = events.get(i);
+                if (ev.timestampVideo() != null
+                        && Math.abs(ev.timestampVideo() - timestampVideo) <= 1.2
+                        && (ev.competidor() == null || ev.competidor().equalsIgnoreCase(comp))) {
+                    int newPts = puntos != null ? puntos : (ev.puntos() != null ? ev.puntos() : 0);
+                    Integer newC = marcadorChungReal != null ? marcadorChungReal : ev.marcadorChung();
+                    Integer newH = marcadorHongReal != null ? marcadorHongReal : ev.marcadorHong();
+                    events.set(i, new EventoTecnica(
+                            ev.timestampVideo(),
+                            ev.competidor(),
+                            corr,
+                            newPts,
+                            "Corregido manualmente por el usuario (" + corr + ") · usado para entrenar la IA.",
+                            newC,
+                            newH
+                    ));
+                    this.updatedAtMs = nowMs;
+                    this.lastAccessMs = nowMs;
+                    this.version.incrementAndGet();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        synchronized List<EventoTecnica> snapshotSorted(double sinceSeconds, long nowMs) {
+            this.lastAccessMs = nowMs;
+            return events.stream()
+                    .filter(e -> sinceSeconds <= 0.0 || (e.timestampVideo() != null && e.timestampVideo() >= sinceSeconds))
+                    .sorted(Comparator.comparingDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0))
+                    .toList();
+        }
+
+        synchronized int size() {
+            return events.size();
+        }
+
+        synchronized double maxTimestamp() {
+            return events.stream()
+                    .mapToDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0)
+                    .max()
+                    .orElse(0.0);
+        }
+
+        String etag(double sinceSeconds) {
+            long sinceKey = Math.max(0L, Math.round(sinceSeconds * 10.0));
+            return "\"v" + version.get() + "-" + size() + "-s" + sinceKey + "\"";
+        }
+
+        boolean isExpired(long nowMs, long ttlMs) {
+            return (nowMs - updatedAtMs) > ttlMs;
+        }
+    }
 
     public record SystemLogEntry(
             long id,
@@ -79,8 +186,11 @@ public class EventController {
             boolean triggerRetrain
     ) {}
 
-    // Multicast reactivo no bloqueante: clientes lentos nunca frenan al worker ni al resto de clientes
+    // Multicast reactivo no bloqueante: clientes lentos nunca frenan al worker ni al resto de clientes.
+    // Separamos eventos de combate (eventSink) de logs de sistema (logSink) para que espectadores no carguen logs.
     private final Sinks.Many<ServerSentEvent<Object>> eventSink =
+            Sinks.many().multicast().directBestEffort();
+    private final Sinks.Many<ServerSentEvent<Object>> logSink =
             Sinks.many().multicast().directBestEffort();
     private final ConcurrentLinkedDeque<StoredSseEvent> replayBuffer = new ConcurrentLinkedDeque<>();
     private final ConcurrentLinkedDeque<SystemLogEntry> systemLogs = new ConcurrentLinkedDeque<>();
@@ -90,6 +200,7 @@ public class EventController {
     private final AtomicLong feedbackIdSeq = new AtomicLong(0);
     private final AtomicLong totalEventsIngested = new AtomicLong(0);
     private final AtomicInteger activeSseClients = new AtomicInteger(0);
+    private final AtomicInteger activeLogClients = new AtomicInteger(0);
     private final long startedAtMs = System.currentTimeMillis();
 
     private final AtomicInteger testCounter = new AtomicInteger(0);
@@ -98,7 +209,7 @@ public class EventController {
     private final AtomicReference<WorkerStatus> currentWorkerStatus = new AtomicReference<>(
             new WorkerStatus("IDLE", "Sin análisis activo", "", 0L)
     );
-    private final Map<String, CopyOnWriteArrayList<EventoTecnica>> vodCache = new ConcurrentHashMap<>();
+    private final Map<String, VodCacheEntry> vodCache = new ConcurrentHashMap<>();
     private final Map<String, AnalysisWindow> analysisWindows = new ConcurrentHashMap<>();
 
     private final WebClient webClient;
@@ -106,35 +217,47 @@ public class EventController {
     private final String workerWebhookSecret;
     private final String brokerPublicUrl;
     private final String adminApiKey;
+    private final long vodCacheTtlMs;
 
     public EventController(
             ObjectProvider<WebClient.Builder> webClientBuilderProvider,
             @Value("${app.worker.webhook-url:}") String workerWebhookUrl,
             @Value("${app.worker.webhook-secret:}") String workerWebhookSecret,
             @Value("${app.broker.public-url:https://tkd-event-broker.onrender.com}") String brokerPublicUrl,
-            @Value("${app.admin.api-key:}") String adminApiKey
+            @Value("${app.admin.api-key:}") String adminApiKey,
+            @Value("${app.cache.vod-ttl-ms:1800000}") long vodCacheTtlMs
     ) {
         this.webClient = webClientBuilderProvider.getIfAvailable(WebClient::builder).build();
         this.workerWebhookUrl = workerWebhookUrl != null ? workerWebhookUrl.trim() : "";
         this.workerWebhookSecret = workerWebhookSecret != null ? workerWebhookSecret.trim() : "";
         this.brokerPublicUrl = brokerPublicUrl != null ? brokerPublicUrl.trim().replaceAll("/+$", "") : "";
         this.adminApiKey = adminApiKey != null ? adminApiKey.trim() : "";
+        this.vodCacheTtlMs = vodCacheTtlMs > 0 ? vodCacheTtlMs : VOD_CACHE_TTL_MS;
     }
 
     @GetMapping("/health")
     public Mono<ResponseEntity<Map<String, String>>> health() {
-        return Mono.just(ResponseEntity.ok(Map.of(
-                "status", "UP",
-                "engine", "webflux-netty",
-                "cloudWorkerConfigured", String.valueOf(!workerWebhookUrl.isEmpty()),
-                "activeSseClients", String.valueOf(activeSseClients.get())
-        )));
+        return Mono.just(ResponseEntity.ok()
+                .cacheControl(NO_STORE)
+                .body(Map.of(
+                        "status", "UP",
+                        "engine", "webflux-netty",
+                        "cloudWorkerConfigured", String.valueOf(!workerWebhookUrl.isEmpty()),
+                        "activeSseClients", String.valueOf(activeSseClients.get()),
+                        "activeLogClients", String.valueOf(activeLogClients.get())
+                )));
     }
 
     @GetMapping("/telemetry")
     public Mono<ResponseEntity<Map<String, Object>>> telemetry() {
+        evictExpiredAndExcessCache(System.currentTimeMillis());
+
         Map<String, Integer> cachedCounts = new LinkedHashMap<>();
-        vodCache.forEach((vid, list) -> cachedCounts.put(vid, list.size()));
+        Map<String, String> cachedProfiles = new LinkedHashMap<>();
+        vodCache.forEach((vid, entry) -> {
+            cachedCounts.put(vid, entry.size());
+            cachedProfiles.put(vid, entry.scoreboardProfile);
+        });
 
         Map<String, Object> snapshot = new LinkedHashMap<>();
         snapshot.put("status", "UP");
@@ -142,20 +265,29 @@ public class EventController {
         snapshot.put("uptimeSeconds", Math.max(0L, (System.currentTimeMillis() - startedAtMs) / 1000L));
         snapshot.put("cloudWorkerConfigured", !workerWebhookUrl.isEmpty());
         snapshot.put("activeSseClients", activeSseClients.get());
+        snapshot.put("activeLogClients", activeLogClients.get());
         snapshot.put("replayBufferSize", replayBuffer.size());
         snapshot.put("totalEventsIngested", totalEventsIngested.get());
         snapshot.put("cachedVideos", cachedCounts);
+        snapshot.put("cachedVideoProfiles", cachedProfiles);
+        snapshot.put("cacheTtlMinutes", Math.max(1L, vodCacheTtlMs / 60_000L));
         snapshot.put("feedbackCount", feedbackEntries.size());
         snapshot.put("currentSession", currentSession.get());
         snapshot.put("workerStatus", currentWorkerStatus.get());
-        return Mono.just(ResponseEntity.ok(snapshot));
+        return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(snapshot));
     }
 
     @GetMapping("/logs")
-    public Mono<ResponseEntity<List<SystemLogEntry>>> obtenerLogs() {
+    public Mono<ResponseEntity<List<SystemLogEntry>>> obtenerLogs(
+            @RequestParam(name = "limit", required = false, defaultValue = "120") int limit
+    ) {
+        int safeLimit = Math.min(MAX_SYSTEM_LOGS, Math.max(1, limit));
         List<SystemLogEntry> latestFirst = new ArrayList<>(systemLogs);
         latestFirst.sort(Comparator.comparingLong(SystemLogEntry::id).reversed());
-        return Mono.just(ResponseEntity.ok(latestFirst));
+        if (latestFirst.size() > safeLimit) {
+            latestFirst = latestFirst.subList(0, safeLimit);
+        }
+        return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(latestFirst));
     }
 
     @PostMapping("/feedback")
@@ -192,28 +324,17 @@ public class EventController {
 
         // Actualizar también el evento en caché VOD para que futuras recargas muestren la corrección
         if (!vid.isEmpty() && !corr.isEmpty() && saved.timestampVideo() != null && saved.timestampVideo() > 0) {
-            CopyOnWriteArrayList<EventoTecnica> list = vodCache.get(vid);
-            if (list != null) {
-                for (int i = 0; i < list.size(); i++) {
-                    EventoTecnica ev = list.get(i);
-                    if (ev.timestampVideo() != null
-                            && Math.abs(ev.timestampVideo() - saved.timestampVideo()) <= 1.2
-                            && (ev.competidor() == null || ev.competidor().equalsIgnoreCase(comp))) {
-                        int newPts = saved.puntos() != null ? saved.puntos() : (ev.puntos() != null ? ev.puntos() : 0);
-                        Integer newC = saved.marcadorChungReal() != null ? saved.marcadorChungReal() : ev.marcadorChung();
-                        Integer newH = saved.marcadorHongReal() != null ? saved.marcadorHongReal() : ev.marcadorHong();
-                        list.set(i, new EventoTecnica(
-                                ev.timestampVideo(),
-                                ev.competidor(),
-                                corr,
-                                newPts,
-                                "Corregido manualmente por el usuario (" + corr + ") · usado para entrenar la IA.",
-                                newC,
-                                newH
-                        ));
-                        break;
-                    }
-                }
+            VodCacheEntry entry = vodCache.get(vid);
+            if (entry != null) {
+                entry.updateFeedbackMatch(
+                        saved.timestampVideo(),
+                        comp,
+                        corr,
+                        saved.puntos(),
+                        saved.marcadorChungReal(),
+                        saved.marcadorHongReal(),
+                        System.currentTimeMillis()
+                );
             }
         }
 
@@ -222,7 +343,7 @@ public class EventController {
                 : "Feedback humano #" + id + ": " + comp + " " + (orig.isEmpty() ? "" : orig + " → ")
                 + (corr.isEmpty() ? label : corr) + " (t=" + saved.timestampVideo() + "s)";
         recordSystemLog("AI", "OK", msg, "label=" + label + " videoId=" + vid);
-        return Mono.just(ResponseEntity.ok(saved));
+        return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(saved));
     }
 
     @GetMapping("/feedback")
@@ -240,7 +361,7 @@ public class EventController {
         } else {
             out.sort(Comparator.comparingLong(FeedbackEntry::id));
         }
-        return Mono.just(ResponseEntity.ok(out));
+        return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(out));
     }
 
     @PostMapping("/sesion")
@@ -249,16 +370,41 @@ public class EventController {
             return Mono.just(ResponseEntity.badRequest().build());
         }
 
+        long nowMs = System.currentTimeMillis();
+        evictExpiredAndExcessCache(nowMs);
+
         double startSec = request.startSeconds() != null && request.startSeconds() >= 0
                 ? request.startSeconds()
                 : 0.0;
         String videoId = request.videoId() != null ? request.videoId().trim() : "";
-        long nowMs = System.currentTimeMillis();
+        String profile = normalizeProfile(request.scoreboardProfile());
+        boolean forceReanalyze = Boolean.TRUE.equals(request.forceReanalyze());
 
-        List<EventoTecnica> cached = videoId.isEmpty()
-                ? List.of()
-                : vodCache.getOrDefault(videoId, new CopyOnWriteArrayList<>());
+        VodCacheEntry existingCache = videoId.isEmpty() ? null : vodCache.get(videoId);
         AnalysisWindow existingWindow = videoId.isEmpty() ? null : analysisWindows.get(videoId);
+
+        boolean profileChanged = false;
+        if (!videoId.isEmpty()) {
+            if (existingCache != null && !existingCache.scoreboardProfile.equals(profile)) {
+                profileChanged = true;
+            } else if (existingWindow != null && !existingWindow.scoreboardProfile().equals(profile)) {
+                profileChanged = true;
+            }
+        }
+
+        if (!videoId.isEmpty() && (forceReanalyze || profileChanged)) {
+            vodCache.remove(videoId);
+            analysisWindows.remove(videoId);
+            existingCache = null;
+            existingWindow = null;
+            String reason = forceReanalyze
+                    ? "Reanálisis forzado por el usuario"
+                    : "Cambio de perfil de marcador a " + profile;
+            log.info("[TKD CACHE] Invalidación automática para videoId={} ({})", videoId, reason);
+            recordSystemLog("CACHE", "WARN", "Caché invalidada para " + videoId + " (" + reason + ")", "profile=" + profile);
+        }
+
+        int cachedCount = existingCache != null ? existingCache.size() : 0;
         WorkerStatus activeStatus = currentWorkerStatus.get();
 
         boolean windowCoversStart = existingWindow != null
@@ -269,11 +415,9 @@ public class EventController {
                 && existingWindow.startSeconds() <= (startSec + 3.0)
                 && startSec <= (existingWindow.startSeconds() + 25.0);
 
-        boolean hasEventsPastStart = !cached.isEmpty()
-                && cached.stream()
-                        .mapToDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0)
-                        .max()
-                        .orElse(0.0) >= (startSec + 5.0)
+        boolean hasEventsPastStart = existingCache != null
+                && cachedCount > 0
+                && existingCache.maxTimestamp() >= (startSec + 5.0)
                 && (existingWindow == null || existingWindow.startSeconds() <= (startSec + 3.0));
 
         boolean coveredByCache = hasEventsPastStart
@@ -291,27 +435,25 @@ public class EventController {
                 ? existingWindow.revision()
                 : sessionRevision.incrementAndGet();
 
-        String profile = (request.scoreboardProfile() != null && !request.scoreboardProfile().isBlank())
-                ? request.scoreboardProfile().trim().toUpperCase()
-                : "AUTO";
-
         SesionVideo saved = new SesionVideo(
                 request.url().trim(),
                 videoId,
                 startSec,
                 rev,
-                profile
+                profile,
+                forceReanalyze ? Boolean.TRUE : null
         );
         currentSession.set(saved);
-        log.info("[TKD SESSION] rev={} | videoId={} | t={}s | cached={} | active={} | url={}",
-                saved.revision(), saved.videoId(), saved.startSeconds(), coveredByCache, alreadyAnalyzingRange, saved.url());
+        log.info("[TKD SESSION] rev={} | videoId={} | profile={} | t={}s | cached={} | active={} | force={} | url={}",
+                saved.revision(), saved.videoId(), saved.scoreboardProfile(), saved.startSeconds(),
+                coveredByCache, alreadyAnalyzingRange, forceReanalyze, saved.url());
         recordSystemLog(
                 "BROKER",
                 "INFO",
-                "Sesión sincronizada rev=" + saved.revision() + " · " + saved.videoId() + " (t=" + Math.round(saved.startSeconds()) + "s)",
-                "cached=" + coveredByCache + ", active=" + alreadyAnalyzingRange
+                "Sesión sincronizada rev=" + saved.revision() + " · " + saved.videoId() + " (" + profile + ", t=" + Math.round(saved.startSeconds()) + "s)",
+                "cached=" + coveredByCache + ", active=" + alreadyAnalyzingRange + ", force=" + forceReanalyze
         );
-        broadcastEvent("sesion", saved, false);
+        broadcastEvent("sesion", saved, false, videoId);
 
         boolean isYouTubeUrl = saved.url().toLowerCase().contains("youtube.com")
                 || saved.url().toLowerCase().contains("youtu.be");
@@ -319,7 +461,7 @@ public class EventController {
         if (coveredByCache) {
             updateWorkerStatus(new WorkerStatus(
                     "CACHED",
-                    "Caché VOD lista (" + cached.size() + " técnicas)",
+                    "Caché VOD lista (" + cachedCount + " técnicas · " + profile + ")",
                     videoId,
                     rev
             ));
@@ -328,13 +470,13 @@ public class EventController {
         } else if (isYouTubeUrl) {
             updateWorkerStatus(new WorkerStatus(
                     "LOCAL",
-                    "YouTube listo · Abre iniciar_youtube_worker.bat en tu PC para analizar sin bloqueos",
+                    "YouTube listo · Abre iniciar_youtube_worker.bat/.command para analizar sin bloqueos",
                     videoId,
                     rev
             ));
         } else if (!workerWebhookUrl.isEmpty()) {
             if (!videoId.isEmpty()) {
-                analysisWindows.put(videoId, new AnalysisWindow(startSec, rev, nowMs, false));
+                analysisWindows.put(videoId, new AnalysisWindow(startSec, rev, nowMs, false, profile));
             }
             updateWorkerStatus(new WorkerStatus(
                     "STARTING_GPU",
@@ -352,31 +494,76 @@ public class EventController {
             ));
         }
 
-        return Mono.just(ResponseEntity.ok(saved));
+        return Mono.just(ResponseEntity.ok()
+                .cacheControl(NO_STORE)
+                .eTag("\"rev-" + saved.revision() + "\"")
+                .body(saved));
     }
 
     @GetMapping("/sesion")
-    public Mono<ResponseEntity<SesionVideo>> obtenerSesion() {
+    public Mono<ResponseEntity<SesionVideo>> obtenerSesion(
+            @RequestHeader(value = "If-None-Match", required = false) String ifNoneMatch
+    ) {
         SesionVideo session = currentSession.get();
         if (session == null) {
-            return Mono.just(ResponseEntity.noContent().build());
+            return Mono.just(ResponseEntity.noContent().cacheControl(NO_STORE).<SesionVideo>build());
         }
-        return Mono.just(ResponseEntity.ok(session));
+        String etag = "\"rev-" + session.revision() + "\"";
+        if (etagMatches(etag, ifNoneMatch)) {
+            return Mono.just(ResponseEntity.status(HttpStatus.NOT_MODIFIED)
+                    .cacheControl(NO_STORE)
+                    .eTag(etag)
+                    .<SesionVideo>build());
+        }
+        return Mono.just(ResponseEntity.ok()
+                .cacheControl(NO_STORE)
+                .eTag(etag)
+                .body(session));
     }
 
     @GetMapping("/cache/{videoId}")
-    public Mono<ResponseEntity<List<EventoTecnica>>> obtenerCacheVideo(@PathVariable("videoId") String videoId) {
+    public Mono<ResponseEntity<List<EventoTecnica>>> obtenerCacheVideo(
+            @PathVariable("videoId") String videoId,
+            @RequestParam(name = "since", required = false, defaultValue = "0.0") double sinceSeconds,
+            @RequestHeader(value = "If-None-Match", required = false) String ifNoneMatch
+    ) {
         if (videoId == null || videoId.isBlank()) {
-            return Mono.just(ResponseEntity.ok(List.of()));
+            return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(List.of()));
         }
-        List<EventoTecnica> events = vodCache.get(videoId.trim());
-        if (events == null || events.isEmpty()) {
-            return Mono.just(ResponseEntity.ok(List.of()));
+        long nowMs = System.currentTimeMillis();
+        String key = videoId.trim();
+        VodCacheEntry entry = vodCache.get(key);
+        if (entry != null && entry.isExpired(nowMs, vodCacheTtlMs)) {
+            vodCache.remove(key, entry);
+            analysisWindows.remove(key);
+            entry = null;
         }
-        List<EventoTecnica> sorted = events.stream()
-                .sorted(Comparator.comparingDouble(e -> e.timestampVideo() != null ? e.timestampVideo() : 0.0))
-                .toList();
-        return Mono.just(ResponseEntity.ok(sorted));
+        if (entry == null || entry.size() == 0) {
+            String emptyTag = "\"v0-0\"";
+            if (etagMatches(emptyTag, ifNoneMatch)) {
+                return Mono.just(ResponseEntity.status(HttpStatus.NOT_MODIFIED)
+                        .cacheControl(NO_STORE)
+                        .eTag(emptyTag)
+                        .<List<EventoTecnica>>build());
+            }
+            return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).eTag(emptyTag).body(List.of()));
+        }
+
+        double safeSince = Math.max(0.0, sinceSeconds);
+        String etag = entry.etag(safeSince);
+        if (etagMatches(etag, ifNoneMatch)) {
+            entry.lastAccessMs = nowMs;
+            return Mono.just(ResponseEntity.status(HttpStatus.NOT_MODIFIED)
+                    .cacheControl(NO_STORE)
+                    .eTag(etag)
+                    .<List<EventoTecnica>>build());
+        }
+
+        List<EventoTecnica> sorted = entry.snapshotSorted(safeSince, nowMs);
+        return Mono.just(ResponseEntity.ok()
+                .cacheControl(NO_STORE)
+                .eTag(etag)
+                .body(sorted));
     }
 
     @DeleteMapping("/cache/{videoId}")
@@ -395,7 +582,9 @@ public class EventController {
         analysisWindows.remove(key);
         log.info("[TKD CACHE] Caché eliminada para videoId={}", key);
         recordSystemLog("CACHE", "WARN", "Caché eliminada para " + key, "Se reanalizará desde cero en el próximo play");
-        return Mono.just(ResponseEntity.ok(Map.of("cleared", true, "videoId", key)));
+        return Mono.just(ResponseEntity.ok()
+                .cacheControl(NO_STORE)
+                .body(Map.of("cleared", true, "videoId", key)));
     }
 
     @PostMapping("/worker/status")
@@ -412,13 +601,19 @@ public class EventController {
         if (!saved.videoId().isEmpty()) {
             if ("DONE".equals(saved.status())) {
                 analysisWindows.computeIfPresent(saved.videoId(), (k, prev) ->
-                        new AnalysisWindow(prev.startSeconds(), prev.revision(), System.currentTimeMillis(), true));
+                        new AnalysisWindow(
+                                prev.startSeconds(),
+                                prev.revision(),
+                                System.currentTimeMillis(),
+                                true,
+                                prev.scoreboardProfile()
+                        ));
             } else if ("ERROR".equals(saved.status())) {
                 analysisWindows.remove(saved.videoId());
             }
         }
         updateWorkerStatus(saved);
-        return Mono.just(ResponseEntity.ok(saved));
+        return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(saved));
     }
 
     public record WorkerLogLine(
@@ -434,13 +629,13 @@ public class EventController {
 
     @GetMapping("/worker/status")
     public Mono<ResponseEntity<WorkerStatus>> obtenerEstadoWorker() {
-        return Mono.just(ResponseEntity.ok(currentWorkerStatus.get()));
+        return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(currentWorkerStatus.get()));
     }
 
     @PostMapping("/worker/log")
     public Mono<ResponseEntity<Map<String, Object>>> recibirLogsWorker(@RequestBody WorkerLogBatch batch) {
         if (batch == null || batch.lines() == null || batch.lines().isEmpty()) {
-            return Mono.just(ResponseEntity.ok(Map.of("accepted", 0)));
+            return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(Map.of("accepted", 0)));
         }
         String layer = (batch.source() != null && !batch.source().isBlank())
                 ? batch.source().trim().toUpperCase()
@@ -464,20 +659,29 @@ public class EventController {
             recordSystemLog(layer, lvl, msg, det);
             accepted++;
         }
-        return Mono.just(ResponseEntity.ok(Map.of("accepted", accepted)));
+        return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(Map.of("accepted", accepted)));
     }
 
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<ServerSentEvent<Object>> stream(
-            @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId
+            @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
+            @RequestParam(name = "includeLogs", required = false, defaultValue = "false") boolean includeLogs,
+            @RequestParam(name = "videoId", required = false) String filterVideoId
     ) {
         return Flux.defer(() -> {
             int clients = activeSseClients.incrementAndGet();
-            log.info("Nuevo cliente SSE WebFlux conectado. Clientes activos: {}", clients);
+            if (includeLogs) {
+                activeLogClients.incrementAndGet();
+            }
+            log.info("Nuevo cliente SSE WebFlux conectado (includeLogs={}). Clientes activos: {}", includeLogs, clients);
 
             ServerSentEvent<Object> connectedEvent = ServerSentEvent.<Object>builder()
                     .event("connected")
-                    .data(Map.of("status", "connected", "clientesActivos", clients))
+                    .data(Map.of(
+                            "status", "connected",
+                            "clientesActivos", clients,
+                            "includeLogs", includeLogs
+                    ))
                     .build();
 
             ServerSentEvent<Object> initialStatus = ServerSentEvent.<Object>builder()
@@ -485,16 +689,22 @@ public class EventController {
                     .data(currentWorkerStatus.get())
                     .build();
 
-            Flux<ServerSentEvent<Object>> missedEvents = replaySince(lastEventId);
+            Flux<ServerSentEvent<Object>> missedEvents = replaySince(lastEventId, filterVideoId);
 
             Flux<ServerSentEvent<Object>> heartbeat = Flux.interval(Duration.ofSeconds(20))
                     .map(tick -> ServerSentEvent.<Object>builder().comment("keep-alive").build());
 
-            Flux<ServerSentEvent<Object>> liveStream = Flux.merge(eventSink.asFlux(), heartbeat);
+            Flux<ServerSentEvent<Object>> eventsFlux = eventSink.asFlux().onBackpressureDrop();
+            Flux<ServerSentEvent<Object>> liveStream = includeLogs
+                    ? Flux.merge(eventsFlux, logSink.asFlux().onBackpressureDrop(), heartbeat)
+                    : Flux.merge(eventsFlux, heartbeat);
 
             return Flux.concat(Flux.just(connectedEvent, initialStatus), missedEvents, liveStream)
                     .doFinally(signal -> {
                         int remaining = Math.max(0, activeSseClients.decrementAndGet());
+                        if (includeLogs) {
+                            activeLogClients.updateAndGet(v -> Math.max(0, v - 1));
+                        }
                         log.info("Cliente SSE WebFlux desconectado ({}). Clientes activos: {}", signal, remaining);
                     });
         });
@@ -512,11 +722,17 @@ public class EventController {
                 evento.puntos(),
                 evento.explicacion());
 
+        SesionVideo session = currentSession.get();
         String targetVideoId = (videoId != null && !videoId.isBlank())
                 ? videoId.trim()
-                : (currentSession.get() != null ? currentSession.get().videoId() : "");
-        if (targetVideoId != null && !targetVideoId.isBlank()) {
-            cacheEvent(targetVideoId, evento);
+                : (session != null && session.videoId() != null ? session.videoId() : "");
+        String activeProfile = (session != null && session.scoreboardProfile() != null
+                && targetVideoId.equals(session.videoId()))
+                ? normalizeProfile(session.scoreboardProfile())
+                : "AUTO";
+
+        if (!targetVideoId.isBlank()) {
+            cacheEvent(targetVideoId, evento, activeProfile);
         }
 
         totalEventsIngested.incrementAndGet();
@@ -526,8 +742,8 @@ public class EventController {
                 evento.competidor() + " +" + evento.puntos() + " · " + evento.tecnica() + " (t=" + evento.timestampVideo() + "s)",
                 evento.explicacion()
         );
-        broadcastEvent("tecnica", evento, true);
-        return Mono.just(ResponseEntity.ok(evento));
+        broadcastEvent("tecnica", evento, true, targetVideoId);
+        return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(evento));
     }
 
     @PostMapping("/test")
@@ -576,11 +792,42 @@ public class EventController {
                 "Evento simulado: " + simulado.competidor() + " +" + simulado.puntos() + " · " + simulado.tecnica(),
                 "t=" + simulado.timestampVideo() + "s"
         );
-        broadcastEvent("tecnica", simulado, true);
-        return Mono.just(ResponseEntity.ok(simulado));
+        broadcastEvent("tecnica", simulado, true, "");
+        return Mono.just(ResponseEntity.ok().cacheControl(NO_STORE).body(simulado));
     }
 
-    private Flux<ServerSentEvent<Object>> replaySince(String lastEventId) {
+    private static String normalizeProfile(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "AUTO";
+        }
+        return raw.trim().toUpperCase();
+    }
+
+    private static boolean etagMatches(String etag, String ifNoneMatch) {
+        if (ifNoneMatch == null || ifNoneMatch.isBlank()) {
+            return false;
+        }
+        String normalizedTarget = stripWeakAndQuotes(etag);
+        for (String candidate : ifNoneMatch.split(",")) {
+            if (normalizedTarget.equals(stripWeakAndQuotes(candidate))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String stripWeakAndQuotes(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.startsWith("W/") || s.startsWith("w/")) {
+            s = s.substring(2).trim();
+        }
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            s = s.substring(1, s.length() - 1);
+        }
+        return s;
+    }
+
+    private Flux<ServerSentEvent<Object>> replaySince(String lastEventId, String filterVideoId) {
         if (lastEventId == null || lastEventId.isBlank()) {
             return Flux.empty();
         }
@@ -590,34 +837,55 @@ public class EventController {
         } catch (NumberFormatException ex) {
             return Flux.empty();
         }
+        String cleanVid = filterVideoId != null ? filterVideoId.trim() : "";
         List<ServerSentEvent<Object>> missed = replayBuffer.stream()
                 .filter(entry -> entry.id() > lastId)
+                .filter(entry -> cleanVid.isEmpty() || entry.videoId().isEmpty() || cleanVid.equals(entry.videoId()))
                 .map(StoredSseEvent::sse)
                 .toList();
         return Flux.fromIterable(missed);
     }
 
-    private void cacheEvent(String videoId, EventoTecnica evento) {
-        if (vodCache.size() >= MAX_CACHED_VIDEOS && !vodCache.containsKey(videoId)) {
-            String firstKey = vodCache.keySet().stream().findFirst().orElse(null);
-            if (firstKey != null) {
-                vodCache.remove(firstKey);
+    private void cacheEvent(String videoId, EventoTecnica evento, String profile) {
+        long nowMs = System.currentTimeMillis();
+        evictExpiredAndExcessCache(nowMs);
+
+        VodCacheEntry entry = vodCache.compute(videoId, (k, existing) -> {
+            if (existing == null || existing.isExpired(nowMs, vodCacheTtlMs)) {
+                return new VodCacheEntry(profile, nowMs);
             }
+            return existing;
+        });
+        if (entry != null) {
+            entry.addIfAbsent(evento, MAX_CACHED_EVENTS_PER_VIDEO, nowMs);
         }
-        CopyOnWriteArrayList<EventoTecnica> list = vodCache.computeIfAbsent(
-                videoId, k -> new CopyOnWriteArrayList<>()
-        );
-        boolean duplicate = list.stream().anyMatch(existing ->
-                existing.competidor() != null
-                        && existing.competidor().equals(evento.competidor())
-                        && existing.tecnica() != null
-                        && existing.tecnica().equals(evento.tecnica())
-                        && existing.timestampVideo() != null
-                        && evento.timestampVideo() != null
-                        && Math.abs(existing.timestampVideo() - evento.timestampVideo()) < 0.75
-        );
-        if (!duplicate && list.size() < MAX_CACHED_EVENTS_PER_VIDEO) {
-            list.add(evento);
+    }
+
+    private void evictExpiredAndExcessCache(long nowMs) {
+        vodCache.entrySet().removeIf(e -> {
+            boolean expired = e.getValue().isExpired(nowMs, vodCacheTtlMs);
+            if (expired) {
+                analysisWindows.remove(e.getKey());
+            }
+            return expired;
+        });
+        analysisWindows.entrySet().removeIf(e -> (nowMs - e.getValue().updatedAtMs()) > vodCacheTtlMs);
+
+        while (vodCache.size() > MAX_CACHED_VIDEOS) {
+            String lruKey = null;
+            long oldestAccess = Long.MAX_VALUE;
+            for (Map.Entry<String, VodCacheEntry> e : vodCache.entrySet()) {
+                long access = e.getValue().lastAccessMs;
+                if (access < oldestAccess) {
+                    oldestAccess = access;
+                    lruKey = e.getKey();
+                }
+            }
+            if (lruKey == null) {
+                break;
+            }
+            vodCache.remove(lruKey);
+            analysisWindows.remove(lruKey);
         }
     }
 
@@ -634,7 +902,7 @@ public class EventController {
                 "[" + status.status() + "] " + status.message(),
                 "videoId=" + status.videoId() + " · rev=" + status.revision()
         );
-        broadcastEvent("worker_status", status, false);
+        broadcastEvent("worker_status", status, false, status.videoId());
     }
 
     private void triggerCloudWorkerReactive(SesionVideo session) {
@@ -696,7 +964,7 @@ public class EventController {
                 );
     }
 
-    private void broadcastEvent(String eventName, Object payload, boolean recordReplay) {
+    private void broadcastEvent(String eventName, Object payload, boolean recordReplay, String videoId) {
         long seqId = eventIdSeq.incrementAndGet();
         ServerSentEvent<Object> sse = ServerSentEvent.<Object>builder()
                 .id(String.valueOf(seqId))
@@ -705,7 +973,7 @@ public class EventController {
                 .build();
 
         if (recordReplay) {
-            replayBuffer.addLast(new StoredSseEvent(seqId, sse));
+            replayBuffer.addLast(new StoredSseEvent(seqId, videoId != null ? videoId : "", sse));
             while (replayBuffer.size() > MAX_REPLAY_EVENTS) {
                 replayBuffer.pollFirst();
             }
@@ -728,6 +996,14 @@ public class EventController {
         while (systemLogs.size() > MAX_SYSTEM_LOGS) {
             systemLogs.pollFirst();
         }
-        broadcastEvent("sys_log", entry, false);
+        // Solo emitir a clientes del Dashboard suscritos a logSink (evita carga innecesaria en espectadores)
+        if (activeLogClients.get() > 0) {
+            ServerSentEvent<Object> sse = ServerSentEvent.<Object>builder()
+                    .id("log-" + id)
+                    .event("sys_log")
+                    .data(entry)
+                    .build();
+            logSink.tryEmitNext(sse);
+        }
     }
 }

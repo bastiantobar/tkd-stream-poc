@@ -18,7 +18,6 @@ import {
   distinctUntilChanged,
   filter,
   forkJoin,
-  interval,
   merge,
   of,
   switchMap,
@@ -54,6 +53,7 @@ interface SessionSyncRequest {
   startSeconds: number;
   workerUrl: string;
   force?: boolean;
+  forceReanalyze?: boolean;
 }
 
 @Component({
@@ -360,8 +360,11 @@ export class AppComponent implements OnInit, OnDestroy {
   private hideTimerId: ReturnType<typeof setTimeout> | null = null;
   private chromeTimerId: ReturnType<typeof setTimeout> | null = null;
   private pulseTimerId: ReturnType<typeof setTimeout> | null = null;
+  private feedbackToastTimerId: ReturnType<typeof setTimeout> | null = null;
+  private syncLoopTimerId: ReturnType<typeof setInterval> | null = null;
   private pendingMp4StartSeconds = 0;
   private lastObservedTime = 0;
+  private lastUiRenderedTime = -1;
   private ignoreSeekUntil = 0;
   private historySeq = 1;
 
@@ -377,7 +380,13 @@ export class AppComponent implements OnInit, OnDestroy {
           this.syncOffsetSec.set(val);
         }
       } else if (ev.key === 'tkd_scoreboard_profile' && ev.newValue) {
-        this.scoreboardProfile.set(ev.newValue as ScoreboardProfile);
+        const nextProfile = ev.newValue as ScoreboardProfile;
+        if (nextProfile !== this.scoreboardProfile()) {
+          this.scoreboardProfile.set(nextProfile);
+          if (!this.isDashboardPage() && this.currentVideoId()) {
+            this.reanalyzeCurrentVideo();
+          }
+        }
       } else if (ev.key === 'tkd_live_mode' && ev.newValue !== null) {
         const nextLive = ev.newValue === 'true';
         if (nextLive !== this.liveTestMode()) {
@@ -469,16 +478,24 @@ export class AppComponent implements OnInit, OnDestroy {
         switchMap((req) =>
           forkJoin({
             session: this.eventStream
-              .syncSession(req.workerUrl, req.videoId, req.startSeconds, this.scoreboardProfile())
+              .syncSession(
+                req.workerUrl,
+                req.videoId,
+                req.startSeconds,
+                this.scoreboardProfile(),
+                !!req.forceReanalyze
+              )
               .pipe(
                 catchError((err) => {
                   console.warn('[HUD] No se pudo sincronizar sesión con event-broker:', err);
                   return of(null);
                 })
               ),
-            cached: this.eventStream
-              .getCachedEvents(req.videoId)
-              .pipe(catchError(() => of([] as EventoTecnica[]))),
+            cached: req.forceReanalyze
+              ? of([] as EventoTecnica[])
+              : this.eventStream
+                  .getCachedEvents(req.videoId, req.startSeconds)
+                  .pipe(catchError(() => of([] as EventoTecnica[]))),
           }).pipe(
             switchMap(({ cached }) => of({ videoId: req.videoId, startSeconds: req.startSeconds, cached }))
           )
@@ -496,7 +513,7 @@ export class AppComponent implements OnInit, OnDestroy {
         switchMap(() => {
           const videoId = this.currentVideoId()!;
           const nowSec = this.safeGetPlayerTime();
-          return this.eventStream.getCachedEvents(videoId).pipe(
+          return this.eventStream.getCachedEvents(videoId, nowSec).pipe(
             catchError(() => of([] as EventoTecnica[])),
             switchMap((cached) => of({ videoId, startSeconds: nowSec, cached }))
           );
@@ -507,15 +524,19 @@ export class AppComponent implements OnInit, OnDestroy {
         this.mergeCachedEventsIntoQueue(videoId, startSeconds, cached);
       });
 
-    // Bucle reactivo de sincronización VOD cada 100 ms (solo en pestaña Combate HUD)
+    // Bucle ligero de sincronización VOD fuera de NgZone (solo entra a Angular si cambia el reloj o hay eventos vencidos)
     if (!this.isDashboardPage()) {
-      interval(100)
-        .pipe(takeUntil(this.destroy$))
-        .subscribe(() => this.tickSyncLoop());
+      this.ngZone.runOutsideAngular(() => {
+        this.syncLoopTimerId = setInterval(() => this.tickSyncLoop(), 150);
+      });
     }
 
-    this.eventStream.connect();
-    this.refreshCloudVideos();
+    // Espectadores se conectan al stream sin logs; solo #dashboard solicita sys_log y lista de videos Modal
+    const isDash = this.isDashboardPage();
+    this.eventStream.connect({ includeLogs: isDash });
+    if (isDash) {
+      this.refreshCloudVideos();
+    }
   }
 
   ngOnDestroy(): void {
@@ -528,6 +549,8 @@ export class AppComponent implements OnInit, OnDestroy {
     }
     if (this.chromeTimerId !== null) clearTimeout(this.chromeTimerId);
     if (this.pulseTimerId !== null) clearTimeout(this.pulseTimerId);
+    if (this.feedbackToastTimerId !== null) clearTimeout(this.feedbackToastTimerId);
+    if (this.syncLoopTimerId !== null) clearInterval(this.syncLoopTimerId);
     this.uploadAbortController?.abort();
     this.destroy$.next();
     this.destroy$.complete();
@@ -658,6 +681,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   onProfileChange(profile: ScoreboardProfile): void {
+    const changed = profile !== this.scoreboardProfile();
     this.scoreboardProfile.set(profile);
     try {
       if (typeof localStorage !== 'undefined') {
@@ -665,6 +689,9 @@ export class AppComponent implements OnInit, OnDestroy {
       }
     } catch {
       // ignore
+    }
+    if (changed && !this.isDashboardPage() && this.currentVideoId()) {
+      this.reanalyzeCurrentVideo();
     }
   }
 
@@ -1055,7 +1082,11 @@ export class AppComponent implements OnInit, OnDestroy {
     );
     this.editingItemId.set(null);
     this.feedbackToast.set(`✓ IA aprendiendo: ${item.competidor} → ${opt.tecnica}`);
-    setTimeout(() => this.feedbackToast.set(null), 3500);
+    if (this.feedbackToastTimerId !== null) clearTimeout(this.feedbackToastTimerId);
+    this.feedbackToastTimerId = setTimeout(() => {
+      this.feedbackToast.set(null);
+      this.feedbackToastTimerId = null;
+    }, 3500);
 
     this.eventStream
       .submitFeedback({
@@ -1084,17 +1115,10 @@ export class AppComponent implements OnInit, OnDestroy {
     this.pendingQueue.set([]);
     this.clearHudTimers();
     this.activeHudEvent.set(null);
+    this.secondaryHudEvent.set(null);
     this.hudFadingOut.set(false);
-
-    this.eventStream
-      .clearCachedEvents(videoId)
-      .pipe(
-        catchError(() => of({ cleared: false, videoId })),
-        takeUntil(this.destroy$)
-      )
-      .subscribe(() => {
-        this.emitSessionSync(videoId, startSec, this.activeWorkerUrl() || undefined, true);
-      });
+    // Invalida caché VOD atómicamente en /api/eventos/sesion con forceReanalyze=true
+    this.emitSessionSync(videoId, startSec, this.activeWorkerUrl() || undefined, true, true);
   }
 
   formatSeconds(seconds: number | null | undefined): string {
@@ -1210,13 +1234,16 @@ export class AppComponent implements OnInit, OnDestroy {
       return;
     }
 
-    const updated = [...existing, evento].sort(
-      (a, b) => a.timestampVideo - b.timestampVideo
-    );
+    const updated = [...existing, evento]
+      .sort((a, b) => a.timestampVideo - b.timestampVideo)
+      .slice(0, 300);
     this.pendingQueue.set(updated);
   }
 
   private tickSyncLoop(): void {
+    if (typeof document !== 'undefined' && document.hidden) {
+      return;
+    }
     if (!this.playerReady()) {
       return;
     }
@@ -1228,47 +1255,65 @@ export class AppComponent implements OnInit, OnDestroy {
     }
 
     const t = this.safeGetPlayerTime();
-    this.currentTime.set(t);
+    const timeChanged = Math.abs(t - this.lastUiRenderedTime) >= 0.08;
 
-    // Detectar salto manual (> 2.5s) y delegar debounce + cancelación al pipeline RxJS
     const videoId = this.currentVideoId();
-    if (
+    const isSeek = Boolean(
       videoId &&
       Date.now() > this.ignoreSeekUntil &&
       Math.abs(t - this.lastObservedTime) > 2.5
-    ) {
-      this.pendingQueue.set([]);
-      const workerUrl =
-        this.playerMode() === 'youtube'
-          ? `https://www.youtube.com/watch?v=${videoId}&t=${Math.floor(Math.max(0, t))}s`
-          : this.activeWorkerUrl() || undefined;
-      this.emitSessionSync(videoId, t, workerUrl, false);
-    }
+    );
     this.lastObservedTime = t;
 
     const queue = this.pendingQueue();
-    if (queue.length === 0) {
+    const offset = this.syncOffsetSec();
+    let hasDue = false;
+    for (let i = 0; i < queue.length; i++) {
+      if (t >= queue[i].timestampVideo + offset) {
+        hasDue = true;
+        break;
+      }
+    }
+
+    // Si el video está pausado y no hay seek ni eventos vencidos, evitar ciclos de detección de cambios
+    if (!timeChanged && !isSeek && !hasDue) {
       return;
     }
 
-    const due: EventoTecnica[] = [];
-    const remaining: EventoTecnica[] = [];
-
-    const offset = this.syncOffsetSec();
-    for (const ev of queue) {
-      if (t >= ev.timestampVideo + offset) {
-        due.push(ev);
-      } else {
-        remaining.push(ev);
+    this.ngZone.run(() => {
+      if (timeChanged) {
+        this.lastUiRenderedTime = t;
+        this.currentTime.set(t);
       }
-    }
 
-    if (due.length > 0) {
-      this.pendingQueue.set(remaining);
-      for (const ev of due) {
-        this.displayEvent(ev, 'SYNC VOD');
+      if (isSeek && videoId) {
+        this.pendingQueue.set([]);
+        const workerUrl =
+          this.playerMode() === 'youtube'
+            ? `https://www.youtube.com/watch?v=${videoId}&t=${Math.floor(Math.max(0, t))}s`
+            : this.activeWorkerUrl() || undefined;
+        this.emitSessionSync(videoId, t, workerUrl, false);
+        return;
       }
-    }
+
+      if (hasDue) {
+        const due: EventoTecnica[] = [];
+        const remaining: EventoTecnica[] = [];
+        for (const ev of this.pendingQueue()) {
+          if (t >= ev.timestampVideo + offset) {
+            due.push(ev);
+          } else {
+            remaining.push(ev);
+          }
+        }
+        if (due.length > 0) {
+          this.pendingQueue.set(remaining);
+          for (const ev of due) {
+            this.displayEvent(ev, 'SYNC VOD');
+          }
+        }
+      }
+    });
   }
 
   private appendHistoryOnly(evento: EventoTecnica, origen: 'LIVE/TEST' | 'SYNC VOD'): void {
@@ -1342,7 +1387,8 @@ export class AppComponent implements OnInit, OnDestroy {
     videoId: string,
     startSeconds: number,
     explicitWorkerUrl: string | undefined,
-    immediate: boolean
+    immediate: boolean,
+    forceReanalyze = false
   ): void {
     const cleanStart = Math.max(0, Math.round(startSeconds * 100) / 100);
     const wholeSec = Math.floor(cleanStart);
@@ -1357,9 +1403,10 @@ export class AppComponent implements OnInit, OnDestroy {
       videoId,
       startSeconds: cleanStart,
       workerUrl,
-      force: immediate,
+      force: immediate || forceReanalyze,
+      forceReanalyze,
     };
-    if (immediate) {
+    if (immediate || forceReanalyze) {
       this.immediateSync$.next(req);
     } else {
       this.seekSync$.next(req);

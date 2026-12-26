@@ -8,9 +8,14 @@ public record SesionVideo(
         String videoId,
         Double startSeconds,
         Long revision,
-        String scoreboardProfile
+        String scoreboardProfile,
+        Boolean forceReanalyze
 ) {
     public SesionVideo(String url, String videoId, Double startSeconds, Long revision) {
-        this(url, videoId, startSeconds, revision, "AUTO");
+        this(url, videoId, startSeconds, revision, "AUTO", null);
+    }
+
+    public SesionVideo(String url, String videoId, Double startSeconds, Long revision, String scoreboardProfile) {
+        this(url, videoId, startSeconds, revision, scoreboardProfile, null);
     }
 }

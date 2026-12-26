@@ -46,6 +46,7 @@ export interface SesionVideo {
   startSeconds: number;
   revision?: number;
   scoreboardProfile?: ScoreboardProfile;
+  forceReanalyze?: boolean;
 }
 
 export interface WorkerStatus {
@@ -79,9 +80,12 @@ export interface BrokerTelemetry {
   uptimeSeconds: number;
   cloudWorkerConfigured: boolean;
   activeSseClients: number;
+  activeLogClients?: number;
   replayBufferSize: number;
   totalEventsIngested: number;
   cachedVideos: Record<string, number>;
+  cachedVideoProfiles?: Record<string, string>;
+  cacheTtlMinutes?: number;
   currentSession: SesionVideo | null;
   workerStatus: WorkerStatus | null;
 }
