@@ -22,6 +22,15 @@ from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
+# En macOS, el OpenSSL embebido en opencv-python necesita SSL_CERT_FILE antes de importar cv2
+if not os.environ.get("SSL_CERT_FILE"):
+    try:
+        import certifi as _certifi
+
+        os.environ["SSL_CERT_FILE"] = _certifi.where()
+    except Exception:
+        pass
+
 import cv2
 import numpy as np
 import requests
@@ -57,6 +66,11 @@ try:
 except ImportError:
     continuous_learner = None
 
+try:
+    import wt_rules
+except ImportError:
+    wt_rules = None
+
 # Índices COCO Pose (17 keypoints)
 KP_LEFT_SHOULDER = 5
 KP_RIGHT_SHOULDER = 6
@@ -78,38 +92,50 @@ FFMPEG_LIVE_OPTIONS = "reconnect;1|reconnect_streamed;1|reconnect_delay_max;5"
 MAX_LIVE_RECONNECT_ATTEMPTS = 5
 LIVE_RECONNECT_DELAY_SEC = 2.0
 
-# Definición de técnicas WT y mensajes para espectadores principiantes
-TECHNIQUES = {
-    "BANDAL_CHAGUI": {
-        "tecnica": "Patada al peto",
-        "puntos": 2,
-        "explicacion": (
-            "Impacto válido al peto (+2 pts). Golpe limpio con el pie "
-            "sobre la zona puntuable del torso."
-        ),
-    },
-    "DOLYO_HEAD": {
-        "tecnica": "Patada a la cabeza",
-        "puntos": 3,
-        "explicacion": (
-            "Impacto válido al casco (+3 pts). Requiere contacto limpio sin agarrar."
-        ),
-    },
-    "SPIN_BODY": {
-        "tecnica": "Patada con giro al peto",
-        "puntos": 4,
-        "explicacion": (
-            "Patada giratoria válida al peto (+4 pts). Rotación de torso con impacto al peto."
-        ),
-    },
-    "SPIN_HEAD": {
-        "tecnica": "Patada con giro a la cabeza",
-        "puntos": 5,
-        "explicacion": (
-            "Patada giratoria válida al casco (+5 pts). Rotación completa con impacto a la cabeza."
-        ),
-    },
-}
+# Definición de técnicas WT y mensajes para espectadores principiantes (Art. 12 WT)
+TECHNIQUES = (
+    {
+        k: {
+            "tecnica": str(v["tecnica"]),
+            "puntos": int(v["puntos"]),
+            "explicacion": str(v["explicacion"]),
+        }
+        for k, v in wt_rules.WT_TECHNIQUES.items()
+        if k in ("BANDAL_CHAGUI", "DOLYO_HEAD", "SPIN_BODY", "SPIN_HEAD")
+    }
+    if wt_rules is not None
+    else {
+        "BANDAL_CHAGUI": {
+            "tecnica": "Patada al peto",
+            "puntos": 2,
+            "explicacion": (
+                "Impacto válido al peto (+2 pts, Art. 12 WT). Golpe limpio con el pie "
+                "sobre la zona puntuable del torso."
+            ),
+        },
+        "DOLYO_HEAD": {
+            "tecnica": "Patada a la cabeza",
+            "puntos": 3,
+            "explicacion": (
+                "Impacto válido al casco (+3 pts, Art. 12 WT). Requiere contacto limpio sin agarrar."
+            ),
+        },
+        "SPIN_BODY": {
+            "tecnica": "Patada con giro al peto",
+            "puntos": 4,
+            "explicacion": (
+                "Patada giratoria válida al peto (+4 pts, Art. 12 WT). Rotación de torso con impacto al peto."
+            ),
+        },
+        "SPIN_HEAD": {
+            "tecnica": "Patada con giro a la cabeza",
+            "puntos": 5,
+            "explicacion": (
+                "Patada giratoria válida al casco (+5 pts, Art. 12 WT). Rotación completa con impacto a la cabeza."
+            ),
+        },
+    }
+)
 
 
 @dataclass
@@ -199,15 +225,12 @@ def build_ydl_opts(
     ydl_opts: Dict[str, object] = {
         "format": (
             "best[height<=720][protocol^=m3u8]/"
+            "bestvideo[height<=720][vcodec^=avc1][protocol^=m3u8]/"
+            "bestvideo[height<=720][protocol^=m3u8]/"
             "bestvideo[height<=720][ext=mp4][vcodec^=avc1][protocol^=http]/"
             "best[height<=720][vcodec^=avc1][ext=mp4]/"
             "best[height<=720]/best"
         ),
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["web", "android"],
-            }
-        },
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
@@ -244,10 +267,11 @@ def extract_stream_url(
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url_or_path, download=False)
-    except UnboundLocalError:
-        # Respaldo ante bugs temporales del parser web/ytcfg de yt-dlp (ej. new_player_ytcfg)
+    except (UnboundLocalError, yt_dlp.utils.DownloadError):
+        # Respaldo genérico si algún selector específico no está disponible para este video
         fallback_opts = dict(ydl_opts)
         fallback_opts.pop("extractor_args", None)
+        fallback_opts["format"] = "best[height<=720]/bestvideo[height<=720]/best"
         with yt_dlp.YoutubeDL(fallback_opts) as ydl:
             info = ydl.extract_info(url_or_path, download=False)
 
@@ -748,46 +772,64 @@ class TechniqueDetectorEngine:
         }
 
 
-SCORE_DELTA_TECHNIQUES: Dict[int, Dict[str, object]] = {
-    1: {
-        "tecnica": "Puño al peto / Gam-jeom",
-        "puntos": 1,
-        "explicacion": (
-            "Punto oficial confirmado (+1 pt): golpe válido de puño al peto "
-            "o penalización (Gam-jeom) otorgada por falta del rival."
-        ),
-    },
-    2: {
-        "tecnica": "Patada al peto",
-        "puntos": 2,
-        "explicacion": (
-            "Impacto válido al peto (+2 pts) confirmado por el marcador oficial "
-            "del sistema electrónico."
-        ),
-    },
-    3: {
-        "tecnica": "Patada a la cabeza",
-        "puntos": 3,
-        "explicacion": (
-            "Impacto válido al casco (+3 pts) confirmado por el marcador oficial "
-            "del sistema electrónico."
-        ),
-    },
-    4: {
-        "tecnica": "Patada con giro al peto",
-        "puntos": 4,
-        "explicacion": (
-            "Patada giratoria válida al peto (+4 pts) confirmada por el marcador oficial."
-        ),
-    },
-    5: {
-        "tecnica": "Patada con giro a la cabeza",
-        "puntos": 5,
-        "explicacion": (
-            "Patada giratoria válida al casco (+5 pts) confirmada por el marcador oficial."
-        ),
-    },
-}
+SCORE_DELTA_TECHNIQUES: Dict[int, Dict[str, object]] = (
+    {
+        k: {
+            "tecnica": str(v["tecnica"]),
+            "puntos": int(v["puntos"]),
+            "explicacion": str(v["explicacion"]),
+        }
+        for k, v in wt_rules.WT_SCORE_DELTA_MAP.items()
+    }
+    if wt_rules is not None
+    else {
+        1: {
+            "tecnica": "Puño al peto / Gam-jeom",
+            "puntos": 1,
+            "explicacion": (
+                "Punto oficial confirmado (+1 pt, Art. 12/14 WT): golpe válido de puño al peto "
+                "o penalización (Gam-jeom) otorgada por falta del rival."
+            ),
+        },
+        2: {
+            "tecnica": "Patada al peto",
+            "puntos": 2,
+            "explicacion": (
+                "Impacto válido al peto (+2 pts, Art. 12 WT) confirmado por el marcador oficial "
+                "del sistema electrónico."
+            ),
+        },
+        3: {
+            "tecnica": "Patada a la cabeza",
+            "puntos": 3,
+            "explicacion": (
+                "Impacto válido al casco (+3 pts, Art. 12 WT) confirmado por el marcador oficial "
+                "del sistema electrónico."
+            ),
+        },
+        4: {
+            "tecnica": "Patada con giro al peto",
+            "puntos": 4,
+            "explicacion": (
+                "Patada giratoria válida al peto (+4 pts, Art. 12 WT) confirmada por el marcador oficial."
+            ),
+        },
+        5: {
+            "tecnica": "Patada con giro a la cabeza",
+            "puntos": 5,
+            "explicacion": (
+                "Patada giratoria válida al casco (+5 pts, Art. 12 WT) confirmada por el marcador oficial."
+            ),
+        },
+        6: {
+            "tecnica": "Patada con giro a la cabeza",
+            "puntos": 6,
+            "explicacion": (
+                "Patada giratoria válida al casco (+6 pts, Art. 12 WT 2025-26) confirmada por el marcador oficial."
+            ),
+        },
+    }
+)
 
 
 def _find_color_digit_boxes(
@@ -1602,25 +1644,28 @@ class ScoreboardEventEngine:
         self._downward_streak = 0
 
         # Ignorar saltos imposibles de OCR (ej. 15 -> 41 por dígito mal leído)
-        if (new_c - hw_c) > 5 or (new_h - hw_h) > 5:
+        # Reglamento WT 2025-2026 admite hasta +6 pts en una sola acción (giro a la cabeza)
+        max_delta = wt_rules.MAX_SINGLE_ACTION_DELTA if wt_rules is not None else 6
+        if (new_c - hw_c) > max_delta or (new_h - hw_h) > max_delta:
             return []
 
         self.confirmed_score = current
         events: List[Dict[str, object]] = []
         next_hw_c, next_hw_h = hw_c, hw_h
 
-        if 1 <= (new_c - hw_c) <= 5:
+        if 1 <= (new_c - hw_c) <= max_delta:
             delta_c = new_c - hw_c
             next_hw_c = new_c
-            ev_c = self._build_score_event("CHUNG", delta_c, new_c, video_ts)
+            opp_h = int(max(hw_h, new_h if (new_h - hw_h) <= max_delta else hw_h))
+            ev_c = self._build_score_event("CHUNG", delta_c, new_c, video_ts, opponent_total=opp_h)
             ev_c["marcadorChung"] = int(next_hw_c)
-            ev_c["marcadorHong"] = int(max(hw_h, new_h if (new_h - hw_h) <= 5 else hw_h))
+            ev_c["marcadorHong"] = opp_h
             events.append(ev_c)
 
-        if 1 <= (new_h - hw_h) <= 5:
+        if 1 <= (new_h - hw_h) <= max_delta:
             delta_h = new_h - hw_h
             next_hw_h = new_h
-            ev_h = self._build_score_event("HONG", delta_h, new_h, video_ts)
+            ev_h = self._build_score_event("HONG", delta_h, new_h, video_ts, opponent_total=int(next_hw_c))
             ev_h["marcadorChung"] = int(next_hw_c)
             ev_h["marcadorHong"] = int(next_hw_h)
             events.append(ev_h)
@@ -1642,9 +1687,15 @@ class ScoreboardEventEngine:
         delta: int,
         new_total: int,
         video_ts: float,
+        opponent_total: int = 0,
     ) -> Dict[str, object]:
         opponent = "HONG" if competitor == "CHUNG" else "CHUNG"
         event_ts = float(video_ts)
+        gap_note = (
+            wt_rules.build_point_gap_note(competitor, new_total, opponent_total)
+            if wt_rules is not None
+            else ""
+        )
 
         opp_gj_ts = self._gamjeom_increase_ts.get(opponent, -999.0)
         gj_delta = 0
@@ -1657,18 +1708,16 @@ class ScoreboardEventEngine:
         self._last_event_gamjeom[competitor] = (float(video_ts), gj_delta, gj_total)
 
         if delta == 1 and gj_delta >= 1:
-            alert = ""
-            if gj_total is not None and gj_total >= 5:
-                alert = f" ¡5ª falta ({opponent} 5/5): descalificación y round ganado por {competitor}!"
-            elif gj_total == 4:
-                alert = f" ¡Alerta: {opponent} suma 4/5 faltas, una más y pierde el round!"
-            elif gj_total is not None and gj_total >= 1:
-                alert = f" ({opponent} acumula {gj_total}/5 faltas)."
+            alert = (
+                wt_rules.build_gamjeom_alert(competitor, opponent, gj_total)
+                if wt_rules is not None
+                else ""
+            )
             tecnica = "Gam-jeom del rival"
             puntos = 1
             explicacion = (
-                f"Penalización (Gam-jeom) a {opponent}: suma +1 punto oficial para {competitor} "
-                f"(marcador oficial: {new_total}).{alert}"
+                f"Penalización (Gam-jeom, Art. 14 WT) a {opponent}: suma +1 punto oficial para {competitor} "
+                f"(marcador oficial: {new_total}).{alert}{gap_note}"
             )
             return {
                 "timestampVideo": round(event_ts, 2),
@@ -1687,7 +1736,7 @@ class ScoreboardEventEngine:
             tecnica = "Combinación puntuable"
             puntos = int(delta)
             explicacion = (
-                f"Acciones válidas consecutivas (+{delta} pts) confirmadas por el marcador oficial."
+                f"Acciones válidas consecutivas (+{delta} pts, Art. 12 WT) confirmadas por el marcador oficial."
             )
 
         pose_ctx = self._find_recent_pose(competitor, video_ts, max_age=2.8)
@@ -1696,9 +1745,9 @@ class ScoreboardEventEngine:
             # Alinear timestamp al instante real del impacto detectado por pose (evita ~1s de retardo del gráfico TV)
             if delta >= 2:
                 event_ts = pose_ts
-            explicacion = f"{explicacion} Confirmado en video con {pose_tech.lower()} (marcador: {new_total})."
+            explicacion = f"{explicacion} Confirmado en video con {pose_tech.lower()} (marcador: {new_total}).{gap_note}"
         else:
-            explicacion = f"{explicacion} (Marcador oficial: {new_total})."
+            explicacion = f"{explicacion} (Marcador oficial: {new_total}).{gap_note}"
 
         return {
             "timestampVideo": round(max(0.0, event_ts), 2),
@@ -3296,10 +3345,15 @@ def main() -> int:
     if follow_remote:
         watcher = SessionWatcher(args.endpoint)
         existing = watcher.fetch_once()
-        # Si se pasó --url manualmente, ignoramos sesiones antiguas previas al arranque
-        # y solo reaccionamos a cambios NUEVOS desde web-hud.
-        if args.url and existing and isinstance(existing.get("revision"), int):
+        # Ignorar sesiones antiguas previas al arranque del worker para no comenzar
+        # desfasado: solo arrancar cuando el usuario cargue un link o haga seek en web-hud.
+        if existing and isinstance(existing.get("revision"), int):
             applied_revision = int(existing["revision"])
+            print(
+                f"[SYNC] Sesión previa en broker ignorada (rev={applied_revision}). "
+                "Esperando que cargues un link en web-hud...",
+                flush=True,
+            )
         watcher.start()
         print(
             f"[SYNC] Escuchando cambios de URL y seek en {watcher.session_url}",

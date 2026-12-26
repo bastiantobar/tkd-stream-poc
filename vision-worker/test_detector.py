@@ -234,10 +234,11 @@ def test_youtube_cookies_and_live_reconnect() -> None:
     import os
     import tempfile
 
-    # 1) Opciones por defecto: HLS/720p y player_client ['web', 'android']
+    # 1) Opciones por defecto: HLS/720p con clientes por defecto de yt-dlp (sin forzar web/android)
     base_opts = detector.build_ydl_opts()
     assert "best[height<=720][protocol^=m3u8]" in str(base_opts["format"])
-    assert base_opts["extractor_args"] == {"youtube": {"player_client": ["web", "android"]}}
+    assert "bestvideo[height<=720][vcodec^=avc1][protocol^=m3u8]" in str(base_opts["format"])
+    assert "extractor_args" not in base_opts
     assert "cookiefile" not in base_opts
     assert "cookiesfrombrowser" not in base_opts
 
