@@ -1,4 +1,9 @@
-<div class="broadcast-shell" [class.shell-tv]="spectatorMode()">
+<div
+  class="broadcast-shell"
+  [class.shell-tv]="spectatorMode()"
+  [class.chrome-hidden]="!chromeVisible() && !!currentVideoId()"
+  (mousemove)="onStageMouseMove()"
+>
   <input
     #mp4FileInput
     type="file"
@@ -34,138 +39,203 @@
       (reanalyzeRequested)="requestReanalyzeFromDashboard()"
     ></app-system-dashboard>
   } @else {
-    <!-- Barra superior edge-to-edge limpia (sin trazas técnicas ni indicadores de desarrollo) -->
-    @if (!spectatorMode()) {
-      <header class="topbar-full">
-        <div class="brand-group">
-          <div class="brand">
-            <div class="brand-badge" aria-hidden="true"><span>WT</span></div>
-            <div class="brand-text">
-              <h1>TKD LIVE</h1>
+    <!-- Escenario 100vw × 100vh estilo Apple TV+ (video edge-to-edge con overlays cristalinos) -->
+    <main class="cinema-viewport">
+      <!-- Barra superior flotante auto-ocultable (frosted glass) -->
+      @if (!spectatorMode()) {
+        <header
+          class="cinema-topbar"
+          [class.topbar-autohide]="!chromeVisible() && !!currentVideoId()"
+        >
+          <div class="brand-group">
+            <div class="brand">
+              <div class="brand-badge" aria-hidden="true"><span>WT</span></div>
+              <div class="brand-text">
+                <h1>TKD LIVE</h1>
+              </div>
             </div>
           </div>
-        </div>
 
-        <form class="url-controls" (ngSubmit)="loadBroadcast()">
-          <div class="input-wrap">
-            <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-              <path stroke-linecap="round" stroke-linejoin="round" d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-            </svg>
-            <input
-              type="text"
-              name="videoInput"
-              [(ngModel)]="videoInput"
-              placeholder="Pega un enlace de YouTube o video .mp4..."
-              autocomplete="off"
-            />
-          </div>
+          <form class="url-controls" (ngSubmit)="loadBroadcast()">
+            <div class="input-wrap">
+              <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+              </svg>
+              <input
+                type="text"
+                name="videoInput"
+                [(ngModel)]="videoInput"
+                (focus)="onUrlInputFocus(true)"
+                (blur)="onUrlInputFocus(false)"
+                placeholder="Pega un enlace de YouTube o video .mp4..."
+                autocomplete="off"
+              />
+            </div>
 
-          <button type="submit" class="btn-primary">
-            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M8 5v14l11-7z" />
-            </svg>
-            <span>Cargar</span>
-          </button>
-        </form>
+            <button type="submit" class="btn-primary">
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M8 5v14l11-7z" />
+              </svg>
+              <span>Cargar</span>
+            </button>
+          </form>
 
-        <div class="status-actions">
-          <button
-            type="button"
-            class="btn-mode"
-            [class.btn-active-pill]="rulesModalOpen()"
-            (click)="toggleRulesModal()"
-            title="Consultar Reglamento Oficial Taekwondo WT"
-          >
-            <span>Reglamento WT</span>
-          </button>
-
-          <button
-            type="button"
-            class="btn-mode"
-            [class.btn-active-pill]="historyDrawerOpen()"
-            (click)="toggleHistoryDrawer()"
-            title="Ver resumen de puntos del combate"
-          >
-            <span>Jugadas</span>
-            @if (scoringHistory().length > 0) {
-              <span class="nav-count-badge">{{ scoringHistory().length }}</span>
-            }
-          </button>
-
-          <button
-            type="button"
-            class="btn-mode"
-            (click)="toggleSpectatorMode()"
-            title="Modo pantalla completa limpia (Vista TV)"
-          >
-            <span>Vista TV</span>
-          </button>
-
-          <a
-            class="btn-dash-link"
-            href="#dashboard"
-            target="_blank"
-            rel="noopener"
-            title="Abrir Dashboard de desarrollo (trazas, logs, telemetría e IA)"
-          >
-            <span>Dashboard</span>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-              <polyline stroke-linecap="round" stroke-linejoin="round" points="15 3 21 3 21 9" />
-              <line stroke-linecap="round" stroke-linejoin="round" x1="10" y1="14" x2="21" y2="3" />
-            </svg>
-          </a>
-        </div>
-      </header>
-    }
-
-    @if (inputError()) {
-      <div class="error-banner-full" role="alert">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <circle cx="12" cy="12" r="10" />
-          <line x1="12" y1="8" x2="12" y2="12" />
-          <line x1="12" y1="16" x2="12.01" y2="16" />
-        </svg>
-        <span>{{ inputError() }}</span>
-      </div>
-    }
-
-    <!-- Escenario principal 100% ancho del navegador -->
-    <main class="fullbleed-stage">
-      <!-- Marcador olímpico compacto a todo el ancho -->
-      <div class="scoreboard-ribbon">
-        <div class="ribbon-side ribbon-chung">
-          <span class="side-dot chung-dot"></span>
-          <span class="ribbon-tag">CHUNG</span>
-          <span class="ribbon-sub">AZUL</span>
-          <strong class="ribbon-score">{{ chungScore() }}</strong>
-        </div>
-
-        <div class="ribbon-center">
-          <strong class="ribbon-clock">{{ formatSeconds(currentTime()) }}</strong>
-          @if (spectatorMode()) {
+          <div class="status-actions">
             <button
               type="button"
-              class="tv-exit-chip"
-              (click)="toggleSpectatorMode()"
-              title="Salir de Vista TV"
+              class="btn-glass"
+              [class.btn-active-pill]="rulesModalOpen()"
+              (click)="toggleRulesModal()"
+              title="Reglamento Oficial Taekwondo WT (tecla R)"
             >
-              Salir TV
+              <span>Reglamento WT</span>
             </button>
-          }
-        </div>
 
-        <div class="ribbon-side ribbon-hong">
-          <strong class="ribbon-score">{{ hongScore() }}</strong>
-          <span class="ribbon-sub">ROJO</span>
-          <span class="ribbon-tag">HONG</span>
-          <span class="side-dot hong-dot"></span>
-        </div>
-      </div>
+            <button
+              type="button"
+              class="btn-glass"
+              [class.btn-active-pill]="historyDrawerOpen()"
+              (click)="toggleHistoryDrawer()"
+              title="Jugadas y estadísticas de combate (tecla J)"
+            >
+              <span>Jugadas</span>
+              @if (scoringHistory().length > 0) {
+                <span class="nav-count-badge">{{ scoringHistory().length }}</span>
+              }
+            </button>
 
-      <!-- Reproductor a pantalla completa (100% ancho) + Avatar animado en esquina inferior -->
-      <div class="player-stage-full">
+            <button
+              type="button"
+              class="btn-glass btn-icon-only"
+              (click)="toggleFullscreen()"
+              [title]="isFullscreen() ? 'Salir de pantalla completa (F)' : 'Pantalla completa (F)'"
+              aria-label="Pantalla completa"
+            >
+              @if (isFullscreen()) {
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3" />
+                </svg>
+              } @else {
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+                </svg>
+              }
+            </button>
+
+            <button
+              type="button"
+              class="btn-glass"
+              (click)="toggleSpectatorMode()"
+              title="Vista TV sin barra superior (tecla T)"
+            >
+              <span>Vista TV</span>
+            </button>
+
+            <a
+              class="btn-dash-link"
+              href="#dashboard"
+              target="_blank"
+              rel="noopener"
+              title="Abrir Dashboard de desarrollo (trazas, logs, telemetría e IA)"
+            >
+              <span>Dashboard</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline stroke-linecap="round" stroke-linejoin="round" points="15 3 21 3 21 9" />
+                <line stroke-linecap="round" stroke-linejoin="round" x1="10" y1="14" x2="21" y2="3" />
+              </svg>
+            </a>
+          </div>
+        </header>
+      }
+
+      @if (inputError()) {
+        <div class="floating-error-banner" role="alert">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" />
+            <line x1="12" y1="8" x2="12" y2="12" />
+            <line x1="12" y1="16" x2="12.01" y2="16" />
+          </svg>
+          <span>{{ inputError() }}</span>
+        </div>
+      }
+
+      <!-- Marcador Olímpico Flotante estilo OBS París 2024 (con Gam-jeom 5/5, delta animado y momentum) -->
+      @if (currentVideoId()) {
+        <div
+          class="olympic-bug"
+          [class.bug-elevated]="!spectatorMode() && chromeVisible()"
+          aria-label="Marcador olímpico en vivo"
+        >
+          <div class="bug-main">
+            <!-- Esquina CHUNG (Azul) -->
+            <div class="bug-side bug-chung" [class.bug-scoring]="scorePulseSide() === 'CHUNG'">
+              <div class="bug-identity">
+                <div class="bug-name-row">
+                  <span class="bug-dot chung-dot"></span>
+                  <span class="bug-code">CHUNG</span>
+                </div>
+                <div class="gj-pips" [title]="'Faltas Gam-jeom CHUNG: ' + chungGamjeoms() + '/5'">
+                  @for (slot of gamjeomSlots; track slot) {
+                    <span class="gj-pip" [class.gj-on]="slot <= chungGamjeoms()" [class.gj-danger]="chungGamjeoms() >= 4 && slot <= chungGamjeoms()"></span>
+                  }
+                </div>
+              </div>
+              <div class="bug-score-wrap">
+                <strong class="bug-score">{{ chungScore() }}</strong>
+                @if (scorePulseSide() === 'CHUNG' && scorePulseDelta() > 0) {
+                  <span class="bug-delta">+{{ scorePulseDelta() }}</span>
+                }
+              </div>
+            </div>
+
+            <!-- Centro: Reloj tabular + botón salir TV -->
+            <div class="bug-center">
+              <strong class="bug-clock">{{ formatSeconds(currentTime()) }}</strong>
+              @if (spectatorMode()) {
+                <button
+                  type="button"
+                  class="tv-exit-chip"
+                  (click)="toggleSpectatorMode()"
+                  title="Salir de Vista TV (T)"
+                >
+                  Salir TV
+                </button>
+              }
+            </div>
+
+            <!-- Esquina HONG (Rojo) -->
+            <div class="bug-side bug-hong" [class.bug-scoring]="scorePulseSide() === 'HONG'">
+              <div class="bug-score-wrap">
+                @if (scorePulseSide() === 'HONG' && scorePulseDelta() > 0) {
+                  <span class="bug-delta bug-delta-hong">+{{ scorePulseDelta() }}</span>
+                }
+                <strong class="bug-score">{{ hongScore() }}</strong>
+              </div>
+              <div class="bug-identity bug-identity-right">
+                <div class="bug-name-row">
+                  <span class="bug-code">HONG</span>
+                  <span class="bug-dot hong-dot"></span>
+                </div>
+                <div class="gj-pips gj-pips-right" [title]="'Faltas Gam-jeom HONG: ' + hongGamjeoms() + '/5'">
+                  @for (slot of gamjeomSlots; track slot) {
+                    <span class="gj-pip" [class.gj-on]="slot <= hongGamjeoms()" [class.gj-danger]="hongGamjeoms() >= 4 && slot <= hongGamjeoms()"></span>
+                  }
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Barra sutil de momentum / ventaja del round -->
+          <div class="bug-momentum-track" aria-hidden="true">
+            <div class="bug-momentum-blue" [style.width.%]="momentumBluePct()"></div>
+          </div>
+        </div>
+      }
+
+      <!-- Lienzo de video 100vw × 100vh -->
+      <div class="player-canvas">
         <div
           #ytPlayerContainer
           class="yt-player-host"
@@ -184,23 +254,39 @@
         ></video>
 
         @if (!currentVideoId()) {
-          <div class="player-placeholder">
-            <div class="placeholder-inner">
-              <div class="placeholder-kicker">TAEKWONDO WT · TRANSMISIÓN EXPLICADA EN VIVO</div>
-              <h2>Entiende cada patada, puño y falta al instante</h2>
+          <div class="cinema-hero">
+            <div class="hero-ambient hero-ambient-blue"></div>
+            <div class="hero-ambient hero-ambient-red"></div>
+
+            <div class="hero-inner">
+              <div class="hero-kicker">
+                <span class="kicker-dot"></span>
+                <span>WORLD TAEKWONDO · TRANSMISIÓN EXPLICADA EN VIVO</span>
+              </div>
+              <h2>Entiende cada patada, giro y falta al instante</h2>
               <p>
-                Pega arriba el enlace de un combate de YouTube y pulsa <strong>Cargar</strong>.
-                Cada vez que se marque un punto verás el avatar de la técnica y la regla oficial WT en pantalla.
+                Experiencia deportiva a pantalla completa con marcador olímpico estilo París 2024,
+                avatares animados de técnicas en tiempo real y reglamento oficial WT integrado.
               </p>
-              <div class="placeholder-actions placeholder-actions-centered">
-                <button type="button" class="hero-action hero-upload" (click)="loadBroadcast()">
+
+              <div class="hero-actions">
+                <button type="button" class="hero-card hero-card-primary" (click)="loadBroadcast()">
+                  <span class="hero-card-eyebrow">INICIO RÁPIDO</span>
                   <strong>Cargar combate de muestra</strong>
                   <span>Torneo Chile · Marcador electrónico PSS</span>
                 </button>
-                <button type="button" class="hero-action hero-rules" (click)="toggleRulesModal()">
-                  <strong>Ver Reglamento WT</strong>
-                  <span>Puntajes oficiales y vista previa de avatares</span>
+                <button type="button" class="hero-card hero-card-secondary" (click)="toggleRulesModal()">
+                  <span class="hero-card-eyebrow">GUÍA INTERACTIVA</span>
+                  <strong>Explorar Reglamento WT y Avatares</strong>
+                  <span>Puntajes Art. 12/14 y vista previa animada</span>
                 </button>
+              </div>
+
+              <div class="hero-shortcuts">
+                <span><kbd>F</kbd> Pantalla completa</span>
+                <span><kbd>J</kbd> Jugadas y Stats</span>
+                <span><kbd>R</kbd> Reglamento WT</span>
+                <span><kbd>T</kbd> Vista TV</span>
               </div>
             </div>
           </div>
@@ -224,13 +310,59 @@
           }
         </div>
 
-        <!-- Drawer flotante de Jugadas (solo visible cuando el usuario lo abre; nunca quita ancho al video) -->
+        <!-- Timeline inteligente estilo Apple TV+ con tarjeta preview al pasar el mouse -->
+        @if (currentVideoId() && timelineMarkers().length > 0 && !spectatorMode()) {
+          <div
+            class="smart-timeline-dock"
+            [class.dock-dim]="!chromeVisible()"
+            aria-label="Línea interactiva de puntos del combate"
+          >
+            @if (hoveredMarker(); as hm) {
+              <div
+                class="timeline-hover-card"
+                [class.hover-chung]="hm.competitor === 'CHUNG'"
+                [class.hover-hong]="hm.competitor === 'HONG'"
+                [style.left.%]="hm.leftPct"
+              >
+                <div class="hover-top">
+                  <span class="hover-comp">{{ hm.competitor === 'CHUNG' ? 'CHUNG' : 'HONG' }}</span>
+                  <span class="hover-ts">{{ formatSeconds(hm.ts) }}</span>
+                  <span class="hover-pts">+{{ hm.points }}</span>
+                </div>
+                <div class="hover-tech">{{ hm.tecnica }}</div>
+                <div class="hover-sub">{{ hm.koreanName }} · {{ hm.article }}</div>
+              </div>
+            }
+
+            <div class="impact-tl-track">
+              <div class="impact-tl-progress" [style.width.%]="timelineProgressPct()"></div>
+              @for (m of timelineMarkers(); track m.key) {
+                <button
+                  type="button"
+                  class="impact-dot"
+                  [class.dot-chung]="m.competitor === 'CHUNG'"
+                  [class.dot-hong]="m.competitor === 'HONG'"
+                  [class.dot-big]="m.points >= 3"
+                  [style.left.%]="m.leftPct"
+                  (mouseenter)="hoveredMarker.set(m)"
+                  (mouseleave)="hoveredMarker.set(null)"
+                  (focus)="hoveredMarker.set(m)"
+                  (blur)="hoveredMarker.set(null)"
+                  (click)="seekToImpact(m.ts)"
+                  [attr.aria-label]="formatSeconds(m.ts) + ' ' + m.competitor + ' +' + m.points + ' ' + m.tecnica"
+                ></button>
+              }
+            </div>
+          </div>
+        }
+
+        <!-- Drawer flotante estilo UFC Fight Pass: Estadísticas de impacto + Jugadas -->
         @if (historyDrawerOpen() && !spectatorMode()) {
-          <aside class="floating-drawer" aria-label="Jugadas puntuadas del combate">
+          <aside class="floating-drawer" aria-label="Estadísticas y jugadas del combate">
             <div class="drawer-header">
               <div>
-                <h2>Puntos del Combate</h2>
-                <span class="drawer-subtitle">Haz clic en una jugada para repetirla</span>
+                <h2>Combate &amp; Jugadas</h2>
+                <span class="drawer-subtitle">Haz clic en cualquier jugada para repetirla</span>
               </div>
               <div class="drawer-header-actions">
                 @if (scoringHistory().length > 0) {
@@ -242,6 +374,28 @@
                   ×
                 </button>
               </div>
+            </div>
+
+            <!-- Desglose comparativo CHUNG vs HONG estilo UFC -->
+            <div class="ufc-stats-panel">
+              <div class="ufc-stats-head">
+                <span class="ufc-side-blue">CHUNG ({{ chungScore() }})</span>
+                <span class="ufc-stats-title">DESGLOSE DE IMPACTOS</span>
+                <span class="ufc-side-red">({{ hongScore() }}) HONG</span>
+              </div>
+
+              @for (row of combatStats(); track row.label) {
+                <div class="ufc-stat-row">
+                  <div class="ufc-stat-labels">
+                    <strong class="ufc-num-blue">{{ row.chung }}</strong>
+                    <span>{{ row.label }}</span>
+                    <strong class="ufc-num-red">{{ row.hong }}</strong>
+                  </div>
+                  <div class="ufc-bar-track">
+                    <div class="ufc-bar-blue" [style.width.%]="row.bluePct"></div>
+                  </div>
+                </div>
+              }
             </div>
 
             <div class="drawer-list">
@@ -278,13 +432,13 @@
           </aside>
         }
 
-        <!-- Modal flotante del Reglamento Oficial WT -->
+        <!-- Modal flotante Reglamento Oficial WT con vista previa de avatares -->
         @if (rulesModalOpen() && !spectatorMode()) {
           <div class="rules-backdrop" (click)="toggleRulesModal()">
             <section class="rules-modal" (click)="$event.stopPropagation()" aria-label="Reglamento Oficial Taekwondo WT">
               <div class="rules-modal-head">
                 <div>
-                  <div class="rules-kicker">WORLD TAEKWONDO · KYORUGI</div>
+                  <div class="rules-kicker">WORLD TAEKWONDO · KYORUGI · BEST-OF-3</div>
                   <h2>{{ wtRulebookTitle }}</h2>
                 </div>
                 <button type="button" class="drawer-close-btn" (click)="toggleRulesModal()" aria-label="Cerrar reglamento">
@@ -293,12 +447,13 @@
               </div>
 
               <div class="rules-body">
-                <div class="rules-section-label">TABLA OFICIAL DE PUNTAJES (ART. 12 &amp; ART. 14 WT) — clic para previsualizar avatar</div>
+                <div class="rules-section-label">TABLA OFICIAL DE PUNTAJES (ART. 12 &amp; ART. 14 WT) — clic en cualquier técnica para ver su avatar animado</div>
                 <div class="rules-scoring-grid">
                   @for (rule of wtScoringTable; track rule.name) {
                     <button type="button" class="rule-card" (click)="previewRuleAvatar(rule)">
                       <div class="rule-card-top">
                         <span class="rule-pts-pill">{{ rule.points }}</span>
+                        <span class="rule-preview-chip">Ver avatar ▶</span>
                         <span class="rule-art-pill">{{ rule.article }}</span>
                       </div>
                       <div class="rule-name">{{ rule.name }}</div>
@@ -334,27 +489,6 @@
           </div>
         }
       </div>
-
-      <!-- Línea delgada de puntos en el borde inferior (clic para saltar al impacto) -->
-      @if (currentVideoId() && timelineMarkers().length > 0 && !spectatorMode()) {
-        <div class="impact-timeline-edge" aria-label="Puntos detectados en el video">
-          <div class="impact-tl-track">
-            <div class="impact-tl-progress" [style.width.%]="timelineProgressPct()"></div>
-            @for (m of timelineMarkers(); track m.key) {
-              <button
-                type="button"
-                class="impact-dot"
-                [class.dot-chung]="m.competitor === 'CHUNG'"
-                [class.dot-hong]="m.competitor === 'HONG'"
-                [class.dot-big]="m.points >= 3"
-                [style.left.%]="m.leftPct"
-                (click)="seekToImpact(m.ts)"
-                [title]="formatSeconds(m.ts) + ' · ' + m.competitor + ' +' + m.points + ' (' + m.tecnica + ')'"
-              ></button>
-            }
-          </div>
-        </div>
-      }
     </main>
   }
 </div>

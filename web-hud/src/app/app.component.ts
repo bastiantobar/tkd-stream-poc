@@ -116,6 +116,22 @@ export class AppComponent implements OnInit, OnDestroy {
   );
   readonly historyDrawerOpen = signal<boolean>(false);
   readonly rulesModalOpen = signal<boolean>(false);
+  readonly chromeVisible = signal<boolean>(true);
+  readonly isInputFocused = signal<boolean>(false);
+  readonly isFullscreen = signal<boolean>(false);
+  readonly scorePulseSide = signal<'CHUNG' | 'HONG' | null>(null);
+  readonly scorePulseDelta = signal<number>(0);
+  readonly hoveredMarker = signal<{
+    key: string;
+    leftPct: number;
+    competitor: 'CHUNG' | 'HONG';
+    points: number;
+    ts: number;
+    tecnica: string;
+    koreanName: string;
+    article: string;
+  } | null>(null);
+  readonly gamjeomSlots = [1, 2, 3, 4, 5];
   readonly editingItemId = signal<number | null>(null);
   readonly feedbackToast = signal<string | null>(null);
 
@@ -161,6 +177,93 @@ export class AppComponent implements OnInit, OnDestroy {
       .reduce((acc, e) => acc + (e.puntos || 0), 0);
   });
 
+  // Faltas (Gam-jeom) acumuladas en el round actual para los 5 indicadores estilo OBS París 2024
+  readonly currentRoundEvents = computed(() => {
+    const hist = this.history();
+    const out: EventoHistorial[] = [];
+    for (const item of hist) {
+      if ((item.puntos ?? 0) <= 0 && (item.tecnica || '').toLowerCase().includes('round')) {
+        break;
+      }
+      if ((item.puntos ?? 0) > 0) {
+        out.push(item);
+      }
+    }
+    return out;
+  });
+
+  readonly chungGamjeoms = computed(() => {
+    let count = 0;
+    for (const ev of this.currentRoundEvents()) {
+      const t = (ev.tecnica || '').toLowerCase();
+      // Si HONG recibe punto por Gam-jeom, la falta fue cometida por CHUNG
+      if (ev.competidor === 'HONG' && t.includes('gam-jeom')) {
+        count += t.includes('doble') ? 2 : 1;
+      }
+    }
+    return Math.min(5, count);
+  });
+
+  readonly hongGamjeoms = computed(() => {
+    let count = 0;
+    for (const ev of this.currentRoundEvents()) {
+      const t = (ev.tecnica || '').toLowerCase();
+      if (ev.competidor === 'CHUNG' && t.includes('gam-jeom')) {
+        count += t.includes('doble') ? 2 : 1;
+      }
+    }
+    return Math.min(5, count);
+  });
+
+  readonly momentumBluePct = computed(() => {
+    const c = this.chungScore();
+    const h = this.hongScore();
+    const diff = c - h;
+    // Escala suave alrededor del 50%, satura al acercarse al Point Gap (12 pts)
+    return Math.round(Math.min(92, Math.max(8, 50 + (diff / 12) * 42)));
+  });
+
+  // Estadísticas de combate estilo UFC Fight Pass (desglose por zona/tipo para el drawer)
+  readonly combatStats = computed(() => {
+    const events = this.scoringHistory();
+    const counts = {
+      chungHead: 0,
+      hongHead: 0,
+      chungBody: 0,
+      hongBody: 0,
+      chungSpin: 0,
+      hongSpin: 0,
+      chungOther: 0,
+      hongOther: 0,
+    };
+    for (const ev of events) {
+      const vis = resolveTechniqueMeta(ev).visualType;
+      const isC = ev.competidor === 'CHUNG';
+      if (vis === 'HEAD_KICK' || vis === 'SPIN_HEAD') {
+        if (isC) counts.chungHead++;
+        else counts.hongHead++;
+      } else if (vis === 'BODY_KICK' || vis === 'SPIN_BODY' || vis === 'COMBO') {
+        if (isC) counts.chungBody++;
+        else counts.hongBody++;
+      } else {
+        if (isC) counts.chungOther++;
+        else counts.hongOther++;
+      }
+      if (vis === 'SPIN_BODY' || vis === 'SPIN_HEAD') {
+        if (isC) counts.chungSpin++;
+        else counts.hongSpin++;
+      }
+    }
+    const pct = (a: number, b: number): number =>
+      a + b > 0 ? Math.round((a / (a + b)) * 100) : 50;
+    return [
+      { label: 'Casco (+3/+5)', chung: counts.chungHead, hong: counts.hongHead, bluePct: pct(counts.chungHead, counts.hongHead) },
+      { label: 'Peto (+2/+4)', chung: counts.chungBody, hong: counts.hongBody, bluePct: pct(counts.chungBody, counts.hongBody) },
+      { label: 'Giros Técnicos', chung: counts.chungSpin, hong: counts.hongSpin, bluePct: pct(counts.chungSpin, counts.hongSpin) },
+      { label: 'Puño / Faltas', chung: counts.chungOther, hong: counts.hongOther, bluePct: pct(counts.chungOther, counts.hongOther) },
+    ];
+  });
+
   readonly timelineMaxSec = computed(() => {
     const dur = this.videoDuration();
     if (dur && dur > 5) {
@@ -190,10 +293,12 @@ export class AppComponent implements OnInit, OnDestroy {
       points: number;
       ts: number;
       tecnica: string;
+      koreanName: string;
+      article: string;
     }> = [];
     for (const ev of combined) {
       const ts = ev.timestampVideo || 0;
-      if (ts <= 0) {
+      if (ts <= 0 || (ev.puntos ?? 0) <= 0) {
         continue;
       }
       const key = `${ev.competidor}-${Math.round(ts * 2)}-${ev.puntos}`;
@@ -201,13 +306,16 @@ export class AppComponent implements OnInit, OnDestroy {
         continue;
       }
       seen.add(key);
+      const meta = resolveTechniqueMeta(ev);
       out.push({
         key,
-        leftPct: Math.min(99, Math.max(1, (ts / maxS) * 100)),
+        leftPct: Math.min(98.5, Math.max(1.5, (ts / maxS) * 100)),
         competitor: ev.competidor,
         points: ev.puntos || 1,
         ts,
         tecnica: ev.tecnica,
+        koreanName: meta.koreanName,
+        article: meta.article,
       });
     }
     return out.sort((a, b) => a.ts - b.ts);
@@ -250,6 +358,8 @@ export class AppComponent implements OnInit, OnDestroy {
   private uploadAbortController: AbortController | null = null;
   private fadeTimerId: ReturnType<typeof setTimeout> | null = null;
   private hideTimerId: ReturnType<typeof setTimeout> | null = null;
+  private chromeTimerId: ReturnType<typeof setTimeout> | null = null;
+  private pulseTimerId: ReturnType<typeof setTimeout> | null = null;
   private pendingMp4StartSeconds = 0;
   private lastObservedTime = 0;
   private ignoreSeekUntil = 0;
@@ -288,9 +398,47 @@ export class AppComponent implements OnInit, OnDestroy {
     });
   };
 
+  private readonly onFullscreenChange = (): void => {
+    this.ngZone.run(() => {
+      this.isFullscreen.set(typeof document !== 'undefined' && !!document.fullscreenElement);
+    });
+  };
+
+  private readonly onKeyDown = (ev: KeyboardEvent): void => {
+    if (this.isDashboardPage()) return;
+    const tag = (ev.target as HTMLElement | null)?.tagName || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      if (ev.key === 'Escape') {
+        (ev.target as HTMLElement)?.blur();
+      }
+      return;
+    }
+    this.ngZone.run(() => {
+      const key = ev.key.toLowerCase();
+      if (key === 'escape') {
+        this.rulesModalOpen.set(false);
+        this.historyDrawerOpen.set(false);
+        this.chromeVisible.set(true);
+      } else if (key === 'f' && !ev.metaKey && !ev.ctrlKey) {
+        ev.preventDefault();
+        this.toggleFullscreen();
+      } else if (key === 't' && !ev.metaKey && !ev.ctrlKey) {
+        this.toggleSpectatorMode();
+      } else if (key === 'j' && !ev.metaKey && !ev.ctrlKey) {
+        this.toggleHistoryDrawer();
+      } else if (key === 'r' && !ev.metaKey && !ev.ctrlKey) {
+        this.toggleRulesModal();
+      }
+    });
+  };
+
   ngOnInit(): void {
     if (typeof window !== 'undefined') {
       window.addEventListener('storage', this.onStorageEvent);
+      window.addEventListener('keydown', this.onKeyDown);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('fullscreenchange', this.onFullscreenChange);
     }
     this.eventStream.status$
       .pipe(takeUntil(this.destroy$))
@@ -373,7 +521,13 @@ export class AppComponent implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     if (typeof window !== 'undefined') {
       window.removeEventListener('storage', this.onStorageEvent);
+      window.removeEventListener('keydown', this.onKeyDown);
     }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('fullscreenchange', this.onFullscreenChange);
+    }
+    if (this.chromeTimerId !== null) clearTimeout(this.chromeTimerId);
+    if (this.pulseTimerId !== null) clearTimeout(this.pulseTimerId);
     this.uploadAbortController?.abort();
     this.destroy$.next();
     this.destroy$.complete();
@@ -639,7 +793,71 @@ export class AppComponent implements OnInit, OnDestroy {
     this.rulesModalOpen.set(next);
     if (next) {
       this.historyDrawerOpen.set(false);
+      this.chromeVisible.set(true);
+    } else {
+      this.scheduleChromeAutoHide();
     }
+  }
+
+  onStageMouseMove(): void {
+    if (!this.chromeVisible()) {
+      this.chromeVisible.set(true);
+    }
+    this.scheduleChromeAutoHide();
+  }
+
+  onUrlInputFocus(focused: boolean): void {
+    this.isInputFocused.set(focused);
+    if (focused) {
+      this.chromeVisible.set(true);
+      if (this.chromeTimerId !== null) {
+        clearTimeout(this.chromeTimerId);
+        this.chromeTimerId = null;
+      }
+    } else {
+      this.scheduleChromeAutoHide();
+    }
+  }
+
+  toggleFullscreen(): void {
+    if (typeof document === 'undefined') return;
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+
+  private scheduleChromeAutoHide(): void {
+    if (this.chromeTimerId !== null) {
+      clearTimeout(this.chromeTimerId);
+      this.chromeTimerId = null;
+    }
+    if (
+      !this.currentVideoId() ||
+      this.isInputFocused() ||
+      this.rulesModalOpen() ||
+      this.historyDrawerOpen() ||
+      this.spectatorMode()
+    ) {
+      this.chromeVisible.set(true);
+      return;
+    }
+    this.chromeTimerId = setTimeout(() => {
+      this.chromeVisible.set(false);
+    }, 3400);
+  }
+
+  private triggerScorePulse(side: 'CHUNG' | 'HONG', delta: number): void {
+    if (this.pulseTimerId !== null) {
+      clearTimeout(this.pulseTimerId);
+    }
+    this.scorePulseSide.set(side);
+    this.scorePulseDelta.set(delta);
+    this.pulseTimerId = setTimeout(() => {
+      this.scorePulseSide.set(null);
+      this.scorePulseDelta.set(0);
+    }, 2400);
   }
 
   previewRuleAvatar(rule: WtScoringRuleItem): void {
@@ -1106,6 +1324,7 @@ export class AppComponent implements OnInit, OnDestroy {
     this.secondaryHudEvent.set(isSimultaneousDual ? prev : null);
     this.activeHudEvent.set(evento);
     this.hudRenderKey.update((k) => k + 1);
+    this.triggerScorePulse(evento.competidor, evento.puntos);
 
     // Mostrar la tarjeta durante 5 segundos antes de desvanecerse por completo
     this.fadeTimerId = setTimeout(() => {

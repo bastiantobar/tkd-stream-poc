@@ -59,9 +59,20 @@
         </filter>
       </defs>
 
-      <!-- Tatami con líneas sutiles de perspectiva -->
-      <ellipse cx="90" cy="138" rx="78" ry="11" fill="url(#tkdTatami)" />
-      <ellipse cx="90" cy="138" rx="54" ry="6" fill="none" [attr.stroke]="gearBright" stroke-width="0.9" opacity="0.28" />
+      <!-- Tatami octogonal oficial World Taekwondo en perspectiva -->
+      <polygon
+        points="22,135 50,124 130,124 158,135 130,147 50,147"
+        fill="rgba(225, 29, 72, 0.22)"
+        stroke="rgba(251, 113, 133, 0.42)"
+        stroke-width="1.2"
+      />
+      <polygon
+        points="36,135 58,127 122,127 144,135 122,144 58,144"
+        fill="rgba(37, 99, 235, 0.32)"
+        stroke="#fde047"
+        stroke-width="1"
+        stroke-opacity="0.55"
+      />
 
       @switch (meta.visualType) {
         <!-- 1. PATADA AL PETO (Momtong Bandal Chagi · +2) -->
