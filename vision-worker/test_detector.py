@@ -704,6 +704,60 @@ def test_complex_kicks_spin_bonus_halftime_and_dedup() -> None:
         assert learner.is_duplicate_clip("FightY", "HONG", 140.0, spin_body_seq, "SPIN_BODY") is True
 
 
+def test_simultaneous_swaps_chains_and_wt6() -> None:
+    import action_net
+
+    # 1) Estabilización de swap momentáneo CHUNG <-> HONG en cruce simultáneo + interpolación de oclusión
+    n = 12
+    chung = np.zeros((n, 17, 3), dtype=np.float32)
+    hong = np.zeros((n, 17, 3), dtype=np.float32)
+    for t in range(n):
+        chung[t, :, 2] = 0.9
+        hong[t, :, 2] = 0.9
+        # CHUNG a la izquierda (x~260), HONG a la derecha (x~520)
+        for j, (dx, dy) in ((5, (-20, -60)), (6, (20, -60)), (11, (-15, 0)), (12, (15, 0)), (15, (-15, 70)), (16, (15, 70))):
+            chung[t, j, :2] = [260.0 + dx, 300.0 + dy]
+            hong[t, j, :2] = [520.0 + dx, 300.0 + dy]
+    # Inyectar swap falso en frame 5 y oclusión en frame 8
+    chung[5], hong[5] = hong[5].copy(), chung[5].copy()
+    chung[8, 16, :] = [0.0, 0.0, 0.0]
+
+    c_stab, h_stab = action_net.stabilize_competitor_sequences(chung, hong)
+    assert c_stab[5, 11, 0] < 320.0 and h_stab[5, 11, 0] > 460.0, "Debe corregir swap CHUNG <-> HONG"
+    assert c_stab[8, 16, 2] >= 0.7 and abs(c_stab[8, 16, 0] - 275.0) < 5.0, "Debe interpolar oclusión de 1 frame"
+
+    # 2) Intercambio simultáneo (ambos competidores pateando al mismo tiempo)
+    ts = [20.0 + i * 0.08 for i in range(n)]
+    c_sim = c_stab.copy()
+    h_sim = h_stab.copy()
+    for t in (4, 5, 6):
+        c_sim[t, 16, 1] = 250.0  # tobillo sobre cadera (300)
+        h_sim[t, 15, 1] = 248.0  # rival también pateando
+    kin_sim = action_net.analyze_sequence_kinematics(c_sim, ts, opp_kps_seq=h_sim)
+    assert kin_sim.simultaneous_exchange is True, "Debe detectar intercambio simultáneo"
+    tech_sim, exp_sim = action_net.resolve_technique_classification(
+        delta=2, new_total=4, competitor="CHUNG", kinematics=kin_sim, neural_pred=None
+    )
+    assert tech_sim == "Patada al peto" and "Intercambio simultáneo" in exp_sim
+
+    # 3) Giro a la cabeza +6 pts (actualización WT 2025-2026)
+    spin_kin = action_net.KinematicsAnalysis(
+        impact_ts=30.0,
+        impact_frame_idx=6,
+        has_real_spin=True,
+        spin_score=0.82,
+        peak_zone="HEAD",
+        distinct_kicks=1,
+        valid_frames=10,
+        max_ankle_above_hip=0.75,
+        max_ankle_above_shoulder=0.22,
+    )
+    t6, exp6 = action_net.resolve_technique_classification(
+        delta=6, new_total=10, competitor="HONG", kinematics=spin_kin, neural_pred=None
+    )
+    assert t6 == "Patada con giro a la cabeza" and "+6 pts" in exp6
+
+
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
     test_body_and_head_kick_rules_and_cooldown()
@@ -714,4 +768,5 @@ if __name__ == "__main__":
     test_referee_gamjeom_signal_detection()
     test_round_reset_downward_sync_and_continuous_learner()
     test_complex_kicks_spin_bonus_halftime_and_dedup()
+    test_simultaneous_swaps_chains_and_wt6()
     print("[OK] Todas las pruebas de vision-worker pasaron correctamente.")

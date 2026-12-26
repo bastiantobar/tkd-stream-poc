@@ -122,7 +122,7 @@ export function resolveTechniqueMeta(ev: EventoTecnica): TechniqueRuleMeta {
     };
   }
 
-  if (name.includes('combinación') || name.includes('doble') || name.includes('combo')) {
+  if (name.includes('combinación') || name.includes('doble') || name.includes('combo') || name.includes('encadenada') || name.includes('devolución')) {
     return {
       visualType: 'COMBO',
       koreanName: 'Yeonsok Chagi · 연속차기',

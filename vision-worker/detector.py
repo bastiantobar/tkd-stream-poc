@@ -2792,8 +2792,8 @@ def refine_score_events_with_retro_window(
     if not any(int(ev.get("puntos") or 0) > 0 for ev in score_events):
         return 0
 
-    # Submuestrear suavemente si la ventana supera 20 frames (mantiene ~8-12 FPS efectivos en ~0.4s CPU)
-    max_samples = 20
+    # Submuestrear suavemente si la ventana supera 28 frames (~11-14 FPS efectivos para giros y combos rápidos)
+    max_samples = 28
     if len(window_frames) > max_samples:
         idxs = np.linspace(0, len(window_frames) - 1, max_samples, dtype=int)
         sampled = [window_frames[int(i)] for i in idxs]
@@ -2836,10 +2836,18 @@ def refine_score_events_with_retro_window(
 
     chung_seq = np.stack(kps_by_label["CHUNG"], axis=0)
     hong_seq = np.stack(kps_by_label["HONG"], axis=0)
+    # Estabilizar identidades CHUNG <-> HONG en clinches/cruces simultáneos e interpolar oclusiones breves
+    chung_seq, hong_seq = action_net.stabilize_competitor_sequences(
+        chung_seq, hong_seq, kp_conf=kp_conf
+    )
     ref_seq = np.stack(kps_by_label["REFEREE"], axis=0)
     ref_sig = action_net.analyze_referee_gamjeom_signal(
         ref_seq, used_ts, chung_seq=chung_seq, hong_seq=hong_seq, kp_conf=kp_conf
     )
+    scoring_sides_in_window = {
+        str(e.get("competidor") or "") for e in score_events if int(e.get("puntos") or 0) > 0
+    }
+    both_scored_simultaneously = len(scoring_sides_in_window) >= 2
     clips_saved = 0
 
     for ev in score_events:
@@ -2890,6 +2898,7 @@ def refine_score_events_with_retro_window(
             opponent_gamjeom_total=opp_gj_total,
             referee_signal=ref_sig,
             recent_spin_bonus_candidate=spin_bonus_cand,
+            simultaneous_exchange=both_scored_simultaneously,
         )
         ev["tecnica"] = tecnica
         ev["explicacion"] = explicacion
@@ -2912,9 +2921,9 @@ def refine_score_events_with_retro_window(
             and tecnica != "Falta (Gam-jeom) o puño"
         ):
             auto_label = (
-                "SPIN_HEAD" if (delta == 5 and "giro" in tecnica.lower())
+                "SPIN_HEAD" if (delta in (5, 6) and "giro" in tecnica.lower())
                 else "SPIN_BODY" if (delta == 4 and "giro" in tecnica.lower())
-                else "COMBO" if (delta in (4, 5) or "combinación" in tecnica.lower() or "encadenada" in tecnica.lower() or "devolución" in tecnica.lower())
+                else "COMBO" if (delta in (4, 5, 6) or "combinación" in tecnica.lower() or "encadenada" in tecnica.lower() or "devolución" in tecnica.lower())
                 else "DIRECT_HEAD" if delta == 3
                 else "DIRECT_BODY" if delta == 2
                 else "PUNCH"
@@ -2929,8 +2938,8 @@ def refine_score_events_with_retro_window(
                     or (delta == 3 and auto_label == "DIRECT_HEAD" and kin.max_ankle_above_hip >= 0.0)
                     or (delta == 1 and auto_label == "PUNCH" and kin.max_wrist_ext >= 0.80 and kin.max_ankle_above_hip < 0.12)
                     or (delta == 4 and auto_label == "SPIN_BODY" and kin.has_real_spin and kin.spin_score >= 0.55)
-                    or (delta == 5 and auto_label == "SPIN_HEAD" and kin.has_real_spin and kin.spin_score >= 0.55)
-                    or (delta in (4, 5) and auto_label == "COMBO" and not kin.has_real_spin and kin.distinct_kicks >= 2)
+                    or (delta in (5, 6) and auto_label == "SPIN_HEAD" and kin.has_real_spin and kin.spin_score >= 0.55)
+                    or (delta in (4, 5, 6) and auto_label == "COMBO" and not kin.has_real_spin and kin.distinct_kicks >= 2)
                 )
             )
             is_dup_clip = bool(

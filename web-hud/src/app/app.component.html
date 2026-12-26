@@ -206,8 +206,15 @@
           </div>
         }
 
-        <!-- Capa HUD: Avatar animado de la técnica en la esquina inferior izquierda -->
+        <!-- Capa HUD: Avatar animado de la técnica (o par simultáneo) en la esquina inferior izquierda -->
         <div class="hud-overlay-corner">
+          @if (secondaryHudEvent(); as secEv) {
+            <app-technique-avatar
+              [event]="secEv"
+              [fading]="hudFadingOut()"
+              [formattedTime]="secEv.timestampVideo > 0 ? formatSeconds(secEv.timestampVideo) : ''"
+            ></app-technique-avatar>
+          }
           @for (ev of activeHudEvent() ? [activeHudEvent()!] : []; track hudRenderKey()) {
             <app-technique-avatar
               [event]="ev"

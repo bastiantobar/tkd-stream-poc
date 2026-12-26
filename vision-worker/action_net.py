@@ -40,7 +40,7 @@ KP_LEFT_ANKLE = 15
 KP_RIGHT_ANKLE = 16
 
 SEQ_LEN = 32
-FEATURE_DIM = 60
+FEATURE_DIM = 68
 
 ACTION_CLASSES: Tuple[str, ...] = (
     "DIRECT_BODY",  # Patada directa al peto (+2)
@@ -72,6 +72,94 @@ class KinematicsAnalysis:
     height_change: str = "NONE"  # "BODY_TO_HEAD" | "HEAD_TO_BODY" | "NONE"
     mixed_spin_combo: bool = False
     active_leg_sequence: str = ""
+    simultaneous_exchange: bool = False
+
+
+def stabilize_competitor_sequences(
+    chung_seq: np.ndarray,
+    hong_seq: np.ndarray,
+    kp_conf: float = 0.22,
+    max_gap: int = 3,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Estabiliza las trayectorias temporales de CHUNG y HONG durante choques simultáneos o clinches:
+    1) Detecta y corrige intercambios momentáneos de identidad CHUNG <-> HONG comparando continuidad
+       espacial de torsos (evita falsos giros y confusiones en acciones simultáneas).
+    2) Interpola linealmente oclusiones breves (1..3 frames) para que ni la cinemática ni
+       TkdTemporalNet reciban huecos de ceros en medio de un giro o encadenamiento.
+    """
+    if (
+        chung_seq is None
+        or hong_seq is None
+        or chung_seq.ndim != 3
+        or hong_seq.ndim != 3
+        or len(chung_seq) != len(hong_seq)
+        or len(chung_seq) < 3
+    ):
+        return chung_seq, hong_seq
+
+    c_out = chung_seq.copy().astype(np.float32)
+    h_out = hong_seq.copy().astype(np.float32)
+    n = len(c_out)
+
+    def _torso_center(kps: np.ndarray) -> Optional[np.ndarray]:
+        pts = [
+            kps[idx, :2]
+            for idx in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER, KP_LEFT_HIP, KP_RIGHT_HIP)
+            if kps[idx, 2] >= kp_conf
+        ]
+        if not pts:
+            return None
+        return np.mean(pts, axis=0)
+
+    def _torso_scale(kps: np.ndarray) -> float:
+        sh = [kps[idx, :2] for idx in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER) if kps[idx, 2] >= kp_conf]
+        hp = [kps[idx, :2] for idx in (KP_LEFT_HIP, KP_RIGHT_HIP) if kps[idx, 2] >= kp_conf]
+        if sh and hp:
+            return max(24.0, float(np.linalg.norm(np.mean(hp, axis=0) - np.mean(sh, axis=0))))
+        return 60.0
+
+    # 1) Corrección de swaps momentáneos de identidad en clinches / cruces simultáneos
+    prev_c = _torso_center(c_out[0])
+    prev_h = _torso_center(h_out[0])
+    for i in range(1, n):
+        cur_c = _torso_center(c_out[i])
+        cur_h = _torso_center(h_out[i])
+        if prev_c is not None and prev_h is not None and cur_c is not None and cur_h is not None:
+            keep_cost = float(np.linalg.norm(cur_c - prev_c) + np.linalg.norm(cur_h - prev_h))
+            swap_cost = float(np.linalg.norm(cur_c - prev_h) + np.linalg.norm(cur_h - prev_c))
+            scale = max(_torso_scale(c_out[i]), _torso_scale(h_out[i]))
+            # Solo intercambiar si el cruce es claramente un swap de etiqueta HSV (ganancia espacial fuerte)
+            if swap_cost + 0.55 * scale < keep_cost and swap_cost < 1.35 * scale:
+                tmp = c_out[i].copy()
+                c_out[i] = h_out[i]
+                h_out[i] = tmp
+                cur_c, cur_h = cur_h, cur_c
+        if cur_c is not None:
+            prev_c = cur_c
+        if cur_h is not None:
+            prev_h = cur_h
+
+    # 2) Interpolación lineal de huecos breves de oclusión (1..max_gap frames) por keypoint
+    def _fill_short_gaps(seq: np.ndarray) -> None:
+        for joint in range(17):
+            valid_idxs = [t for t in range(n) if seq[t, joint, 2] >= kp_conf]
+            if len(valid_idxs) < 2:
+                continue
+            for a, b in zip(valid_idxs, valid_idxs[1:]):
+                gap = b - a - 1
+                if 1 <= gap <= max_gap:
+                    p0 = seq[a, joint, :2]
+                    p1 = seq[b, joint, :2]
+                    c_interp = min(float(seq[a, joint, 2]), float(seq[b, joint, 2])) * 0.85
+                    for t in range(a + 1, b):
+                        alpha = (t - a) / float(b - a)
+                        seq[t, joint, :2] = p0 * (1.0 - alpha) + p1 * alpha
+                        seq[t, joint, 2] = max(float(seq[t, joint, 2]), c_interp)
+
+    _fill_short_gaps(c_out)
+    _fill_short_gaps(h_out)
+    return c_out, h_out
 
 
 @dataclass
@@ -117,12 +205,14 @@ def extract_sequence_features(
 ) -> np.ndarray:
     """
     Convierte una secuencia de poses [N, 17, 3] en un tensor invariante a cámara y escala
-    de forma [seq_len, 60] (coordenadas normalizadas al torso + confianzas + 9 canales biomecánicos).
+    de forma [seq_len, 68] (coordenadas normalizadas al torso + confianzas + 17 canales biomecánicos
+    optimizados para giros, devoluciones de misma pierna, encadenamientos alternos y puños).
     """
     seq = _resample_sequence(kps_seq, seq_len)
     feats = np.zeros((seq_len, FEATURE_DIM), dtype=np.float32)
 
     prev_s_dx = 0.0
+    prev_h_dx = 0.0
     prev_ankles = np.zeros((2, 2), dtype=np.float32)
     has_prev_ankles = False
 
@@ -148,6 +238,7 @@ def extract_sequence_features(
             sh_center = np.mean(sh_pts, axis=0)
             torso_h = float(np.linalg.norm(hip_center - sh_center))
         else:
+            sh_center = hip_center - np.array([0.0, 60.0], dtype=np.float32)
             torso_h = 0.0
 
         if torso_h < 12.0:
@@ -164,11 +255,14 @@ def extract_sequence_features(
         feats[t, :34] = norm_xy.reshape(-1)
         feats[t, 34:51] = conf
 
-        # 2) 9 canales biomecánicos explícitos de Taekwondo WT
+        # 2) 17 canales biomecánicos explícitos de Taekwondo WT
         # Nota: en coordenadas de imagen Y crece hacia abajo -> (-norm_y) es altura positiva hacia arriba
         l_ank_h = float(-norm_xy[KP_LEFT_ANKLE, 1]) if conf[KP_LEFT_ANKLE] >= kp_conf else -1.2
         r_ank_h = float(-norm_xy[KP_RIGHT_ANKLE, 1]) if conf[KP_RIGHT_ANKLE] >= kp_conf else -1.2
         max_ank_h = max(l_ank_h, r_ank_h)
+
+        l_knee_h = float(-norm_xy[KP_LEFT_KNEE, 1]) if conf[KP_LEFT_KNEE] >= kp_conf else -0.7
+        r_knee_h = float(-norm_xy[KP_RIGHT_KNEE, 1]) if conf[KP_RIGHT_KNEE] >= kp_conf else -0.7
 
         sh_y_norm = float(
             np.mean([-norm_xy[i, 1] for i in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER) if conf[i] >= kp_conf])
@@ -185,10 +279,12 @@ def extract_sequence_features(
         if conf[KP_LEFT_HIP] >= kp_conf and conf[KP_RIGHT_HIP] >= kp_conf:
             h_dx = float(norm_xy[KP_RIGHT_HIP, 0] - norm_xy[KP_LEFT_HIP, 0])
         else:
-            h_dx = 0.0
+            h_dx = prev_h_dx
 
         s_dx_vel = s_dx - prev_s_dx
+        h_dx_vel = h_dx - prev_h_dx
         prev_s_dx = s_dx
+        prev_h_dx = h_dx
 
         cur_ankles = np.stack([norm_xy[KP_LEFT_ANKLE], norm_xy[KP_RIGHT_ANKLE]], axis=0)
         if has_prev_ankles:
@@ -196,6 +292,8 @@ def extract_sequence_features(
             d_r = float(np.linalg.norm(cur_ankles[1] - prev_ankles[1])) if conf[KP_RIGHT_ANKLE] >= kp_conf else 0.0
             ank_speed = min(3.0, max(d_l, d_r))
         else:
+            d_l = 0.0
+            d_r = 0.0
             ank_speed = 0.0
         prev_ankles = cur_ankles
         has_prev_ankles = True
@@ -212,6 +310,15 @@ def extract_sequence_features(
         else:
             ank_spread_x = 0.0
 
+        # Orientación facial, inclinación de torso (patadas altas) y colapso de perfil (90° en giros)
+        sh_x_norm = float((sh_center[0] - hip_center[0]) / torso_h)
+        nose_x_norm = (
+            float(norm_xy[KP_NOSE, 0] - sh_x_norm)
+            if conf[KP_NOSE] >= kp_conf
+            else 0.0
+        )
+        profile_collapse = max(0.0, 1.0 - min(1.0, abs(s_dx) * 1.4))
+
         feats[t, 51] = l_ank_h
         feats[t, 52] = r_ank_h
         feats[t, 53] = max_ank_above_sh
@@ -221,6 +328,14 @@ def extract_sequence_features(
         feats[t, 57] = ank_speed
         feats[t, 58] = min(3.0, wrist_ext)
         feats[t, 59] = min(3.5, ank_spread_x)
+        feats[t, 60] = l_knee_h
+        feats[t, 61] = r_knee_h
+        feats[t, 62] = min(3.0, d_l)
+        feats[t, 63] = min(3.0, d_r)
+        feats[t, 64] = h_dx_vel
+        feats[t, 65] = float(np.clip(nose_x_norm, -2.0, 2.0))
+        feats[t, 66] = float(np.clip(sh_x_norm, -2.0, 2.0))
+        feats[t, 67] = profile_collapse
 
     return feats
 
@@ -356,39 +471,55 @@ def analyze_sequence_kinematics(
     max_hip = float(np.max(ankle_above_hip))
     max_sh = float(np.max(ankle_above_sh))
 
-    # Extraer TODOS los picos reales de patada (filtrando micro-jitter YOLO en la subida de un solo golpe):
-    # - Encadenada alterna (izq <-> der): separación >= 0.24s
-    # - Devolución con la misma pierna: separación >= 0.28s Y valle real de recámara (drop >= 0.18 torso_h)
-    kick_peaks: List[Tuple[int, float, str, str]] = []  # (idx, ts, leg, zone)
-    for i in range(n):
-        if ankle_above_hip[i] < 0.08:
-            continue
-        is_local_max = (i == 0 or ankle_above_hip[i] >= ankle_above_hip[i - 1]) and (
-            i == n - 1 or ankle_above_hip[i] >= ankle_above_hip[i + 1]
-        )
-        if not is_local_max:
-            continue
-        ts_i = float(timestamps[i])
-        leg_i = active_leg_arr[i] or "L"
-        leg_sh = float(left_ank_sh[i] if leg_i == "L" else right_ank_sh[i])
-        zone_i = "HEAD" if leg_sh >= -0.06 else "BODY"
+    # Extraer picos reales por CADA pierna de forma independiente (evita fusionar patadas
+    # encadenadas rápidas L <-> R en una meseta única) y filtrar micro-jitter YOLO:
+    # - Misma pierna (devolución / doble patada): separación >= 0.25s Y valle real (drop >= 0.16)
+    #   o cambio claro de altura (peto <-> cabeza).
+    # - Encadenada alterna (izq <-> der): separación >= 0.18s entre piernas distintas.
+    raw_leg_peaks: List[Tuple[int, float, str, str, float]] = []  # (idx, ts, leg, zone, height)
+    for leg_name, hip_arr, sh_arr in (("L", left_ank_hip, left_ank_sh), ("R", right_ank_hip, right_ank_sh)):
+        leg_peaks: List[Tuple[int, float, str, str, float]] = []
+        for i in range(n):
+            h_val = float(hip_arr[i])
+            if h_val < 0.08:
+                continue
+            is_local_max = (i == 0 or h_val >= float(hip_arr[i - 1])) and (
+                i == n - 1 or h_val >= float(hip_arr[i + 1])
+            )
+            if not is_local_max:
+                continue
+            ts_i = float(timestamps[i])
+            zone_i = "HEAD" if float(sh_arr[i]) >= -0.06 else "BODY"
+            if leg_peaks:
+                prev_idx, prev_ts, _, prev_zone, prev_h = leg_peaks[-1]
+                dt_prev = ts_i - prev_ts
+                if dt_prev < 0.25:
+                    if h_val > prev_h:
+                        leg_peaks[-1] = (i, ts_i, leg_name, zone_i, h_val)
+                    continue
+                valley = float(np.min(hip_arr[prev_idx : i + 1])) if i > prev_idx else h_val
+                drop = min(prev_h, h_val) - valley
+                changed_zone = zone_i != prev_zone and abs(h_val - prev_h) >= 0.18
+                if drop < 0.16 and not changed_zone:
+                    if h_val > prev_h:
+                        leg_peaks[-1] = (i, ts_i, leg_name, zone_i, h_val)
+                    continue
+            leg_peaks.append((i, ts_i, leg_name, zone_i, h_val))
+        raw_leg_peaks.extend(leg_peaks)
+
+    raw_leg_peaks.sort(key=lambda p: p[1])
+    kick_peaks: List[Tuple[int, float, str, str]] = []
+    for idx_i, ts_i, leg_i, zone_i, h_i in raw_leg_peaks:
         if kick_peaks:
             prev_idx, prev_ts, prev_leg, _ = kick_peaks[-1]
             dt_prev = ts_i - prev_ts
-            min_sep = 0.28 if prev_leg == leg_i else 0.24
+            min_sep = 0.25 if prev_leg == leg_i else 0.18
             if dt_prev < min_sep:
-                if ankle_above_hip[i] > ankle_above_hip[prev_idx]:
-                    kick_peaks[-1] = (i, ts_i, leg_i, zone_i)
+                prev_h = float(left_ank_hip[prev_idx] if prev_leg == "L" else right_ank_hip[prev_idx])
+                if h_i > prev_h:
+                    kick_peaks[-1] = (idx_i, ts_i, leg_i, zone_i)
                 continue
-            if prev_leg == leg_i:
-                leg_series = left_ank_hip if leg_i == "L" else right_ank_hip
-                valley = float(np.min(leg_series[prev_idx : i + 1])) if i > prev_idx else ankle_above_hip[i]
-                drop = min(float(leg_series[prev_idx]), float(leg_series[i])) - valley
-                if drop < 0.18:
-                    if ankle_above_hip[i] > ankle_above_hip[prev_idx]:
-                        kick_peaks[-1] = (i, ts_i, leg_i, zone_i)
-                    continue
-        kick_peaks.append((i, ts_i, leg_i, zone_i))
+        kick_peaks.append((idx_i, ts_i, leg_i, zone_i))
 
     distinct_kicks = len(kick_peaks)
     same_leg_chain = False
@@ -399,7 +530,7 @@ def analyze_sequence_kinematics(
     if len(kick_peaks) >= 2:
         for p1, p2 in zip(kick_peaks, kick_peaks[1:]):
             dt = p2[1] - p1[1]
-            if dt <= 1.35:
+            if dt <= 1.45:
                 if p1[2] == p2[2]:
                     same_leg_chain = True
                 else:
@@ -409,18 +540,20 @@ def analyze_sequence_kinematics(
                 elif p1[3] == "HEAD" and p2[3] == "BODY" and height_change == "NONE":
                     height_change = "HEAD_TO_BODY"
 
-    # Detección robusta de giro real de torso (180°/360°) DURANTE el golpe ([-0.48s, +0.30s] del pico):
-    # Usa filtro mediana de 3 frames para eliminar swaps instantáneos de hombros/caderas de YOLO-pose
-    # (que antes disparaban falsos giros en patadas directas y puños).
-    def _measure_inversion(dx_series: List[Tuple[int, float]]) -> Tuple[bool, float]:
+    # Detección robusta de giro real de torso (180°/360°) evaluada alrededor de CADA pico de patada
+    # (captura tanto giros puros Dwit/Momdollyo como combos directa + giro en el 2º golpe).
+    def _measure_inversion_around(
+        dx_series: List[Tuple[int, float]],
+        center_ts: float,
+    ) -> Tuple[bool, float]:
         local_vals = [
             val
             for idx, val in dx_series
-            if (impact_ts - 0.65) <= timestamps[idx] <= (impact_ts + 0.40)
+            if (center_ts - 0.85) <= timestamps[idx] <= (center_ts + 0.45)
         ]
         if len(local_vals) < 4:
             return False, 0.0
-        # Filtro mediana de 3 puntos para anular intercambios aislados izq/der de 1 frame
+        # Filtro mediana de 3 puntos para anular swaps aislados de 1 frame
         smoothed: List[float] = []
         for k in range(len(local_vals)):
             lo = max(0, k - 1)
@@ -428,24 +561,72 @@ def analyze_sequence_kinematics(
             smoothed.append(float(np.median(local_vals[lo:hi])))
         mn, mx = min(smoothed), max(smoothed)
         sweep = mx - mn
-        # Inversión real de 180°/360° sostenida (no un simple giro de cadera de 60° de patada directa)
-        flipped = mn <= -0.16 and mx >= 0.16 and sweep >= 0.50
-        score = min(1.0, max(0.0, (sweep - 0.25) / 0.75)) if (mn < -0.10 and mx > 0.10) else 0.0
+        cum_path = sum(abs(b - a) for a, b in zip(smoothed, smoothed[1:]))
+        passed_profile = min(abs(v) for v in smoothed) <= 0.14
+        # Inversión real 180°/360° o barrido rotacional acumulado con colapso de perfil (Dwit Chagi lateral)
+        flipped = (
+            (mn <= -0.15 and mx >= 0.15 and sweep >= 0.48)
+            or (mn <= -0.10 and mx >= 0.10 and passed_profile and cum_path >= 0.85)
+        )
+        score = min(1.0, max(0.0, (sweep - 0.22) / 0.72)) if (mn < -0.09 and mx > 0.09) else 0.0
+        if passed_profile and cum_path >= 0.85 and (mn < -0.09 and mx > 0.09):
+            score = max(score, min(1.0, (cum_path - 0.45) / 0.90))
         return flipped, score
 
-    sh_flip, sh_score = _measure_inversion(shoulder_dxs)
-    hip_flip, hip_score = _measure_inversion(hip_dxs)
-    spin_score = round(0.55 * sh_score + 0.45 * hip_score, 3)
+    spin_centers = [p[1] for p in kick_peaks] if kick_peaks else [impact_ts]
+    best_sh_flip, best_sh_score = False, 0.0
+    best_hip_flip, best_hip_score = False, 0.0
+    best_spin_score = 0.0
+    for center_t in spin_centers:
+        sf, ss = _measure_inversion_around(shoulder_dxs, center_t)
+        hf, hs = _measure_inversion_around(hip_dxs, center_t)
+        sc = 0.55 * ss + 0.45 * hs
+        if sc >= best_spin_score:
+            best_spin_score = sc
+            best_sh_flip, best_sh_score = sf, ss
+            best_hip_flip, best_hip_score = hf, hs
+
+    spin_score = round(best_spin_score, 3)
     # Solo considerar giro real si efectivamente hubo una patada (tobillo elevado >= 0.02)
     has_real_spin = bool(
         max_hip >= 0.02
         and (
-            (sh_flip and (hip_flip or hip_score >= 0.30))
-            or (hip_flip and sh_score >= 0.35)
-            or (sh_flip and sh_score >= 0.78)
+            (best_sh_flip and (best_hip_flip or best_hip_score >= 0.28))
+            or (best_hip_flip and best_sh_score >= 0.32)
+            or (best_sh_flip and best_sh_score >= 0.74)
         )
     )
     mixed_spin_combo = bool(distinct_kicks >= 2 and has_real_spin)
+
+    # Detección de intercambio simultáneo: el rival también lanza patada o puño en ±0.45s del impacto
+    simultaneous_exchange = False
+    if opp_kps_seq is not None and len(opp_kps_seq) == n:
+        opp_active_frames = 0
+        for i in range(n):
+            if abs(float(timestamps[i]) - impact_ts) > 0.45:
+                continue
+            okps = opp_kps_seq[i]
+            oconf = okps[:, 2]
+            osh = [okps[j, :2] for j in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER) if oconf[j] >= kp_conf]
+            ohp = [okps[j, :2] for j in (KP_LEFT_HIP, KP_RIGHT_HIP) if oconf[j] >= kp_conf]
+            if not osh or not ohp:
+                continue
+            osh_c = np.mean(osh, axis=0)
+            ohp_c = np.mean(ohp, axis=0)
+            o_torso = max(18.0, float(np.linalg.norm(ohp_c - osh_c)))
+            opp_kicking = any(
+                oconf[a] >= kp_conf and ((float(ohp_c[1]) - float(okps[a, 1])) / o_torso) >= 0.08
+                for a in (KP_LEFT_ANKLE, KP_RIGHT_ANKLE)
+            )
+            opp_punching = any(
+                oconf[s] >= kp_conf
+                and oconf[w] >= kp_conf
+                and (float(np.linalg.norm(okps[w, :2] - okps[s, :2])) / o_torso) >= 0.85
+                for s, w in ((KP_LEFT_SHOULDER, KP_LEFT_WRIST), (KP_RIGHT_SHOULDER, KP_RIGHT_WRIST))
+            )
+            if opp_kicking or opp_punching:
+                opp_active_frames += 1
+        simultaneous_exchange = opp_active_frames >= 2
 
     max_wrist = float(np.max(wrist_exts)) if len(wrist_exts) > 0 else 0.0
     if max_sh >= -0.05:
@@ -473,6 +654,7 @@ def analyze_sequence_kinematics(
         height_change=height_change,
         mixed_spin_combo=mixed_spin_combo,
         active_leg_sequence=active_leg_seq,
+        simultaneous_exchange=simultaneous_exchange,
     )
 
 
@@ -614,15 +796,17 @@ if nn is not None:
 
     class TkdTemporalNet(nn.Module):
         """
-        Red Neuronal Temporal ligera (Multi-scale 1D-CNN + BiGRU + Temporal Attention Pooling).
-        ~82K parámetros (~330 KB), inferencia < 1 ms en CPU.
+        Red Neuronal Temporal v2 (Multi-Scale 1D-CNN k=3/5/7 + Squeeze-Excitation +
+        BiGRU 2 capas + Multi-Head Temporal Attention Pooling).
+        ~210K parámetros (~840 KB), inferencia ~1 ms en CPU.
+        Optimizada para distinguir giros 180°/360°, combos encadenados y choques simultáneos.
         """
 
         def __init__(
             self,
             in_features: int = FEATURE_DIM,
             num_classes: int = len(ACTION_CLASSES),
-            dropout: float = 0.20,
+            dropout: float = 0.22,
         ):
             super().__init__()
             self.conv3 = nn.Sequential(
@@ -635,40 +819,63 @@ if nn is not None:
                 nn.BatchNorm1d(32),
                 nn.GELU(),
             )
+            self.conv7 = nn.Sequential(
+                nn.Conv1d(in_features, 32, kernel_size=7, padding=3),
+                nn.BatchNorm1d(32),
+                nn.GELU(),
+            )
+            # Squeeze-and-Excitation para ponderar canales cinemáticos clave (giro vs pierna vs puño)
+            self.se = nn.Sequential(
+                nn.AdaptiveAvgPool1d(1),
+                nn.Conv1d(96, 24, kernel_size=1),
+                nn.GELU(),
+                nn.Conv1d(24, 96, kernel_size=1),
+                nn.Sigmoid(),
+            )
             self.conv_fuse = nn.Sequential(
-                nn.Conv1d(64, 64, kernel_size=3, padding=1),
-                nn.BatchNorm1d(64),
+                nn.Conv1d(96, 96, kernel_size=3, padding=1),
+                nn.BatchNorm1d(96),
                 nn.GELU(),
                 nn.Dropout(dropout),
             )
             self.bigru = nn.GRU(
-                input_size=64,
-                hidden_size=48,
-                num_layers=1,
+                input_size=96,
+                hidden_size=64,
+                num_layers=2,
                 batch_first=True,
                 bidirectional=True,
+                dropout=dropout,
             )
-            self.attn = nn.Sequential(
-                nn.Linear(96, 32),
+            # Atención temporal dual (captura tanto el instante de impacto como el giro/recámara previa)
+            self.attn_a = nn.Sequential(
+                nn.Linear(128, 48),
                 nn.Tanh(),
-                nn.Linear(32, 1),
+                nn.Linear(48, 1),
+            )
+            self.attn_b = nn.Sequential(
+                nn.Linear(128, 48),
+                nn.Tanh(),
+                nn.Linear(48, 1),
             )
             self.head = nn.Sequential(
-                nn.Linear(96, 48),
+                nn.Linear(256, 80),
                 nn.GELU(),
                 nn.Dropout(dropout),
-                nn.Linear(48, num_classes),
+                nn.Linear(80, num_classes),
             )
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             # x: [B, T, F] -> [B, F, T] para Conv1d
             xt = x.transpose(1, 2)
-            h = torch.cat([self.conv3(xt), self.conv5(xt)], dim=1)
+            h = torch.cat([self.conv3(xt), self.conv5(xt), self.conv7(xt)], dim=1)
+            h = h * self.se(h)
             h = self.conv_fuse(h) + h
-            seq_out, _ = self.bigru(h.transpose(1, 2))  # [B, T, 96]
-            weights = torch.softmax(self.attn(seq_out), dim=1)  # [B, T, 1]
-            pooled = torch.sum(seq_out * weights, dim=1)  # [B, 96]
-            return self.head(pooled)
+            seq_out, _ = self.bigru(h.transpose(1, 2))  # [B, T, 128]
+            wa = torch.softmax(self.attn_a(seq_out), dim=1)
+            wb = torch.softmax(self.attn_b(seq_out), dim=1)
+            pooled_a = torch.sum(seq_out * wa, dim=1)
+            pooled_b = torch.sum(seq_out * wb, dim=1)
+            return self.head(torch.cat([pooled_a, pooled_b], dim=1))
 
 
 class ActionNetInference:
@@ -779,11 +986,13 @@ def resolve_technique_classification(
     opponent_gamjeom_total: Optional[int] = None,
     referee_signal: Optional[RefereeSignalAnalysis] = None,
     recent_spin_bonus_candidate: bool = False,
+    simultaneous_exchange: bool = False,
 ) -> Tuple[str, str]:
     """
-    Fusión completa entre marcador oficial WT/Daedo (delta 1..5), contador Gam-jeom del rival,
-    señal gestual del árbitro central, red neuronal temporal (TkdTemporalNet) y cinemática avanzada:
-      - Giros reales (incluyendo Dwit Chagui lateral y bono técnico +2 dividido de Daedo).
+    Fusión completa entre marcador oficial WT/Daedo (delta 1..6), contador Gam-jeom del rival,
+    señal gestual del árbitro central, red neuronal temporal (TkdTemporalNet v2) y cinemática avanzada:
+      - Intercambios simultáneos (ambos atletas atacando o puntuando en el mismo cruce).
+      - Giros reales (incluyendo Dwit Chagui lateral, 360° y bono técnico +2 dividido de Daedo).
       - Acciones complejas: devolución con la misma pierna, cambios de altura (peto ↔ cabeza),
         patadas encadenadas alternas y giros mezclados en combinación.
     """
@@ -797,6 +1006,10 @@ def resolve_technique_classification(
     alternating_chain = bool(kinematics is not None and kinematics.alternating_chain)
     height_change = kinematics.height_change if kinematics is not None else "NONE"
     mixed_spin_combo = bool(kinematics is not None and kinematics.mixed_spin_combo)
+    is_simultaneous = bool(
+        simultaneous_exchange or (kinematics is not None and kinematics.simultaneous_exchange)
+    )
+    sim_prefix = "Intercambio simultáneo · " if is_simultaneous else ""
     gj_delta = max(int(gamjeom_delta), 1 if gamjeom_active else 0)
     gj_total = opponent_gamjeom_total
     ref_gamjeom = bool(referee_signal is not None and referee_signal.gamjeom_signal)
@@ -918,7 +1131,7 @@ def resolve_technique_classification(
             )
         return (
             "Patada al peto",
-            f"Patada directa válida al peto (+2 pts) confirmada en el impacto y marcador oficial "
+            f"{sim_prefix}Patada directa válida al peto (+2 pts, Art. 12 WT) confirmada en el impacto y marcador oficial "
             f"(marcador: {new_total}).",
         )
 
@@ -927,7 +1140,7 @@ def resolve_technique_classification(
             ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
             return (
                 "Patada al peto + Gam-jeom",
-                f"Patada al peto (+2) más penalización (Gam-jeom) a {opponent} (+1){ref_confirm} = +3 puntos "
+                f"{sim_prefix}Patada al peto (+2) más penalización (Gam-jeom) a {opponent} (+1){ref_confirm} = +3 puntos "
                 f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
             )
         # Regla oficial WT: un +3 limpio es Patada a la cabeza directa; solo se marca como
@@ -935,19 +1148,19 @@ def resolve_technique_classification(
         if spin_confirmed and nn_spin_ratio >= 0.78 and spin_score >= 0.30:
             return (
                 "Patada con giro a la cabeza",
-                f"Patada giratoria válida al casco (+3 pts; +5 si los jueces suman bono técnico) "
+                f"{sim_prefix}Patada giratoria válida al casco (+3 pts; +5/+6 con bono técnico, Art. 12 WT) "
                 f"confirmada por red neuronal y rotación de torso (marcador: {new_total}).",
             )
         if nn_says_combo and same_leg_chain and height_change == "BODY_TO_HEAD":
             return (
                 "Devolución misma pierna · cambio de altura",
-                f"Acción compleja con la misma pierna sin bajar el pie: cambio de altura (peto → cabeza, +3 pts) "
+                f"{sim_prefix}Acción compleja con la misma pierna sin bajar el pie: cambio de altura (peto → cabeza, +3 pts, Art. 12 WT) "
                 f"(marcador: {new_total}).",
             )
         if nn_says_combo and alternating_chain and height_change == "BODY_TO_HEAD":
             return (
                 "Encadenada con cambio de altura",
-                f"Patadas encadenadas con cambio de altura (peto → cabeza, +3 pts) "
+                f"{sim_prefix}Patadas encadenadas con cambio de altura (peto → cabeza, +3 pts, Art. 12 WT) "
                 f"confirmada por el marcador oficial (marcador: {new_total}).",
             )
         clear_body_plus_punch = bool(
@@ -961,12 +1174,12 @@ def resolve_technique_classification(
         if clear_body_plus_punch:
             return (
                 "Combinación peto + puño",
-                f"Combinación puntuable (+3 pts: patada al peto + puño) confirmada en video y marcador oficial "
+                f"{sim_prefix}Combinación puntuable (+3 pts: patada al peto + puño, Art. 12 WT) confirmada en video y marcador oficial "
                 f"(marcador: {new_total}).",
             )
         return (
             "Patada a la cabeza",
-            f"Patada directa válida al casco (+3 pts) confirmada en el impacto y marcador oficial "
+            f"{sim_prefix}Patada directa válida al casco (+3 pts, Art. 12 WT) confirmada en el impacto y marcador oficial "
             f"(marcador: {new_total}).",
         )
 
@@ -975,63 +1188,69 @@ def resolve_technique_classification(
             ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
             return (
                 "Cabeza + Gam-jeom",
-                f"Patada directa al casco (+3) más penalización a {opponent} (+1){ref_confirm} = +4 puntos "
+                f"{sim_prefix}Patada directa al casco (+3) más penalización a {opponent} (+1){ref_confirm} = +4 puntos "
                 f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
             )
         if mixed_spin_combo:
             return (
                 "Combinación con giro encadenado",
-                f"Acción compleja encadenada mezclando patada directa y técnica de giro al peto (+4 pts) "
+                f"{sim_prefix}Acción compleja encadenada mezclando patada directa y técnica de giro al peto (+4 pts, Art. 12 WT) "
                 f"(marcador: {new_total}).",
             )
         if spin_confirmed:
             return (
                 "Patada con giro al peto",
-                f"Patada giratoria válida al peto (+4 pts) con rotación de torso confirmada "
+                f"{sim_prefix}Patada giratoria válida al peto (+4 pts: +2 base +2 bono técnico, Art. 12 WT) con rotación de torso confirmada "
                 f"(marcador: {new_total}).",
             )
         if same_leg_chain:
             return (
                 "Doble acción misma pierna al peto",
-                f"Dos impactos válidos al peto (+4 pts) con devolución rápida de la misma pierna "
+                f"{sim_prefix}Dos impactos válidos al peto (+4 pts, Art. 12 WT) con devolución rápida de la misma pierna "
                 f"(marcador: {new_total}).",
             )
         if alternating_chain:
             return (
                 "Patadas encadenadas al peto",
-                f"Dos patadas encadenadas rápidas (izq ↔ der) al peto (+4 pts) "
+                f"{sim_prefix}Dos patadas encadenadas rápidas (izq ↔ der) al peto (+4 pts, Art. 12 WT) "
                 f"(marcador: {new_total}).",
             )
         if valid_pose:
             return (
                 "Doble patada al peto",
-                f"Combinación rápida sin giro (+4 pts: doble impacto al peto o cabeza + puño) "
+                f"{sim_prefix}Combinación rápida sin giro (+4 pts: doble impacto al peto o cabeza + puño, Art. 12 WT) "
                 f"confirmada por el marcador oficial (marcador: {new_total}).",
             )
         return (
             "Combinación (+4 pts)",
-            f"Acción puntuable de +4 pts confirmada por el marcador oficial (marcador: {new_total}).",
+            f"{sim_prefix}Acción puntuable de +4 pts confirmada por el marcador oficial (marcador: {new_total}).",
         )
 
-    if delta == 5:
-        if gj_delta == 1 and spin_confirmed:
+    if delta in (5, 6):
+        if delta == 5 and gj_delta == 1 and spin_confirmed:
             ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
             return (
                 "Giro al peto + Gam-jeom",
-                f"Patada con giro al peto (+4) más penalización a {opponent} (+1){ref_confirm} = +5 puntos "
+                f"{sim_prefix}Patada con giro al peto (+4) más penalización a {opponent} (+1){ref_confirm} = +5 puntos "
                 f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
             )
         if mixed_spin_combo:
             return (
                 "Combinación con giro encadenado",
-                f"Acción compleja encadenada mezclando patada directa y giro al casco (+5 pts) "
+                f"{sim_prefix}Acción compleja encadenada mezclando patada directa y giro al casco (+{delta} pts, Art. 12 WT) "
                 f"(marcador: {new_total}).",
             )
         if spin_confirmed:
             return (
                 "Patada con giro a la cabeza",
-                f"Patada giratoria válida al casco (+5 pts) con rotación de torso confirmada "
+                f"{sim_prefix}Patada giratoria válida al casco (+{delta} pts, Art. 12 WT) con rotación de torso confirmada "
                 f"(marcador: {new_total}).",
+            )
+        if delta == 6 and valid_pose:
+            return (
+                "Doble patada a la cabeza" if ankle_near_head else "Combinación de alto puntaje",
+                f"{sim_prefix}Combinación encadenada de alto puntaje (+6 pts, Art. 12 WT) "
+                f"confirmada por el marcador oficial (marcador: {new_total}).",
             )
         if valid_pose:
             combo_detail = (
@@ -1043,15 +1262,15 @@ def resolve_technique_classification(
             )
             return (
                 "Combinación peto + cabeza",
-                f"Combinación rápida {combo_detail} confirmada por el marcador oficial (marcador: {new_total}).",
+                f"{sim_prefix}Combinación rápida {combo_detail} confirmada por el marcador oficial (marcador: {new_total}).",
             )
         return (
-            "Combinación (+5 pts)",
-            f"Acción puntuable de +5 pts confirmada por el marcador oficial (marcador: {new_total}).",
+            f"Combinación (+{delta} pts)",
+            f"{sim_prefix}Acción puntuable de +{delta} pts confirmada por el marcador oficial (marcador: {new_total}).",
         )
 
     return (
         "Combinación puntuable",
-        f"Acciones válidas consecutivas (+{delta} pts) confirmadas por el marcador oficial "
+        f"{sim_prefix}Acciones válidas consecutivas (+{delta} pts, Art. 12 WT) confirmadas por el marcador oficial "
         f"(marcador: {new_total}).",
     )

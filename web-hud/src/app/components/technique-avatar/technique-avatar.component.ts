@@ -23,8 +23,35 @@ export class TechniqueAvatarComponent {
     return this.event.competidor === 'CHUNG';
   }
 
-  get gearFill(): string {
+  get isSimultaneous(): boolean {
+    return (this.event.explicacion || '').toLowerCase().includes('simultáneo');
+  }
+
+  get isChained(): boolean {
+    const t = `${this.event.tecnica || ''} ${this.event.explicacion || ''}`.toLowerCase();
+    return (
+      t.includes('encadenada') ||
+      t.includes('devolución') ||
+      t.includes('combinación') ||
+      t.includes('doble')
+    );
+  }
+
+  get contextTag(): string | null {
+    if (this.isSimultaneous) return 'SIMULTÁNEO';
+    if (this.meta.visualType === 'SPIN_HEAD' || this.meta.visualType === 'SPIN_BODY') {
+      return 'GIRO TÉCNICO';
+    }
+    if (this.isChained) return 'ENCADENADA';
+    return null;
+  }
+
+  get gearMain(): string {
     return this.isChung ? '#2563eb' : '#e11d48';
+  }
+
+  get gearDark(): string {
+    return this.isChung ? '#1e3a8a' : '#881337';
   }
 
   get gearBright(): string {
@@ -32,7 +59,7 @@ export class TechniqueAvatarComponent {
   }
 
   get oppFill(): string {
-    return this.isChung ? 'rgba(225, 29, 72, 0.35)' : 'rgba(37, 99, 235, 0.35)';
+    return this.isChung ? 'rgba(244, 63, 94, 0.22)' : 'rgba(56, 189, 248, 0.22)';
   }
 
   get oppStroke(): string {

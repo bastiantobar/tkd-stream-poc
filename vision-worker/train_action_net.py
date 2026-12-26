@@ -86,12 +86,19 @@ def augment_keypoints_sequence(kps: np.ndarray, rng: np.random.Generator) -> np.
             warped[:, col] = np.interp(dst, src, flat[:, col])
         out = warped.reshape(n, 17, 3)
 
-    # 3) Ruido gaussiano realista de detector de pose + dropout aleatorio de algún keypoint
+    # 3) Ruido gaussiano realista de detector de pose + dropout aleatorio + oclusiones breves de clinch
     noise_xy = rng.normal(0.0, rng.uniform(1.0, 3.5), size=(n, 17, 2)).astype(np.float32)
     out[:, :, :2] += noise_xy
     if rng.random() < 0.25:
         drop_joint = int(rng.integers(0, 17))
         out[:, drop_joint, 2] *= float(rng.uniform(0.0, 0.2))
+    # Simular oclusión breve de 1-2 frames en cruces simultáneos (hombro/tobillo tapado)
+    if rng.random() < 0.30 and n >= 8:
+        t0 = int(rng.integers(2, n - 3))
+        occ_len = int(rng.integers(1, 3))
+        occ_joints = rng.choice([KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER, KP_LEFT_ANKLE, KP_RIGHT_ANKLE], size=2, replace=False)
+        for j in occ_joints:
+            out[t0 : t0 + occ_len, int(j), 2] = 0.05
 
     return out
 
@@ -117,10 +124,11 @@ def _synthesize_single_sequence(
     peak_t = float(rng.uniform(0.35, 0.72))
     kick_width = float(rng.uniform(0.11, 0.19))
     use_right_leg = bool(rng.random() < 0.5)
-    # Variantes realistas para COMBO: 0=devolución misma pierna + cambio altura, 1=encadenada alterna L->R, 2=directa + giro
-    combo_variant = int(rng.integers(0, 3)) if cls_name == "COMBO" else -1
-    # Variante lateral (Dwit Chagui de costado) para giros
+    # Variantes realistas para COMBO: 0=devolución misma pierna + cambio altura, 1=encadenada alterna L->R, 2=directa + giro, 3=triple encadenada rápida
+    combo_variant = int(rng.integers(0, 4)) if cls_name == "COMBO" else -1
+    # Variante lateral (Dwit Chagui de costado) o tornado 360° para giros
     side_spin = bool(cls_name in ("SPIN_BODY", "SPIN_HEAD") and rng.random() < 0.45)
+    full_360_spin = bool(cls_name in ("SPIN_BODY", "SPIN_HEAD") and not side_spin and rng.random() < 0.35)
 
     for i in range(n_frames):
         u = i / float(max(1, n_frames - 1))
@@ -135,7 +143,8 @@ def _synthesize_single_sequence(
         # - Combo mixto (combo_variant == 2): patada directa inicial + giro en la segunda acción
         if cls_name in ("SPIN_BODY", "SPIN_HEAD"):
             spin_prog = 1.0 / (1.0 + math.exp(-14.0 * (u - (peak_t - 0.06))))
-            yaw = spin_prog * math.pi * float(rng.uniform(0.95, 1.65))
+            yaw_mult = float(rng.uniform(1.75, 2.15)) if full_360_spin else float(rng.uniform(0.95, 1.65))
+            yaw = spin_prog * math.pi * yaw_mult
             width_scale = 0.38 if side_spin else 0.55
             s_half = stance_w * width_scale * math.cos(yaw) * facing
             h_half = stance_w * (width_scale * 0.85) * math.cos(yaw - 0.18) * facing
@@ -183,6 +192,16 @@ def _synthesize_single_sequence(
                     frame_right_leg = not use_right_leg
                 is_head_phase = ext2 >= ext1 and rng.random() < 0.65
                 target_y = (sh_y - torso_h * 0.22) if is_head_phase else (hip_y - torso_h * 0.45)
+            elif combo_variant == 3:
+                # Encadenada rápida de 3 golpes alternos (peto -> peto -> cabeza)
+                pa, pb, pc = 0.22, 0.50, 0.78
+                ea = math.exp(-0.5 * ((u - pa) / (kick_width * 0.62)) ** 2)
+                eb = math.exp(-0.5 * ((u - pb) / (kick_width * 0.62)) ** 2)
+                ec = math.exp(-0.5 * ((u - pc) / (kick_width * 0.62)) ** 2)
+                kick_ext = max(ea, eb, ec)
+                if eb >= ea and eb >= ec:
+                    frame_right_leg = not use_right_leg
+                target_y = (sh_y - torso_h * 0.22) if (ec >= ea and ec >= eb) else (hip_y - torso_h * 0.44)
             else:
                 # Patada directa + giro encadenado
                 kick_ext = max(ext1, ext2)
@@ -226,8 +245,11 @@ def _synthesize_single_sequence(
             kps[i, KP_LEFT_KNEE, :2] = [kick_knee_x, kick_knee_y]
             kps[i, KP_LEFT_ANKLE, :2] = [kick_ank_x, kick_ank_y]
 
-    # Ruido realista de inferencia YOLO-pose
+    # Ruido realista de inferencia YOLO-pose + simulaciones ocasionales de oclusión de cruce simultáneo
     kps[:, :, :2] += rng.normal(0.0, 2.2, size=(n_frames, 17, 2)).astype(np.float32)
+    if rng.random() < 0.25 and n_frames >= 10:
+        t_occ = int(rng.integers(2, n_frames - 3))
+        kps[t_occ : t_occ + 2, KP_LEFT_SHOULDER, 2] = 0.08
     return kps
 
 
@@ -293,8 +315,8 @@ def train(
     out_path: Path,
     dataset_dir: Optional[Path] = None,
     labels_path: Optional[Path] = None,
-    synthetic_per_class: int = 320,
-    epochs: int = 24,
+    synthetic_per_class: int = 480,
+    epochs: int = 28,
     batch_size: int = 48,
     lr: float = 1.5e-3,
     seed: int = 42,
@@ -417,8 +439,8 @@ def main() -> None:
     parser.add_argument("--dataset", type=str, default="", help="Carpeta con clips .npz reales.")
     parser.add_argument("--labels", type=str, default="", help="Archivo labels.json de etiquetas revisadas.")
     parser.add_argument("--out", type=str, default=str(DEFAULT_MODEL_PATH), help="Ruta de salida .pt.")
-    parser.add_argument("--synthetic", type=int, default=320, help="Muestras sintéticas por clase.")
-    parser.add_argument("--epochs", type=int, default=24, help="Épocas de entrenamiento.")
+    parser.add_argument("--synthetic", type=int, default=480, help="Muestras sintéticas por clase.")
+    parser.add_argument("--epochs", type=int, default=28, help="Épocas de entrenamiento.")
     args = parser.parse_args()
 
     train(

@@ -3,39 +3,52 @@
 }
 
 .avatar-hud-card {
+  position: relative;
   display: flex;
   align-items: stretch;
-  width: min(620px, calc(100vw - 44px));
-  border-radius: 18px;
+  width: min(670px, calc(100vw - 44px));
+  border-radius: 20px;
   overflow: hidden;
-  backdrop-filter: blur(22px);
-  animation: avatarCardIn 0.34s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  backdrop-filter: blur(24px);
+  animation: avatarCardIn 0.36s cubic-bezier(0.16, 1, 0.3, 1) forwards;
   transition: opacity 0.42s ease, transform 0.42s ease;
 }
 
+.avatar-hud-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 20px;
+  pointer-events: none;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.16) inset;
+}
+
 .avatar-hud-card.avatar-chung {
-  background: linear-gradient(128deg, rgba(14, 34, 88, 0.94) 0%, rgba(7, 13, 32, 0.93) 100%);
-  border: 1px solid rgba(56, 189, 248, 0.68);
+  background: linear-gradient(125deg, rgba(13, 35, 92, 0.95) 0%, rgba(7, 13, 32, 0.94) 68%, rgba(12, 24, 58, 0.94) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.72);
   box-shadow:
-    0 20px 52px rgba(0, 0, 0, 0.65),
-    0 0 36px rgba(37, 99, 235, 0.38);
+    0 24px 60px rgba(0, 0, 0, 0.7),
+    0 0 42px rgba(37, 99, 235, 0.42);
 }
 
 .avatar-hud-card.avatar-hong {
-  background: linear-gradient(128deg, rgba(96, 15, 34, 0.94) 0%, rgba(28, 8, 17, 0.93) 100%);
-  border: 1px solid rgba(251, 113, 133, 0.68);
+  background: linear-gradient(125deg, rgba(102, 14, 34, 0.95) 0%, rgba(28, 7, 16, 0.94) 68%, rgba(62, 11, 26, 0.94) 100%);
+  border: 1px solid rgba(251, 113, 133, 0.72);
   box-shadow:
-    0 20px 52px rgba(0, 0, 0, 0.65),
-    0 0 36px rgba(225, 29, 72, 0.38);
+    0 24px 60px rgba(0, 0, 0, 0.7),
+    0 0 42px rgba(225, 29, 72, 0.42);
 }
 
 .avatar-hud-card.avatar-gamjeom {
-  border-color: rgba(250, 204, 21, 0.72);
+  border-color: rgba(250, 204, 21, 0.78);
+  box-shadow:
+    0 24px 60px rgba(0, 0, 0, 0.7),
+    0 0 38px rgba(245, 158, 11, 0.32);
 }
 
 .avatar-hud-card.avatar-fading {
   opacity: 0;
-  transform: translateY(12px) scale(0.97);
+  transform: translateY(14px) scale(0.97);
 }
 
 .avatar-accent-rail {
@@ -44,36 +57,58 @@
 }
 
 .avatar-chung .avatar-accent-rail {
-  background: linear-gradient(180deg, #38bdf8, #2563eb);
+  background: linear-gradient(180deg, #7dd3fc, #38bdf8 45%, #2563eb);
 }
 
 .avatar-hong .avatar-accent-rail {
-  background: linear-gradient(180deg, #fb7185, #e11d48);
+  background: linear-gradient(180deg, #fda4af, #fb7185 45%, #e11d48);
 }
 
 .avatar-gamjeom .avatar-accent-rail {
-  background: linear-gradient(180deg, #fde047, #f59e0b);
+  background: linear-gradient(180deg, #fef08a, #f59e0b);
 }
 
-/* Escenario visual del avatar */
+/* Escenario visual premium del avatar */
 .avatar-stage {
   position: relative;
-  width: 152px;
+  width: 184px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 8px 6px 24px;
-  background: radial-gradient(circle at 52% 45%, rgba(255, 255, 255, 0.08) 0%, rgba(4, 8, 20, 0.55) 100%);
-  border-right: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 6px 6px 26px;
+  background:
+    radial-gradient(circle at 52% 46%, rgba(255, 255, 255, 0.1) 0%, rgba(3, 7, 18, 0.68) 100%);
+  border-right: 1px solid rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.stage-ambient-glow {
+  position: absolute;
+  width: 140px;
+  height: 140px;
+  border-radius: 50%;
+  filter: blur(26px);
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.avatar-chung .stage-ambient-glow {
+  background: radial-gradient(circle, #38bdf8, transparent 70%);
+}
+
+.avatar-hong .stage-ambient-glow {
+  background: radial-gradient(circle, #fb7185, transparent 70%);
 }
 
 .avatar-svg {
-  width: 138px;
-  height: 122px;
+  position: relative;
+  z-index: 2;
+  width: 170px;
+  height: 142px;
   overflow: visible;
-  filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.45));
+  filter: drop-shadow(0 8px 16px rgba(0, 0, 0, 0.55));
 }
 
 .avatar-zone-chip {
@@ -81,23 +116,25 @@
   bottom: 7px;
   left: 50%;
   transform: translateX(-50%);
-  padding: 2px 9px;
+  z-index: 3;
+  padding: 3px 11px;
   border-radius: 999px;
   font-family: var(--font-mono);
   font-size: 9.5px;
   font-weight: 800;
-  letter-spacing: 0.1em;
+  letter-spacing: 0.12em;
   white-space: nowrap;
   color: #fef08a;
-  background: rgba(5, 10, 24, 0.85);
-  border: 1px solid rgba(250, 204, 21, 0.42);
+  background: rgba(5, 10, 24, 0.9);
+  border: 1px solid rgba(250, 204, 21, 0.48);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
 }
 
 /* Bloque informativo derecho */
 .avatar-info {
   flex: 1;
   min-width: 0;
-  padding: 13px 18px 12px 16px;
+  padding: 14px 19px 13px 17px;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -106,8 +143,8 @@
 .avatar-meta-row {
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin-bottom: 6px;
+  gap: 6px;
+  margin-bottom: 7px;
   flex-wrap: wrap;
 }
 
@@ -121,11 +158,11 @@
 }
 
 .avatar-chung .avatar-comp-pill {
-  background: rgba(37, 99, 235, 0.95);
+  background: linear-gradient(135deg, #2563eb, #1d4ed8);
 }
 
 .avatar-hong .avatar-comp-pill {
-  background: rgba(225, 29, 72, 0.95);
+  background: linear-gradient(135deg, #e11d48, #be123c);
 }
 
 .avatar-wt-pill {
@@ -136,8 +173,20 @@
   padding: 2px 8px;
   border-radius: 999px;
   color: #fde68a;
-  background: rgba(245, 158, 11, 0.18);
-  border: 1px solid rgba(250, 204, 21, 0.36);
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(250, 204, 21, 0.4);
+}
+
+.avatar-context-pill {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #e0f2fe;
+  background: rgba(139, 92, 246, 0.34);
+  border: 1px solid rgba(196, 181, 253, 0.52);
 }
 
 .avatar-time {
@@ -145,7 +194,7 @@
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 700;
-  color: rgba(226, 232, 240, 0.78);
+  color: rgba(226, 232, 240, 0.82);
 }
 
 .avatar-title-row {
@@ -162,20 +211,20 @@
 
 .avatar-tech-name {
   font-family: var(--font-display);
-  font-size: 29px;
+  font-size: 30px;
   font-weight: 800;
   letter-spacing: 0.03em;
   text-transform: uppercase;
   line-height: 1.02;
   color: #ffffff;
-  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.5);
 }
 
 .avatar-korean-name {
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   color: #bae6fd;
   margin-top: 2px;
 }
@@ -186,23 +235,25 @@
 
 .avatar-pts-badge {
   flex-shrink: 0;
-  padding: 6px 14px;
-  border-radius: 10px;
+  padding: 7px 15px;
+  border-radius: 11px;
   font-family: var(--font-display);
-  font-size: 26px;
+  font-size: 28px;
   font-weight: 900;
   letter-spacing: 0.04em;
   line-height: 1;
   color: #090d16;
-  background: linear-gradient(135deg, #fde047, #f59e0b);
-  box-shadow: 0 6px 18px rgba(245, 158, 11, 0.52);
-  animation: ptsPop 0.42s cubic-bezier(0.22, 1.4, 0.36, 1) forwards;
+  background: linear-gradient(135deg, #fef08a 0%, #fde047 45%, #f59e0b 100%);
+  box-shadow:
+    0 6px 20px rgba(245, 158, 11, 0.58),
+    0 1px 0 rgba(255, 255, 255, 0.65) inset;
+  animation: ptsPop 0.44s cubic-bezier(0.22, 1.45, 0.36, 1) forwards;
 }
 
 .avatar-desc {
   margin: 0 0 11px;
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.46;
   color: #e2e8f0;
 }
 
@@ -222,15 +273,15 @@
 }
 
 .avatar-chung .avatar-countdown-fill {
-  background: linear-gradient(90deg, #38bdf8, #60a5fa);
+  background: linear-gradient(90deg, #7dd3fc, #38bdf8, #2563eb);
 }
 
 .avatar-hong .avatar-countdown-fill {
-  background: linear-gradient(90deg, #fb7185, #f43f5e);
+  background: linear-gradient(90deg, #fda4af, #fb7185, #e11d48);
 }
 
 /* =========================================================
-   Animaciones SVG de técnicas
+   Animaciones SVG Cinematográficas
    ========================================================= */
 .impact-pulse {
   transform-box: fill-box;
@@ -244,46 +295,67 @@
   animation: impactRing 1.15s ease-out infinite;
 }
 
+.impact-ring-delayed {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: impactRing 1.15s ease-out 0.24s infinite;
+}
+
+.swoosh-ribbon {
+  animation: swooshFlash 1.15s ease-in-out infinite;
+}
+
 .motion-arc {
   stroke-dashoffset: 36;
-  animation: dashFlow 0.9s linear infinite;
+  animation: dashFlow 0.85s linear infinite;
 }
 
 .spin-vortex {
   transform-box: fill-box;
   transform-origin: center;
-  animation: vortexSpin 1.3s ease-in-out infinite;
+  animation: vortexSpin 1.25s ease-in-out infinite;
+}
+
+.belt-tail {
+  transform-box: fill-box;
+  transform-origin: right top;
+  animation: beltFlutter 0.9s ease-in-out infinite;
+}
+
+.anim-target-recoil {
+  transform-origin: 140px 132px;
+  animation: targetRecoil 1.15s ease-out infinite;
 }
 
 .anim-body-kick {
-  transform-origin: 42px 112px;
+  transform-origin: 48px 132px;
   animation: kickSnap 1.15s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 .anim-head-kick {
-  transform-origin: 42px 112px;
-  animation: headKickSnap 1.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  transform-origin: 48px 132px;
+  animation: headKickSnap 1.18s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 .anim-spin-kick {
-  transform-origin: 46px 112px;
+  transform-origin: 54px 132px;
   animation: spinKickSnap 1.25s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 .anim-punch {
-  transform-origin: 50px 112px;
-  animation: punchThrust 1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  transform-origin: 58px 132px;
+  animation: punchThrust 1.05s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 .anim-gamjeom {
-  transform-origin: 74px 110px;
+  transform-origin: 91px 130px;
   animation: refPulse 1.2s ease-in-out infinite;
 }
 
 @keyframes avatarCardIn {
   from {
     opacity: 0;
-    transform: translate(-18px, 16px) scale(0.95);
+    transform: translate(-22px, 16px) scale(0.94);
   }
   to {
     opacity: 1;
@@ -293,10 +365,10 @@
 
 @keyframes ptsPop {
   0% {
-    transform: scale(0.55);
+    transform: scale(0.5);
   }
   65% {
-    transform: scale(1.12);
+    transform: scale(1.14);
   }
   100% {
     transform: scale(1);
@@ -314,15 +386,15 @@
 
 @keyframes impactPulse {
   0% {
-    opacity: 0.25;
-    transform: scale(0.6);
+    opacity: 0.2;
+    transform: scale(0.55);
   }
-  45% {
+  42% {
     opacity: 1;
-    transform: scale(1.15);
+    transform: scale(1.2);
   }
   100% {
-    opacity: 0.2;
+    opacity: 0.18;
     transform: scale(0.8);
   }
 }
@@ -330,11 +402,20 @@
 @keyframes impactRing {
   0% {
     opacity: 1;
-    transform: scale(0.55);
+    transform: scale(0.5);
   }
   100% {
     opacity: 0;
-    transform: scale(1.85);
+    transform: scale(1.95);
+  }
+}
+
+@keyframes swooshFlash {
+  0%, 100% {
+    opacity: 0.25;
+  }
+  45% {
+    opacity: 0.78;
   }
 }
 
@@ -349,18 +430,36 @@
 
 @keyframes vortexSpin {
   0%, 100% {
-    transform: scaleX(0.92) rotate(-4deg);
-    opacity: 0.72;
+    transform: scaleX(0.9) rotate(-5deg);
+    opacity: 0.7;
   }
   50% {
-    transform: scaleX(1.08) rotate(5deg);
+    transform: scaleX(1.1) rotate(5deg);
     opacity: 1;
+  }
+}
+
+@keyframes beltFlutter {
+  0%, 100% {
+    transform: rotate(-6deg);
+  }
+  50% {
+    transform: rotate(8deg);
+  }
+}
+
+@keyframes targetRecoil {
+  0%, 30%, 100% {
+    transform: translateX(0) rotate(0deg);
+  }
+  48% {
+    transform: translateX(4px) rotate(2.5deg);
   }
 }
 
 @keyframes kickSnap {
   0%, 100% {
-    transform: translateX(-5px) rotate(-3deg);
+    transform: translateX(-6px) rotate(-3deg);
   }
   45% {
     transform: translateX(4px) rotate(2deg);
@@ -369,7 +468,7 @@
 
 @keyframes headKickSnap {
   0%, 100% {
-    transform: translate(-4px, 3px) rotate(-5deg);
+    transform: translate(-5px, 3px) rotate(-5deg);
   }
   45% {
     transform: translate(4px, -2px) rotate(2deg);
@@ -378,19 +477,19 @@
 
 @keyframes spinKickSnap {
   0%, 100% {
-    transform: translateX(-6px) scaleX(0.94);
+    transform: translateX(-7px) scaleX(0.93);
   }
   45% {
-    transform: translateX(5px) scaleX(1.04);
+    transform: translateX(5px) scaleX(1.05);
   }
 }
 
 @keyframes punchThrust {
   0%, 100% {
-    transform: translateX(-6px);
+    transform: translateX(-7px);
   }
   40% {
-    transform: translateX(5px);
+    transform: translateX(6px);
   }
 }
 
@@ -409,13 +508,13 @@
   }
 
   .avatar-stage {
-    width: 112px;
-    padding: 6px 4px 20px;
+    width: 128px;
+    padding: 4px 4px 22px;
   }
 
   .avatar-svg {
-    width: 102px;
-    height: 92px;
+    width: 118px;
+    height: 104px;
   }
 
   .avatar-info {
@@ -427,7 +526,7 @@
   }
 
   .avatar-pts-badge {
-    font-size: 20px;
+    font-size: 21px;
     padding: 4px 10px;
   }
 

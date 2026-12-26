@@ -105,6 +105,7 @@ export class AppComponent implements OnInit, OnDestroy {
   readonly liveTestMode = signal<boolean>(this.loadSavedLiveMode());
 
   readonly activeHudEvent = signal<EventoTecnica | null>(null);
+  readonly secondaryHudEvent = signal<EventoTecnica | null>(null);
   readonly hudFadingOut = signal<boolean>(false);
   readonly hudRenderKey = signal<number>(0);
 
@@ -653,11 +654,13 @@ export class AppComponent implements OnInit, OnDestroy {
     this.rulesModalOpen.set(false);
     this.clearHudTimers();
     this.hudFadingOut.set(false);
+    this.secondaryHudEvent.set(null);
     this.activeHudEvent.set(sample);
     this.hudRenderKey.update((k) => k + 1);
     this.fadeTimerId = setTimeout(() => this.hudFadingOut.set(true), 4500);
     this.hideTimerId = setTimeout(() => {
       this.activeHudEvent.set(null);
+      this.secondaryHudEvent.set(null);
       this.hudFadingOut.set(false);
     }, 5000);
   }
@@ -1092,8 +1095,15 @@ export class AppComponent implements OnInit, OnDestroy {
       return;
     }
 
+    const prev = this.activeHudEvent();
+    const isSimultaneousDual =
+      prev !== null &&
+      prev.competidor !== evento.competidor &&
+      Math.abs((prev.timestampVideo ?? 0) - (evento.timestampVideo ?? 0)) <= 1.8;
+
     this.clearHudTimers();
     this.hudFadingOut.set(false);
+    this.secondaryHudEvent.set(isSimultaneousDual ? prev : null);
     this.activeHudEvent.set(evento);
     this.hudRenderKey.update((k) => k + 1);
 
@@ -1104,6 +1114,7 @@ export class AppComponent implements OnInit, OnDestroy {
 
     this.hideTimerId = setTimeout(() => {
       this.activeHudEvent.set(null);
+      this.secondaryHudEvent.set(null);
       this.hudFadingOut.set(false);
     }, 5000);
   }

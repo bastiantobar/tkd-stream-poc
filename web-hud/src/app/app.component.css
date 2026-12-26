@@ -269,7 +269,6 @@
   min-height: 0;
 }
 
-/* Marcador olímpico compacto a todo el ancho */
 .scoreboard-ribbon {
   width: 100%;
   display: grid;
@@ -386,7 +385,6 @@
   color: #ffffff;
 }
 
-/* Reproductor 100% ancho y altura del viewport */
 .player-stage-full {
   position: relative;
   width: 100%;
@@ -422,7 +420,6 @@
   display: none !important;
 }
 
-/* Hero inicial limpio */
 .player-placeholder {
   position: absolute;
   inset: 0;
@@ -527,7 +524,7 @@
 }
 
 /* =========================================================
-   Avatar HUD en esquina inferior izquierda
+   Avatar HUD en esquina inferior izquierda (simple o dual)
    ========================================================= */
 .hud-overlay-corner {
   position: absolute;
@@ -536,6 +533,9 @@
   z-index: 25;
   pointer-events: none;
   max-width: calc(100% - 44px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 /* =========================================================
@@ -598,7 +598,7 @@
 }
 
 /* =========================================================
-   Drawer Flotante de Jugadas (Overlay sin quitar ancho)
+   Drawer Flotante de Jugadas
    ========================================================= */
 .floating-drawer {
   position: absolute;
