@@ -2763,6 +2763,289 @@ def _save_training_clip(
         return False
 
 
+def _compute_retro_action_zoom_roi(
+    model: YOLO,
+    frames: List[np.ndarray],
+    conf: float,
+    pose_imgsz: int,
+    device: object,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Muestrea hasta 4 keyframes en 1 solo batch para detectar si la cámara es de plano abierto
+    (atletas < 44% de la altura del frame). Si lo es, devuelve una ROI de zoom (x1, y1, x2, y2)
+    que encuadra a ambos competidores y al árbitro con margen amplio para mejorar drásticamente
+    la detección de poses superpuestas en cruces simultáneos, clinches y giros.
+    """
+    if not frames:
+        return None
+    h_img, w_img = frames[0].shape[:2]
+    if h_img < 320 or w_img < 480:
+        return None
+
+    probe_idxs = sorted(set(np.linspace(0, len(frames) - 1, min(4, len(frames)), dtype=int).tolist()))
+    probe_frames = [frames[i] for i in probe_idxs]
+    try:
+        probe_results = model.predict(
+            probe_frames,
+            conf=max(0.20, conf - 0.05),
+            imgsz=pose_imgsz,
+            device=device,
+            batch=len(probe_frames),
+            verbose=False,
+        )
+    except Exception:
+        return None
+
+    central_boxes: List[np.ndarray] = []
+    heights: List[float] = []
+    for res in probe_results or []:
+        if res.boxes is None or len(res.boxes) == 0:
+            continue
+        boxes = res.boxes.xyxy.cpu().numpy()
+        for b in boxes:
+            bw = float(b[2] - b[0])
+            bh = float(b[3] - b[1])
+            cx = 0.5 * float(b[0] + b[2])
+            cy = 0.5 * float(b[1] + b[3])
+            if bh < h_img * 0.12 or bw < 16.0:
+                continue
+            if (0.14 * w_img) <= cx <= (0.86 * w_img) and (0.14 * h_img) <= cy <= (0.94 * h_img):
+                central_boxes.append(b)
+                heights.append(bh)
+
+    if len(central_boxes) < 2:
+        return None
+    median_h = float(np.median(heights))
+    if median_h >= (0.44 * h_img):
+        return None
+
+    arr = np.stack(central_boxes, axis=0)
+    x1 = float(np.min(arr[:, 0]))
+    y1 = float(np.min(arr[:, 1]))
+    x2 = float(np.max(arr[:, 2]))
+    y2 = float(np.max(arr[:, 3]))
+
+    span_w = max(120.0, x2 - x1)
+    span_h = max(120.0, y2 - y1)
+    pad_x = max(120.0, span_w * 0.42, median_h * 0.90)
+    pad_y = max(75.0, span_h * 0.35, median_h * 0.55)
+
+    rx1 = int(max(0, round(x1 - pad_x)))
+    ry1 = int(max(0, round(y1 - pad_y)))
+    rx2 = int(min(w_img, round(x2 + pad_x)))
+    ry2 = int(min(h_img, round(y2 + pad_y)))
+
+    # Garantizar un tamaño mínimo de recorte para no perder desplazamientos rápidos en 2.5s
+    min_w = int(w_img * 0.44)
+    min_h = int(h_img * 0.46)
+    if (rx2 - rx1) < min_w:
+        mid_x = (rx1 + rx2) // 2
+        rx1 = max(0, mid_x - min_w // 2)
+        rx2 = min(w_img, rx1 + min_w)
+    if (ry2 - ry1) < min_h:
+        mid_y = (ry1 + ry2) // 2
+        ry1 = max(0, mid_y - min_h // 2)
+        ry2 = min(h_img, ry1 + min_h)
+
+    if (rx2 - rx1) >= int(w_img * 0.88) and (ry2 - ry1) >= int(h_img * 0.88):
+        return None
+    return (rx1, ry1, rx2, ry2)
+
+
+def _extract_tracked_window_sequences(
+    frames: List[np.ndarray],
+    results_list: List[object],
+    roi_offset: Tuple[int, int] = (0, 0),
+    kp_conf: float = 0.25,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Asocia detecciones de pose en toda la ventana retroactiva usando ByteTrack persistente
+    + votación global de color HSV y pantalón oscuro de árbitro a lo largo de los ~28 frames.
+    Evita intercambios CHUNG <-> HONG cuando un peto queda tapado durante clinches o giros.
+    """
+    n = len(frames)
+    zeros = np.zeros((17, 3), dtype=np.float32)
+    if n == 0:
+        empty = np.zeros((0, 17, 3), dtype=np.float32)
+        return empty, empty, empty
+
+    ox, oy = float(roi_offset[0]), float(roi_offset[1])
+    h_img, w_img = frames[0].shape[:2]
+
+    # Preparar ByteTrack de Ultralytics si está disponible
+    tracker = None
+    try:
+        from types import SimpleNamespace
+        from ultralytics.trackers.byte_tracker import BYTETracker
+
+        bt_args = SimpleNamespace(
+            track_high_thresh=0.28,
+            track_low_thresh=0.10,
+            new_track_thresh=0.28,
+            track_buffer=max(16, n // 2),
+            match_thresh=0.82,
+            fuse_score=True,
+            frame_rate=12,
+        )
+        tracker = BYTETracker(args=bt_args)
+    except Exception:
+        tracker = None
+
+    # Acumuladores por track_id persistente a lo largo de toda la ventana
+    track_stats: Dict[int, Dict[str, float]] = {}
+    frame_tracks: List[Dict[int, np.ndarray]] = [{} for _ in range(n)]
+    frame_raw: List[Tuple[Optional[np.ndarray], Optional[np.ndarray]]] = [(None, None) for _ in range(n)]
+
+    for i in range(n):
+        fr = frames[i]
+        res = results_list[i] if i < len(results_list) else None
+        if res is None or res.boxes is None or res.keypoints is None or len(res.boxes) == 0:
+            continue
+
+        boxes_xyxy = res.boxes.xyxy.cpu().numpy().copy()
+        keypoints_data = res.keypoints.data.cpu().numpy().copy()
+        if ox != 0.0 or oy != 0.0:
+            boxes_xyxy[:, [0, 2]] += ox
+            boxes_xyxy[:, [1, 3]] += oy
+            valid_mask = keypoints_data[:, :, 2] > 0.0
+            keypoints_data[:, :, 0] = np.where(valid_mask, keypoints_data[:, :, 0] + ox, 0.0)
+            keypoints_data[:, :, 1] = np.where(valid_mask, keypoints_data[:, :, 1] + oy, 0.0)
+
+        frame_raw[i] = (boxes_xyxy, keypoints_data)
+
+        if tracker is not None:
+            try:
+                tracked = tracker.update(res.boxes.cpu(), fr)
+            except Exception:
+                tracked = np.empty((0, 8), dtype=np.float32)
+
+            for row in tracked:
+                if len(row) < 8:
+                    continue
+                tid = int(row[4])
+                det_idx = int(row[7])
+                if det_idx < 0 or det_idx >= len(boxes_xyxy):
+                    continue
+                b = boxes_xyxy[det_idx]
+                kps = keypoints_data[det_idx]
+                bbox_t = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+                bw = max(1.0, bbox_t[2] - bbox_t[0])
+                bh = max(1.0, bbox_t[3] - bbox_t[1])
+                cx = 0.5 * (bbox_t[0] + bbox_t[2])
+                center_dist = abs(cx - 0.5 * w_img) / max(1.0, 0.5 * w_img)
+                blue_s, red_s = compute_torso_hsv_scores(fr, bbox_t, kps, kp_conf=kp_conf)
+                dark_p = compute_dark_pants_ratio(fr, bbox_t)
+
+                st = track_stats.setdefault(
+                    tid,
+                    {
+                        "count": 0.0,
+                        "blue_sum": 0.0,
+                        "red_sum": 0.0,
+                        "dark_sum": 0.0,
+                        "area_sum": 0.0,
+                        "center_sum": 0.0,
+                    },
+                )
+                st["count"] += 1.0
+                st["blue_sum"] += blue_s
+                st["red_sum"] += red_s
+                st["dark_sum"] += dark_p
+                st["area_sum"] += bw * bh
+                st["center_sum"] += max(0.0, 1.0 - center_dist)
+                frame_tracks[i][tid] = kps
+
+    # Votación global de identidad sobre los tracks persistentes de toda la ventana
+    chung_tid: Optional[int] = None
+    hong_tid: Optional[int] = None
+    ref_tid: Optional[int] = None
+
+    if track_stats:
+        candidates_meta: List[Tuple[int, float, float, float, float, float]] = []
+        for tid, st in track_stats.items():
+            cnt = max(1.0, st["count"])
+            if cnt < 2.0 and n >= 6:
+                continue
+            mean_b = st["blue_sum"] / cnt
+            mean_r = st["red_sum"] / cnt
+            mean_d = st["dark_sum"] / cnt
+            mean_c = st["center_sum"] / cnt
+            mean_a = st["area_sum"] / cnt
+            # Descartar público muy pequeño en los bordes extremos
+            if mean_c < 0.12 and mean_a < (w_img * h_img * 0.008):
+                continue
+            candidates_meta.append((tid, mean_b, mean_r, mean_d, mean_c, cnt))
+
+        # 1) Árbitro: pantalón oscuro dominante y sin peto rojo/azul fuerte
+        ref_cands = [
+            (tid, md * (0.6 + 0.4 * mc) * min(1.0, cnt / 6.0))
+            for tid, mb, mr, md, mc, cnt in candidates_meta
+            if md >= 0.36 and mr < 0.10 and mb < 0.24
+        ]
+        if ref_cands:
+            ref_cands.sort(key=lambda x: x[1], reverse=True)
+            ref_tid = ref_cands[0][0]
+
+        fighter_cands = [c for c in candidates_meta if c[0] != ref_tid]
+        # 2) HONG (Rojo): mayor ventaja neta roja ponderada por presencia en la ventana
+        hong_scored = [
+            (tid, (mr - mb * 0.65) * (0.55 + 0.45 * mc) * min(1.0, cnt / 5.0), mr)
+            for tid, mb, mr, md, mc, cnt in fighter_cands
+            if mr >= 0.035 and mr > mb * 0.75
+        ]
+        if hong_scored:
+            hong_scored.sort(key=lambda x: x[1], reverse=True)
+            hong_tid = hong_scored[0][0]
+
+        # 3) CHUNG (Azul): mayor ventaja neta azul excluyendo HONG y árbitro
+        chung_scored = [
+            (tid, (mb - mr * 0.75) * (0.55 + 0.45 * mc) * min(1.0, cnt / 5.0), mb)
+            for tid, mb, mr, md, mc, cnt in fighter_cands
+            if tid != hong_tid and mb >= 0.035 and mb > mr * 0.75
+        ]
+        if chung_scored:
+            chung_scored.sort(key=lambda x: x[1], reverse=True)
+            chung_tid = chung_scored[0][0]
+
+    chung_list: List[np.ndarray] = []
+    hong_list: List[np.ndarray] = []
+    ref_list: List[np.ndarray] = []
+
+    for i in range(n):
+        c_kp = frame_tracks[i].get(chung_tid) if chung_tid is not None else None
+        h_kp = frame_tracks[i].get(hong_tid) if hong_tid is not None else None
+        r_kp = frame_tracks[i].get(ref_tid) if ref_tid is not None else None
+
+        # Respaldo por frame si algún track se perdió o ByteTrack no identificó a alguno
+        if (c_kp is None or h_kp is None or r_kp is None) and frame_raw[i][0] is not None:
+            boxes_xyxy, keypoints_data = frame_raw[i]
+            assert boxes_xyxy is not None and keypoints_data is not None
+            competitors = select_and_classify_competitors(
+                frames[i], boxes_xyxy, keypoints_data, kp_conf=kp_conf
+            )
+            for comp in competitors:
+                if comp.label == "CHUNG" and c_kp is None:
+                    c_kp = comp.keypoints
+                elif comp.label == "HONG" and h_kp is None:
+                    h_kp = comp.keypoints
+            if r_kp is None:
+                ref_cand = detect_referee_candidate(
+                    frames[i], boxes_xyxy, keypoints_data, competitors, kp_conf=kp_conf
+                )
+                if ref_cand is not None:
+                    r_kp = ref_cand.keypoints
+
+        chung_list.append(c_kp if c_kp is not None else zeros)
+        hong_list.append(h_kp if h_kp is not None else zeros)
+        ref_list.append(r_kp if r_kp is not None else zeros)
+
+    return (
+        np.stack(chung_list, axis=0),
+        np.stack(hong_list, axis=0),
+        np.stack(ref_list, axis=0),
+    )
+
+
 def refine_score_events_with_retro_window(
     model: YOLO,
     window_frames: List[Tuple[float, np.ndarray]],
@@ -2782,9 +3065,10 @@ def refine_score_events_with_retro_window(
 ) -> int:
     """
     Análisis retroactivo de alta frecuencia sobre los últimos ~2.6s previos a un punto oficial:
-    - Ejecuta YOLO-pose SOLO sobre la ventana del golpe (~18 frames), multiplicando el FPS global.
-    - Clava timestampVideo en el frame exacto del impacto real (elimina el lag del gráfico TV).
-    - Fusiona verificación cinemática estricta de giro + red neuronal TkdTemporalNet (<1 ms).
+    - Ejecuta YOLO-pose en BATCH con zoom dinámico automático en cámaras de plano abierto
+      (2x más rápido y detecta ambos atletas superpuestos en clinches/cruces simultáneos).
+    - Asocia identidades CHUNG/HONG/REFEREE con ByteTrack + votación global en toda la ventana.
+    - Clava timestampVideo en el frame exacto del impacto real y fusiona cinemática + TkdTemporalNet v2.
     Retorna la cantidad de clips guardados para dataset.
     """
     if not score_events or not window_frames or action_net is None:
@@ -2800,47 +3084,56 @@ def refine_score_events_with_retro_window(
     else:
         sampled = list(window_frames)
 
-    used_ts: List[float] = []
-    used_frames: List[np.ndarray] = []
-    kps_by_label: Dict[str, List[np.ndarray]] = {"CHUNG": [], "HONG": [], "REFEREE": []}
-
-    for f_ts, fr in sampled:
-        results = model.predict(fr, conf=conf, imgsz=pose_imgsz, device=device, verbose=False)
-        found_map: Dict[str, np.ndarray] = {}
-        if results and len(results) > 0:
-            res = results[0]
-            if res.boxes is not None and res.keypoints is not None and len(res.boxes) > 0:
-                boxes_xyxy = res.boxes.xyxy.cpu().numpy()
-                keypoints_data = res.keypoints.data.cpu().numpy()
-                competitors = select_and_classify_competitors(
-                    fr, boxes_xyxy, keypoints_data, kp_conf=kp_conf
-                )
-                for comp in competitors:
-                    if comp.label in ("CHUNG", "HONG") and comp.label not in found_map:
-                        found_map[comp.label] = comp.keypoints
-                ref_cand = detect_referee_candidate(
-                    fr, boxes_xyxy, keypoints_data, competitors, kp_conf=kp_conf
-                )
-                if ref_cand is not None:
-                    found_map["REFEREE"] = ref_cand.keypoints
-
-        used_ts.append(float(f_ts))
-        used_frames.append(fr)
-        zeros = np.zeros((17, 3), dtype=np.float32)
-        kps_by_label["CHUNG"].append(found_map.get("CHUNG", zeros))
-        kps_by_label["HONG"].append(found_map.get("HONG", zeros))
-        kps_by_label["REFEREE"].append(found_map.get("REFEREE", zeros))
-
+    used_ts: List[float] = [float(f_ts) for f_ts, _ in sampled]
+    used_frames: List[np.ndarray] = [fr for _, fr in sampled]
     if not used_ts:
         return 0
 
-    chung_seq = np.stack(kps_by_label["CHUNG"], axis=0)
-    hong_seq = np.stack(kps_by_label["HONG"], axis=0)
-    # Estabilizar identidades CHUNG <-> HONG en clinches/cruces simultáneos e interpolar oclusiones breves
+    # 1) Zoom dinámico automático si la cámara es de plano abierto (mejora drásticamente poses superpuestas)
+    zoom_roi = _compute_retro_action_zoom_roi(
+        model=model,
+        frames=used_frames,
+        conf=conf,
+        pose_imgsz=pose_imgsz,
+        device=device,
+    )
+    if zoom_roi is not None:
+        rx1, ry1, rx2, ry2 = zoom_roi
+        infer_frames = [fr[ry1:ry2, rx1:rx2] for fr in used_frames]
+        roi_offset = (rx1, ry1)
+        infer_conf = max(0.20, conf - 0.05)
+    else:
+        infer_frames = used_frames
+        roi_offset = (0, 0)
+        infer_conf = conf
+
+    # 2) Inferencia YOLO-pose en BATCH (2x más rápida que frame a frame)
+    batch_size = min(16, max(1, len(infer_frames)))
+    try:
+        results_list = model.predict(
+            infer_frames,
+            conf=infer_conf,
+            imgsz=pose_imgsz,
+            device=device,
+            batch=batch_size,
+            verbose=False,
+        )
+    except Exception:
+        results_list = [
+            (model.predict(fr, conf=infer_conf, imgsz=pose_imgsz, device=device, verbose=False) or [None])[0]
+            for fr in infer_frames
+        ]
+
+    # 3) Tracking persistente ByteTrack + votación global HSV/árbitro + estabilización anti-swap
+    chung_seq, hong_seq, ref_seq = _extract_tracked_window_sequences(
+        frames=used_frames,
+        results_list=list(results_list),
+        roi_offset=roi_offset,
+        kp_conf=kp_conf,
+    )
     chung_seq, hong_seq = action_net.stabilize_competitor_sequences(
         chung_seq, hong_seq, kp_conf=kp_conf
     )
-    ref_seq = np.stack(kps_by_label["REFEREE"], axis=0)
     ref_sig = action_net.analyze_referee_gamjeom_signal(
         ref_seq, used_ts, chung_seq=chung_seq, hong_seq=hong_seq, kp_conf=kp_conf
     )

@@ -757,6 +757,64 @@ def test_simultaneous_swaps_chains_and_wt6() -> None:
     )
     assert t6 == "Patada con giro a la cabeza" and "+6 pts" in exp6
 
+    # 4) Tracking persistente + votación global en ventana: mantiene CHUNG y HONG incluso con oclusión temporal de color
+    import torch
+
+    class _FakeBoxes:
+        def __init__(self, xyxy: np.ndarray, conf: np.ndarray):
+            self.xyxy = torch.tensor(xyxy, dtype=torch.float32)
+            self.conf = torch.tensor(conf, dtype=torch.float32)
+            self.cls = torch.zeros(len(xyxy), dtype=torch.float32)
+            # xywh para BYTETracker
+            cx = 0.5 * (xyxy[:, 0] + xyxy[:, 2])
+            cy = 0.5 * (xyxy[:, 1] + xyxy[:, 3])
+            w = xyxy[:, 2] - xyxy[:, 0]
+            h = xyxy[:, 3] - xyxy[:, 1]
+            self.xywh = torch.tensor(np.stack([cx, cy, w, h], axis=1), dtype=torch.float32)
+
+        def __len__(self) -> int:
+            return int(self.xyxy.shape[0])
+
+        def cpu(self):
+            return self
+
+        def __getitem__(self, idx):
+            return _FakeBoxes(self.xyxy[idx].numpy(), self.conf[idx].numpy())
+
+    class _FakeKps:
+        def __init__(self, data: np.ndarray):
+            self.data = torch.tensor(data, dtype=torch.float32)
+
+        def cpu(self):
+            return self
+
+    class _FakeRes:
+        def __init__(self, xyxy: np.ndarray, kps: np.ndarray):
+            self.boxes = _FakeBoxes(xyxy, np.full(len(xyxy), 0.9, dtype=np.float32))
+            self.keypoints = _FakeKps(kps)
+
+    n_tr = 8
+    tr_frames = []
+    tr_results = []
+    for t in range(n_tr):
+        fr = np.zeros((720, 1280, 3), dtype=np.uint8)
+        # CHUNG azul a la izquierda (ocultar color azul en frames 4 y 5 simulando clinch)
+        if t not in (4, 5):
+            cv2.rectangle(fr, (370, 230), (500, 440), (255, 60, 20), -1)
+        # HONG rojo a la derecha
+        cv2.rectangle(fr, (730, 230), (860, 440), (20, 30, 240), -1)
+        boxes = np.array([[360, 200, 510, 560], [720, 200, 870, 560]], dtype=np.float32)
+        kp_c = _make_keypoints(250, 400, 540, x_center=435.0)
+        kp_h = _make_keypoints(250, 400, 540, x_center=795.0)
+        tr_frames.append(fr)
+        tr_results.append(_FakeRes(boxes, np.stack([kp_c, kp_h], axis=0)))
+
+    c_seq, h_seq, _ = detector._extract_tracked_window_sequences(tr_frames, tr_results, kp_conf=0.25)
+    assert c_seq.shape == (n_tr, 17, 3) and h_seq.shape == (n_tr, 17, 3)
+    # Incluso en frames 4 y 5 donde el color azul estaba ocluido, ByteTrack mantiene CHUNG a la izquierda
+    assert float(c_seq[4, 11, 0]) < 520.0 and float(c_seq[5, 11, 0]) < 520.0
+    assert float(h_seq[4, 11, 0]) > 700.0 and float(h_seq[5, 11, 0]) > 700.0
+
 
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
