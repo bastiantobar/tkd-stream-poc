@@ -89,6 +89,10 @@ worker_image = (
         remote_path="/root/digit_ocr.py",
     )
     .add_local_file(
+        local_path=Path(__file__).parent / "wt_rules.py",
+        remote_path="/root/wt_rules.py",
+    )
+    .add_local_file(
         local_path=Path(__file__).parent / "models" / "tkd_action_net.pt",
         remote_path="/root/models/tkd_action_net.pt",
     )

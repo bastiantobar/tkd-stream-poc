@@ -38,6 +38,16 @@ import {
   SseConnectionState,
 } from './services/event-stream.service';
 import { SystemDashboardComponent } from './components/system-dashboard/system-dashboard.component';
+import { TechniqueAvatarComponent } from './components/technique-avatar/technique-avatar.component';
+import {
+  TechniqueRuleMeta,
+  WT_GAMJEOM_ACTS,
+  WT_MATCH_FORMAT_RULES,
+  WT_RULEBOOK_TITLE,
+  WT_SCORING_TABLE,
+  WtScoringRuleItem,
+  resolveTechniqueMeta,
+} from './data/wt-rules';
 
 interface SessionSyncRequest {
   videoId: string;
@@ -49,7 +59,7 @@ interface SessionSyncRequest {
 @Component({
   selector: 'app-root',
   standalone: true,
-  imports: [CommonModule, FormsModule, SystemDashboardComponent],
+  imports: [CommonModule, FormsModule, SystemDashboardComponent, TechniqueAvatarComponent],
   templateUrl: './app.component.html',
   styleUrl: './app.component.css',
 })
@@ -100,8 +110,18 @@ export class AppComponent implements OnInit, OnDestroy {
 
   readonly pendingQueue = signal<EventoTecnica[]>([]);
   readonly history = signal<EventoHistorial[]>([]);
+  readonly scoringHistory = computed(() =>
+    this.history().filter((item) => (item.puntos ?? 0) > 0)
+  );
+  readonly historyDrawerOpen = signal<boolean>(false);
+  readonly rulesModalOpen = signal<boolean>(false);
   readonly editingItemId = signal<number | null>(null);
   readonly feedbackToast = signal<string | null>(null);
+
+  readonly wtRulebookTitle = WT_RULEBOOK_TITLE;
+  readonly wtScoringTable = WT_SCORING_TABLE;
+  readonly wtGamjeomActs = WT_GAMJEOM_ACTS;
+  readonly wtMatchFormatRules = WT_MATCH_FORMAT_RULES;
 
   readonly quickCorrectionOptions: Array<{
     short: string;
@@ -598,13 +618,48 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   getImpactZoneLabel(ev: EventoTecnica): string {
-    const t = (ev.tecnica || '').toLowerCase();
-    if (t.includes('gam-jeom')) return 'FALTA';
-    if (t.includes('giro')) return 'GIRO';
-    if (t.includes('combinación') || t.includes('doble')) return 'COMBO';
-    if (t.includes('cabeza')) return 'CASCO';
-    if (t.includes('puño')) return 'PUÑO';
-    return 'PETO';
+    return resolveTechniqueMeta(ev).zoneLabel;
+  }
+
+  getTechniqueMeta(ev: EventoTecnica): TechniqueRuleMeta {
+    return resolveTechniqueMeta(ev);
+  }
+
+  toggleHistoryDrawer(): void {
+    const next = !this.historyDrawerOpen();
+    this.historyDrawerOpen.set(next);
+    if (next) {
+      this.rulesModalOpen.set(false);
+    }
+  }
+
+  toggleRulesModal(): void {
+    const next = !this.rulesModalOpen();
+    this.rulesModalOpen.set(next);
+    if (next) {
+      this.historyDrawerOpen.set(false);
+    }
+  }
+
+  previewRuleAvatar(rule: WtScoringRuleItem): void {
+    const pts = rule.visualType === 'SPIN_HEAD' ? 5 : Number(rule.points.replace(/[^0-9]/g, '')) || 1;
+    const sample: EventoTecnica = {
+      timestampVideo: this.currentTime(),
+      competidor: rule.visualType === 'HEAD_KICK' || rule.visualType === 'SPIN_HEAD' ? 'HONG' : 'CHUNG',
+      tecnica: rule.name,
+      puntos: pts,
+      explicacion: `${rule.description} (${rule.article}).`,
+    };
+    this.rulesModalOpen.set(false);
+    this.clearHudTimers();
+    this.hudFadingOut.set(false);
+    this.activeHudEvent.set(sample);
+    this.hudRenderKey.update((k) => k + 1);
+    this.fadeTimerId = setTimeout(() => this.hudFadingOut.set(true), 4500);
+    this.hideTimerId = setTimeout(() => {
+      this.activeHudEvent.set(null);
+      this.hudFadingOut.set(false);
+    }, 5000);
   }
 
   loadBroadcast(): void {

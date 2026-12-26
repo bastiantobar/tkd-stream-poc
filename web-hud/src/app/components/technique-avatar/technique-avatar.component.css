@@ -1,0 +1,438 @@
+:host {
+  display: block;
+}
+
+.avatar-hud-card {
+  display: flex;
+  align-items: stretch;
+  width: min(620px, calc(100vw - 44px));
+  border-radius: 18px;
+  overflow: hidden;
+  backdrop-filter: blur(22px);
+  animation: avatarCardIn 0.34s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transition: opacity 0.42s ease, transform 0.42s ease;
+}
+
+.avatar-hud-card.avatar-chung {
+  background: linear-gradient(128deg, rgba(14, 34, 88, 0.94) 0%, rgba(7, 13, 32, 0.93) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.68);
+  box-shadow:
+    0 20px 52px rgba(0, 0, 0, 0.65),
+    0 0 36px rgba(37, 99, 235, 0.38);
+}
+
+.avatar-hud-card.avatar-hong {
+  background: linear-gradient(128deg, rgba(96, 15, 34, 0.94) 0%, rgba(28, 8, 17, 0.93) 100%);
+  border: 1px solid rgba(251, 113, 133, 0.68);
+  box-shadow:
+    0 20px 52px rgba(0, 0, 0, 0.65),
+    0 0 36px rgba(225, 29, 72, 0.38);
+}
+
+.avatar-hud-card.avatar-gamjeom {
+  border-color: rgba(250, 204, 21, 0.72);
+}
+
+.avatar-hud-card.avatar-fading {
+  opacity: 0;
+  transform: translateY(12px) scale(0.97);
+}
+
+.avatar-accent-rail {
+  width: 7px;
+  flex-shrink: 0;
+}
+
+.avatar-chung .avatar-accent-rail {
+  background: linear-gradient(180deg, #38bdf8, #2563eb);
+}
+
+.avatar-hong .avatar-accent-rail {
+  background: linear-gradient(180deg, #fb7185, #e11d48);
+}
+
+.avatar-gamjeom .avatar-accent-rail {
+  background: linear-gradient(180deg, #fde047, #f59e0b);
+}
+
+/* Escenario visual del avatar */
+.avatar-stage {
+  position: relative;
+  width: 152px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 6px 24px;
+  background: radial-gradient(circle at 52% 45%, rgba(255, 255, 255, 0.08) 0%, rgba(4, 8, 20, 0.55) 100%);
+  border-right: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.avatar-svg {
+  width: 138px;
+  height: 122px;
+  overflow: visible;
+  filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.45));
+}
+
+.avatar-zone-chip {
+  position: absolute;
+  bottom: 7px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  white-space: nowrap;
+  color: #fef08a;
+  background: rgba(5, 10, 24, 0.85);
+  border: 1px solid rgba(250, 204, 21, 0.42);
+}
+
+/* Bloque informativo derecho */
+.avatar-info {
+  flex: 1;
+  min-width: 0;
+  padding: 13px 18px 12px 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.avatar-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+
+.avatar-comp-pill {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.13em;
+  padding: 3px 9px;
+  border-radius: 6px;
+  color: #ffffff;
+}
+
+.avatar-chung .avatar-comp-pill {
+  background: rgba(37, 99, 235, 0.95);
+}
+
+.avatar-hong .avatar-comp-pill {
+  background: rgba(225, 29, 72, 0.95);
+}
+
+.avatar-wt-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(250, 204, 21, 0.36);
+}
+
+.avatar-time {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: rgba(226, 232, 240, 0.78);
+}
+
+.avatar-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.avatar-titles {
+  min-width: 0;
+}
+
+.avatar-tech-name {
+  font-family: var(--font-display);
+  font-size: 29px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  line-height: 1.02;
+  color: #ffffff;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
+}
+
+.avatar-korean-name {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #bae6fd;
+  margin-top: 2px;
+}
+
+.avatar-hong .avatar-korean-name {
+  color: #fecdd3;
+}
+
+.avatar-pts-badge {
+  flex-shrink: 0;
+  padding: 6px 14px;
+  border-radius: 10px;
+  font-family: var(--font-display);
+  font-size: 26px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  color: #090d16;
+  background: linear-gradient(135deg, #fde047, #f59e0b);
+  box-shadow: 0 6px 18px rgba(245, 158, 11, 0.52);
+  animation: ptsPop 0.42s cubic-bezier(0.22, 1.4, 0.36, 1) forwards;
+}
+
+.avatar-desc {
+  margin: 0 0 11px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #e2e8f0;
+}
+
+.avatar-countdown-track {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+
+.avatar-countdown-fill {
+  height: 100%;
+  width: 100%;
+  transform-origin: left center;
+  animation: avatarCountdown 5s linear forwards;
+}
+
+.avatar-chung .avatar-countdown-fill {
+  background: linear-gradient(90deg, #38bdf8, #60a5fa);
+}
+
+.avatar-hong .avatar-countdown-fill {
+  background: linear-gradient(90deg, #fb7185, #f43f5e);
+}
+
+/* =========================================================
+   Animaciones SVG de técnicas
+   ========================================================= */
+.impact-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: impactPulse 1.15s ease-out infinite;
+}
+
+.impact-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: impactRing 1.15s ease-out infinite;
+}
+
+.motion-arc {
+  stroke-dashoffset: 36;
+  animation: dashFlow 0.9s linear infinite;
+}
+
+.spin-vortex {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: vortexSpin 1.3s ease-in-out infinite;
+}
+
+.anim-body-kick {
+  transform-origin: 42px 112px;
+  animation: kickSnap 1.15s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.anim-head-kick {
+  transform-origin: 42px 112px;
+  animation: headKickSnap 1.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.anim-spin-kick {
+  transform-origin: 46px 112px;
+  animation: spinKickSnap 1.25s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.anim-punch {
+  transform-origin: 50px 112px;
+  animation: punchThrust 1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.anim-gamjeom {
+  transform-origin: 74px 110px;
+  animation: refPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes avatarCardIn {
+  from {
+    opacity: 0;
+    transform: translate(-18px, 16px) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translate(0, 0) scale(1);
+  }
+}
+
+@keyframes ptsPop {
+  0% {
+    transform: scale(0.55);
+  }
+  65% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes avatarCountdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes impactPulse {
+  0% {
+    opacity: 0.25;
+    transform: scale(0.6);
+  }
+  45% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+  100% {
+    opacity: 0.2;
+    transform: scale(0.8);
+  }
+}
+
+@keyframes impactRing {
+  0% {
+    opacity: 1;
+    transform: scale(0.55);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.85);
+  }
+}
+
+@keyframes dashFlow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes vortexSpin {
+  0%, 100% {
+    transform: scaleX(0.92) rotate(-4deg);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scaleX(1.08) rotate(5deg);
+    opacity: 1;
+  }
+}
+
+@keyframes kickSnap {
+  0%, 100% {
+    transform: translateX(-5px) rotate(-3deg);
+  }
+  45% {
+    transform: translateX(4px) rotate(2deg);
+  }
+}
+
+@keyframes headKickSnap {
+  0%, 100% {
+    transform: translate(-4px, 3px) rotate(-5deg);
+  }
+  45% {
+    transform: translate(4px, -2px) rotate(2deg);
+  }
+}
+
+@keyframes spinKickSnap {
+  0%, 100% {
+    transform: translateX(-6px) scaleX(0.94);
+  }
+  45% {
+    transform: translateX(5px) scaleX(1.04);
+  }
+}
+
+@keyframes punchThrust {
+  0%, 100% {
+    transform: translateX(-6px);
+  }
+  40% {
+    transform: translateX(5px);
+  }
+}
+
+@keyframes refPulse {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+@media (max-width: 720px) {
+  .avatar-hud-card {
+    width: calc(100vw - 24px);
+  }
+
+  .avatar-stage {
+    width: 112px;
+    padding: 6px 4px 20px;
+  }
+
+  .avatar-svg {
+    width: 102px;
+    height: 92px;
+  }
+
+  .avatar-info {
+    padding: 10px 12px;
+  }
+
+  .avatar-tech-name {
+    font-size: 21px;
+  }
+
+  .avatar-pts-badge {
+    font-size: 20px;
+    padding: 4px 10px;
+  }
+
+  .avatar-desc {
+    font-size: 11.5px;
+    margin-bottom: 8px;
+  }
+}
