@@ -402,7 +402,7 @@ class SupabaseDatasetStore:
 
     def sync_latest_model(self, local_model_path: Path = DEFAULT_MODEL_PATH) -> bool:
         """Descarga tkd_action_net.pt desde Supabase solo si el SHA-256 remoto difiere del local."""
-        if not self.configured:
+        if os.environ.get("TKD_DISABLE_AUTO_SUPABASE") == "1" or not self.configured:
             return False
         meta_raw = self._storage_download("models/model_meta.json")
         if not meta_raw:
@@ -426,7 +426,7 @@ class SupabaseDatasetStore:
         tmp_path.replace(local_model_path)
         print(
             f"[SUPABASE] Nuevo modelo sincronizado en {local_model_path} "
-            f"(val_acc={meta.get('valAcc')}%, humanClips={meta.get('humanClips')}).",
+            f"(val_acc={meta.get('valAcc')}%, humanClips={meta.get('humanClips')}, source={meta.get('source')}).",
             flush=True,
         )
         return True

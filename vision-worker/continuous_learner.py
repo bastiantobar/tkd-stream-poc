@@ -486,10 +486,31 @@ class ContinuousFeedbackLearner:
         threading.Thread(target=_job, daemon=True).start()
         return True
 
+    def _maybe_sync_cloud_model(self) -> None:
+        """Verifica en reposo cada 20 min si GitHub Actions publicó un modelo más nuevo en Supabase."""
+        if os.environ.get("TKD_DISABLE_AUTO_SUPABASE") == "1":
+            return
+        with self._lock:
+            if self._worker_busy or self._retraining:
+                return
+        try:
+            import dataset_store
+
+            if self.model_path.resolve() != dataset_store.DEFAULT_MODEL_PATH.resolve():
+                return
+            store = dataset_store.SupabaseDatasetStore(timeout=6.0)
+            if store.configured and store.sync_latest_model(self.model_path):
+                if self.action_clf is not None and hasattr(self.action_clf, "reload"):
+                    self.action_clf.reload(str(self.model_path))
+                    print("[AUTO-LEARN] Modelo descargado desde Supabase recargado en caliente.", flush=True)
+        except Exception:
+            pass
+
     def _poll_loop(self) -> None:
         # Calentar firmas en segundo plano sin frenar el arranque del worker
         self._warm_signatures_from_disk()
         current_wait = self.poll_interval
+        last_cloud_sync_ts = time.monotonic()
 
         while not self._stop_event.is_set():
             got_items = False
@@ -512,6 +533,11 @@ class ContinuousFeedbackLearner:
                             self.apply_feedback_item(item)
             except Exception:
                 pass
+
+            now_wall = time.monotonic()
+            if (now_wall - last_cloud_sync_ts) >= 1200.0:
+                last_cloud_sync_ts = now_wall
+                self._maybe_sync_cloud_model()
 
             if got_items:
                 current_wait = self.poll_interval

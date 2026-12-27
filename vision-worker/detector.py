@@ -3214,7 +3214,7 @@ def refine_score_events_with_retro_window(
         delta = int(ev.get("puntos") or 0)
         if delta <= 0:
             continue
-        gamjeom_active = str(ev.get("tecnica") or "") == "Gam-jeom del rival"
+        gamjeom_active = str(ev.get("tecnica") or "") in ("Falta", "Gam-jeom del rival")
         gj_delta = 1 if gamjeom_active else 0
         opp_gj_total: Optional[int] = None
         if scoreboard_engine is not None:
@@ -3269,7 +3269,13 @@ def refine_score_events_with_retro_window(
                 had_spin=bool(kin.has_real_spin or "giro" in tecnica.lower()),
             )
         # Alinear timestampVideo al impacto real detectado en la ventana retroactiva (excepto faltas puras y bono técnico)
-        is_pure_gamjeom = tecnica in ("Gam-jeom del rival", "Doble Gam-jeom del rival", "Bono técnico por giro")
+        is_pure_gamjeom = tecnica in (
+            "Falta",
+            "Gam-jeom del rival",
+            "Doble Gam-jeom del rival",
+            "Bono por giro",
+            "Bono técnico por giro",
+        )
         if delta >= 2 and not is_pure_gamjeom and kin.valid_frames >= 3:
             ev["timestampVideo"] = round(max(0.0, kin.impact_ts), 2)
 
@@ -3288,14 +3294,16 @@ def refine_score_events_with_retro_window(
                 else "PUNCH"
             )
             # Regla de pureza para auto-entrenamiento: solo auto-verificamos ground-truth oficial
-            # no ambiguo del marcador WT (evita envenenar la red con falsos giros en +2/+3).
+            # no ambiguo del marcador WT (evita envenenar la red con falsos giros en +2/+3 o faltas como puño).
+            ref_raised = bool(ref_sig is not None and ref_sig.gamjeom_detected)
             auto_verified = bool(
                 kin.valid_frames >= 5
                 and gj_delta == 0
+                and not ref_raised
                 and (
                     (delta == 2 and auto_label == "DIRECT_BODY" and kin.max_ankle_above_hip >= -0.05)
                     or (delta == 3 and auto_label == "DIRECT_HEAD" and kin.max_ankle_above_hip >= 0.0)
-                    or (delta == 1 and auto_label == "PUNCH" and kin.max_wrist_ext >= 0.80 and kin.max_ankle_above_hip < 0.12)
+                    or (delta == 1 and auto_label == "PUNCH" and kin.max_wrist_ext >= 0.88 and kin.max_ankle_above_hip < 0.08)
                     or (delta == 4 and auto_label == "SPIN_BODY" and kin.has_real_spin and kin.spin_score >= 0.55)
                     or (delta in (5, 6) and auto_label == "SPIN_HEAD" and kin.has_real_spin and kin.spin_score >= 0.55)
                     or (delta in (4, 5, 6) and auto_label == "COMBO" and not kin.has_real_spin and kin.distinct_kicks >= 2)
@@ -3698,6 +3706,17 @@ def main() -> int:
     )
     model = YOLO(args.model)
     crop_model = YOLO(args.crop_model) if args.crop_model else model
+    # Sincronizar el último modelo entrenado en la nube (Supabase / GitHub Actions) antes de cargarlo
+    if os.environ.get("TKD_DISABLE_AUTO_SUPABASE") != "1":
+        try:
+            import dataset_store
+
+            store = dataset_store.SupabaseDatasetStore(timeout=6.0)
+            if store.configured:
+                if not store.sync_latest_model():
+                    print("[SUPABASE] Modelo IA local ya está al día con la nube.", flush=True)
+        except Exception as exc:
+            print(f"[SUPABASE] No se pudo verificar modelo remoto al inicio (usando local): {exc}", flush=True)
     action_clf = action_net.ActionNetInference() if action_net is not None else None
     engine = TechniqueDetectorEngine(
         cooldown_sec=args.cooldown,
@@ -3735,15 +3754,6 @@ def main() -> int:
             flush=True,
         )
         if continuous_learner is not None and action_clf is not None:
-            try:
-                import dataset_store
-
-                store = dataset_store.SupabaseDatasetStore()
-                if store.configured and store.sync_latest_model():
-                    if hasattr(action_clf, "reload"):
-                        action_clf.reload(str(dataset_store.DEFAULT_MODEL_PATH))
-            except Exception:
-                pass
             learner = continuous_learner.ContinuousFeedbackLearner(
                 events_endpoint=args.endpoint,
                 action_clf=action_clf,
