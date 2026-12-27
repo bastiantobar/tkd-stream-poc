@@ -1064,104 +1064,85 @@ def resolve_technique_classification(
 
     if delta == 1:
         if gj_delta >= 1:
-            ref_confirm = f" confirmada por {ref_tag} y marcador oficial" if ref_gamjeom else ""
+            ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
                 "Gam-jeom del rival",
-                f"Penalización (Gam-jeom) a {opponent}{ref_confirm}: suma +1 punto oficial para {competitor} "
-                f"(marcador: {new_total}).{_gj_alert_suffix()}",
+                f"Falta de {opponent}{ref_confirm}: suma +1 punto para {competitor}.{_gj_alert_suffix()}",
             )
         if ref_gamjeom and not clear_punch_motion:
             return (
                 "Gam-jeom del rival",
-                f"Penalización (Gam-jeom) a {opponent} detectada por {ref_tag} en video: suma +1 punto oficial "
-                f"para {competitor} (marcador: {new_total}).{_gj_alert_suffix()}",
+                f"Falta de {opponent} señalada por {ref_tag}: suma +1 punto para {competitor}.{_gj_alert_suffix()}",
             )
         if clear_punch_motion:
             return (
                 "Puño al peto",
-                f"Golpe recto de puño al protector (+1 pt) confirmado en video y marcador oficial "
-                f"(marcador: {new_total}).",
+                "Golpe recto con el puño cerrado sobre la zona del peto (+1 pt).",
             )
         return (
             "Falta (Gam-jeom) o puño",
-            f"Suma +1 punto oficial para {competitor} por penalización al rival (Gam-jeom) o "
-            f"golpe de puño al peto (marcador: {new_total}).",
+            f"Suma +1 punto para {competitor} por falta del rival o golpe de puño al peto.",
         )
 
     if delta == 2:
         if gj_delta >= 2:
-            ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
+            ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
                 "Doble Gam-jeom del rival",
-                f"Dos penalizaciones consecutivas a {opponent}{ref_confirm}: suman +2 puntos oficiales para "
-                f"{competitor} (marcador: {new_total}).{_gj_alert_suffix()}",
+                f"Dos faltas consecutivas de {opponent}{ref_confirm}: suman +2 puntos para {competitor}.{_gj_alert_suffix()}",
             )
         if gj_delta == 1:
-            ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
+            ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
                 "Puño + Gam-jeom",
-                f"Golpe de puño (+1) combinado con penalización a {opponent} (+1){ref_confirm} = +2 puntos "
-                f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
+                f"Puño al peto (+1) más falta de {opponent} (+1){ref_confirm} = +2 puntos.{_gj_alert_suffix()}",
             )
         if recent_spin_bonus_candidate:
             return (
                 "Bono técnico por giro",
-                f"Bono técnico de +2 pts otorgado por los jueces a la técnica de giro previa "
-                f"(marcador oficial: {new_total}).",
+                "Puntos extra (+2) otorgados por los jueces a la patada con giro anterior.",
             )
-        # Regla oficial WT: un +2 limpio es Patada al peto directa salvo que la red neuronal
-        # confirme con alta confianza una acción compleja (combo) o giro sin bono todavía.
         if spin_confirmed and nn_spin_ratio >= 0.78 and spin_score >= 0.30:
             return (
                 "Patada con giro al peto",
-                f"Patada giratoria válida al peto (+2 pts; +4 si los jueces suman bono técnico) "
-                f"confirmada por red neuronal y rotación de torso (marcador: {new_total}).",
+                "Patada giratoria limpia al peto (+2 pts; +4 si los jueces suman el bono por giro).",
             )
         if nn_says_combo and same_leg_chain and height_change == "HEAD_TO_BODY":
             return (
                 "Devolución misma pierna · cambio de altura",
-                f"Acción compleja con la misma pierna (cabeza → peto, +2 pts) confirmada por la red IA "
-                f"(marcador: {new_total}).",
+                "Ataque continuo con la misma pierna bajando de cabeza a peto (+2 pts).",
             )
         if nn_says_combo and same_leg_chain:
             return (
                 "Devolución misma pierna al peto",
-                f"Patada con devolución de la misma pierna válida al peto (+2 pts) "
-                f"(marcador: {new_total}).",
+                "Patada rápida repitiendo la misma pierna sobre el peto (+2 pts).",
             )
         return (
             "Patada al peto",
-            f"{sim_prefix}Patada directa válida al peto (+2 pts, Art. 12 WT) confirmada en el impacto y marcador oficial "
-            f"(marcador: {new_total}).",
+            f"{sim_prefix}Patada directa limpia al peto (+2 pts).",
         )
 
     if delta == 3:
         if (gj_delta == 1 or ref_gamjeom) and not ankle_near_head:
-            ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
+            ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
                 "Patada al peto + Gam-jeom",
-                f"{sim_prefix}Patada al peto (+2) más penalización (Gam-jeom) a {opponent} (+1){ref_confirm} = +3 puntos "
-                f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
+                f"{sim_prefix}Patada al peto (+2) más falta de {opponent} (+1){ref_confirm} = +3 puntos.{_gj_alert_suffix()}",
             )
-        # Regla oficial WT: un +3 limpio es Patada a la cabeza directa; solo se marca como
-        # giro/compleja si la red neuronal + cinemática lo confirman con alta confianza.
         if spin_confirmed and nn_spin_ratio >= 0.78 and spin_score >= 0.30:
             return (
                 "Patada con giro a la cabeza",
-                f"{sim_prefix}Patada giratoria válida al casco (+3 pts; +5/+6 con bono técnico, Art. 12 WT) "
-                f"confirmada por red neuronal y rotación de torso (marcador: {new_total}).",
+                f"{sim_prefix}Patada giratoria limpia a la cabeza (+3 pts; suma extra si se otorga bono por giro).",
             )
         if nn_says_combo and same_leg_chain and height_change == "BODY_TO_HEAD":
             return (
                 "Devolución misma pierna · cambio de altura",
-                f"{sim_prefix}Acción compleja con la misma pierna sin bajar el pie: cambio de altura (peto → cabeza, +3 pts, Art. 12 WT) "
-                f"(marcador: {new_total}).",
+                f"{sim_prefix}Ataque con la misma pierna sin bajar el pie, subiendo de peto a cabeza (+3 pts).",
             )
         if nn_says_combo and alternating_chain and height_change == "BODY_TO_HEAD":
             return (
                 "Encadenada con cambio de altura",
-                f"{sim_prefix}Patadas encadenadas con cambio de altura (peto → cabeza, +3 pts, Art. 12 WT) "
-                f"confirmada por el marcador oficial (marcador: {new_total}).",
+                f"{sim_prefix}Patadas encadenadas subiendo de peto a cabeza (+3 pts).",
             )
         clear_body_plus_punch = bool(
             kinematics is not None
@@ -1174,103 +1155,90 @@ def resolve_technique_classification(
         if clear_body_plus_punch:
             return (
                 "Combinación peto + puño",
-                f"{sim_prefix}Combinación puntuable (+3 pts: patada al peto + puño, Art. 12 WT) confirmada en video y marcador oficial "
-                f"(marcador: {new_total}).",
+                f"{sim_prefix}Combinación rápida de patada al peto (+2) y puño (+1) = +3 puntos.",
             )
         return (
             "Patada a la cabeza",
-            f"{sim_prefix}Patada directa válida al casco (+3 pts, Art. 12 WT) confirmada en el impacto y marcador oficial "
-            f"(marcador: {new_total}).",
+            f"{sim_prefix}Patada directa limpia a la cabeza del rival (+3 pts).",
         )
 
     if delta == 4:
         if gj_delta == 1 and ankle_near_head:
-            ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
+            ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
                 "Cabeza + Gam-jeom",
-                f"{sim_prefix}Patada directa al casco (+3) más penalización a {opponent} (+1){ref_confirm} = +4 puntos "
-                f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
+                f"{sim_prefix}Patada a la cabeza (+3) más falta de {opponent} (+1){ref_confirm} = +4 puntos.{_gj_alert_suffix()}",
             )
         if mixed_spin_combo:
             return (
                 "Combinación con giro encadenado",
-                f"{sim_prefix}Acción compleja encadenada mezclando patada directa y técnica de giro al peto (+4 pts, Art. 12 WT) "
-                f"(marcador: {new_total}).",
+                f"{sim_prefix}Combinación rápida mezclando patada directa y giro al peto (+4 pts).",
             )
         if spin_confirmed:
             return (
                 "Patada con giro al peto",
-                f"{sim_prefix}Patada giratoria válida al peto (+4 pts: +2 base +2 bono técnico, Art. 12 WT) con rotación de torso confirmada "
-                f"(marcador: {new_total}).",
+                f"{sim_prefix}Patada al peto con giro completo del cuerpo (+2 base y +2 extra por giro).",
             )
         if same_leg_chain:
             return (
                 "Doble acción misma pierna al peto",
-                f"{sim_prefix}Dos impactos válidos al peto (+4 pts, Art. 12 WT) con devolución rápida de la misma pierna "
-                f"(marcador: {new_total}).",
+                f"{sim_prefix}Dos impactos seguidos al peto con la misma pierna (+4 pts).",
             )
         if alternating_chain:
             return (
                 "Patadas encadenadas al peto",
-                f"{sim_prefix}Dos patadas encadenadas rápidas (izq ↔ der) al peto (+4 pts, Art. 12 WT) "
-                f"(marcador: {new_total}).",
+                f"{sim_prefix}Dos patadas rápidas alternando piernas sobre el peto (+4 pts).",
             )
         if valid_pose:
             return (
                 "Doble patada al peto",
-                f"{sim_prefix}Combinación rápida sin giro (+4 pts: doble impacto al peto o cabeza + puño, Art. 12 WT) "
-                f"confirmada por el marcador oficial (marcador: {new_total}).",
+                f"{sim_prefix}Combinación rápida de doble impacto al peto (+4 pts).",
             )
         return (
             "Combinación (+4 pts)",
-            f"{sim_prefix}Acción puntuable de +4 pts confirmada por el marcador oficial (marcador: {new_total}).",
+            f"{sim_prefix}Jugada combinada de +4 puntos.",
         )
 
     if delta in (5, 6):
         if delta == 5 and gj_delta == 1 and spin_confirmed:
-            ref_confirm = f" ({ref_tag} confirmada)" if ref_gamjeom else ""
+            ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
                 "Giro al peto + Gam-jeom",
-                f"{sim_prefix}Patada con giro al peto (+4) más penalización a {opponent} (+1){ref_confirm} = +5 puntos "
-                f"oficiales (marcador: {new_total}).{_gj_alert_suffix()}",
+                f"{sim_prefix}Patada con giro al peto (+4) más falta de {opponent} (+1){ref_confirm} = +5 puntos.{_gj_alert_suffix()}",
             )
         if mixed_spin_combo:
             return (
                 "Combinación con giro encadenado",
-                f"{sim_prefix}Acción compleja encadenada mezclando patada directa y giro al casco (+{delta} pts, Art. 12 WT) "
-                f"(marcador: {new_total}).",
+                f"{sim_prefix}Combinación rápida mezclando patada directa y giro a la cabeza (+{delta} pts).",
             )
         if spin_confirmed:
             return (
                 "Patada con giro a la cabeza",
-                f"{sim_prefix}Patada giratoria válida al casco (+{delta} pts, Art. 12 WT) con rotación de torso confirmada "
-                f"(marcador: {new_total}).",
+                f"{sim_prefix}Patada giratoria limpia a la cabeza con giro completo (+{delta} pts).",
             )
         if delta == 6 and valid_pose:
             return (
                 "Doble patada a la cabeza" if ankle_near_head else "Combinación de alto puntaje",
-                f"{sim_prefix}Combinación encadenada de alto puntaje (+6 pts, Art. 12 WT) "
-                f"confirmada por el marcador oficial (marcador: {new_total}).",
+                f"{sim_prefix}Secuencia encadenada de alto puntaje (+6 pts).",
             )
         if valid_pose:
             combo_detail = (
-                "con devolución de la misma pierna y cambio de altura (peto +2 → cabeza +3)"
+                "con la misma pierna subiendo de peto (+2) a cabeza (+3)"
                 if (same_leg_chain and height_change != "NONE")
-                else "encadenadas con cambio de altura (peto +2 ↔ cabeza +3)"
+                else "encadenada cambiando de peto (+2) a cabeza (+3)"
                 if (alternating_chain and height_change != "NONE")
-                else "de patada al peto (+2) y patada directa a la cabeza (+3) sin giro"
+                else "de patada al peto (+2) y patada a la cabeza (+3)"
             )
             return (
                 "Combinación peto + cabeza",
-                f"{sim_prefix}Combinación rápida {combo_detail} confirmada por el marcador oficial (marcador: {new_total}).",
+                f"{sim_prefix}Combinación rápida {combo_detail}.",
             )
         return (
             f"Combinación (+{delta} pts)",
-            f"{sim_prefix}Acción puntuable de +{delta} pts confirmada por el marcador oficial (marcador: {new_total}).",
+            f"{sim_prefix}Jugada combinada de +{delta} puntos.",
         )
 
     return (
         "Combinación puntuable",
-        f"{sim_prefix}Acciones válidas consecutivas (+{delta} pts, Art. 12 WT) confirmadas por el marcador oficial "
-        f"(marcador: {new_total}).",
+        f"{sim_prefix}Secuencia rápida de impactos válidos (+{delta} pts).",
     )

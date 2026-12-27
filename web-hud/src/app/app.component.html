@@ -300,8 +300,8 @@
                 </button>
                 <button type="button" class="hero-card hero-card-secondary" (click)="toggleRulesModal()">
                   <span class="hero-card-eyebrow">GUÍA INTERACTIVA</span>
-                  <strong>Explorar Reglamento WT y Avatares</strong>
-                  <span>Puntajes Art. 12/14 y vista previa animada</span>
+                  <strong>Explorar Guía de Puntajes y Avatares</strong>
+                  <span>Cómo puntúa cada técnica y vista previa animada</span>
                 </button>
               </div>
 
@@ -315,19 +315,14 @@
           </div>
         }
 
-        <!-- Capa HUD: Avatar animado de la técnica (o par simultáneo) en la esquina inferior izquierda -->
+        <!-- Capa HUD: siempre 1 sola tarjeta lower-third centrada (acciones consecutivas pasan por cola legible) -->
         <div class="hud-overlay-corner">
-          @if (secondaryHudEvent(); as secEv) {
-            <app-technique-avatar
-              [event]="secEv"
-              [fading]="hudFadingOut()"
-              [formattedTime]="secEv.timestampVideo > 0 ? formatSeconds(secEv.timestampVideo) : ''"
-            ></app-technique-avatar>
-          }
           @for (ev of activeHudEvent() ? [activeHudEvent()!] : []; track hudRenderKey()) {
             <app-technique-avatar
               [event]="ev"
               [fading]="hudFadingOut()"
+              [durationMs]="hudDisplayDurationMs()"
+              [queuedCount]="hudQueueCount()"
               [formattedTime]="ev.timestampVideo > 0 ? formatSeconds(ev.timestampVideo) : ''"
             ></app-technique-avatar>
           }
@@ -353,7 +348,7 @@
                   <span class="hover-pts">+{{ hm.points }}</span>
                 </div>
                 <div class="hover-tech">{{ hm.tecnica }}</div>
-                <div class="hover-sub">{{ hm.koreanName }} · {{ hm.article }}</div>
+                <div class="hover-sub">{{ hm.koreanName }} · {{ hm.zoneLabel }}</div>
               </div>
             }
 
@@ -439,7 +434,7 @@
                   >
                     <div class="item-top">
                       <span class="item-comp">{{ item.competidor === 'CHUNG' ? 'CHUNG · AZUL' : 'HONG · ROJO' }}</span>
-                      <span class="item-wt-tag">{{ getTechniqueMeta(item).article }}</span>
+                      <span class="item-wt-tag">{{ getTechniqueMeta(item).zoneLabel }}</span>
                       <span class="item-meta">
                         {{ item.timestampVideo > 0 ? formatSeconds(item.timestampVideo) : item.recibidoEn }}
                       </span>
@@ -447,7 +442,7 @@
                     </div>
                     <div class="item-tech">{{ item.tecnica }}</div>
                     <div class="item-korean">{{ getTechniqueMeta(item).koreanName }}</div>
-                    <p class="item-exp">{{ item.explicacion }}</p>
+                    <p class="item-exp">{{ getReadableExplanation(item) }}</p>
                   </article>
                 }
               }
@@ -470,14 +465,13 @@
               </div>
 
               <div class="rules-body">
-                <div class="rules-section-label">TABLA OFICIAL DE PUNTAJES (ART. 12 &amp; ART. 14 WT) — clic en cualquier técnica para ver su avatar animado</div>
+                <div class="rules-section-label">TABLA DE PUNTAJES — haz clic en cualquier técnica para ver su animación</div>
                 <div class="rules-scoring-grid">
                   @for (rule of wtScoringTable; track rule.name) {
                     <button type="button" class="rule-card" (click)="previewRuleAvatar(rule)">
                       <div class="rule-card-top">
                         <span class="rule-pts-pill">{{ rule.points }}</span>
                         <span class="rule-preview-chip">Ver avatar ▶</span>
-                        <span class="rule-art-pill">{{ rule.article }}</span>
                       </div>
                       <div class="rule-name">{{ rule.name }}</div>
                       <div class="rule-korean">{{ rule.korean }}</div>
@@ -488,7 +482,7 @@
 
                 <div class="rules-two-col">
                   <div class="rules-box">
-                    <div class="rules-section-label">FORMATO DE COMBATE Y DESEMPATE (ART. 15 WT)</div>
+                    <div class="rules-section-label">CÓMO SE GANA UN COMBATE</div>
                     <ul class="rules-list">
                       @for (fmt of wtMatchFormatRules; track fmt.label) {
                         <li>
@@ -499,7 +493,7 @@
                   </div>
 
                   <div class="rules-box">
-                    <div class="rules-section-label">ACTOS PROHIBIDOS — GAM-JEOM (ART. 14 WT)</div>
+                    <div class="rules-section-label">FALTAS PRINCIPALES (GAM-JEOM · +1 AL RIVAL)</div>
                     <ul class="rules-list">
                       @for (act of wtGamjeomActs; track act) {
                         <li>{{ act }}</li>

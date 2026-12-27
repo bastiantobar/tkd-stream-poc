@@ -163,15 +163,20 @@
 
   <div class="avatar-vdivider" aria-hidden="true"></div>
 
-  <!-- Zona 3: Nombre coreano + explicación reglamentaria -->
+  <!-- Zona 3: Nombre coreano + explicación clara -->
   <div class="avatar-desc-zone">
     <div class="avatar-korean-row">
       <span class="avatar-korean-name">{{ meta.koreanName }}</span>
-      @if (formattedTime) {
-        <span class="avatar-time">{{ formattedTime }}</span>
-      }
+      <div class="avatar-right-meta">
+        @if (queuedCount > 0) {
+          <span class="avatar-queue-chip">+{{ queuedCount }} siguiente</span>
+        }
+        @if (formattedTime) {
+          <span class="avatar-time">{{ formattedTime }}</span>
+        }
+      </div>
     </div>
-    <p class="avatar-desc">{{ event.explicacion || meta.shortRule }}</p>
+    <p class="avatar-desc">{{ readableDescription }}</p>
   </div>
 
   <!-- Zona 4: Badge dorado olímpico de puntos -->
@@ -179,6 +184,6 @@
 
   <!-- Barra de duración ultra fina al ras inferior -->
   <div class="avatar-countdown-track" aria-hidden="true">
-    <div class="avatar-countdown-fill"></div>
+    <div class="avatar-countdown-fill" [style.animation-duration.ms]="durationMs"></div>
   </div>
 </div>

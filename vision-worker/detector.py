@@ -109,31 +109,22 @@ TECHNIQUES = (
         "BANDAL_CHAGUI": {
             "tecnica": "Patada al peto",
             "puntos": 2,
-            "explicacion": (
-                "Impacto válido al peto (+2 pts, Art. 12 WT). Golpe limpio con el pie "
-                "sobre la zona puntuable del torso."
-            ),
+            "explicacion": "Patada limpia con el pie sobre el protector del torso (+2 pts).",
         },
         "DOLYO_HEAD": {
             "tecnica": "Patada a la cabeza",
             "puntos": 3,
-            "explicacion": (
-                "Impacto válido al casco (+3 pts, Art. 12 WT). Requiere contacto limpio sin agarrar."
-            ),
+            "explicacion": "Patada limpia con el pie a la cabeza del rival (+3 pts).",
         },
         "SPIN_BODY": {
             "tecnica": "Patada con giro al peto",
             "puntos": 4,
-            "explicacion": (
-                "Patada giratoria válida al peto (+4 pts, Art. 12 WT). Rotación de torso con impacto al peto."
-            ),
+            "explicacion": "Patada al peto con giro completo del cuerpo (+4 pts).",
         },
         "SPIN_HEAD": {
             "tecnica": "Patada con giro a la cabeza",
             "puntos": 5,
-            "explicacion": (
-                "Patada giratoria válida al casco (+5 pts, Art. 12 WT). Rotación completa con impacto a la cabeza."
-            ),
+            "explicacion": "Patada giratoria limpia a la cabeza (+5 pts).",
         },
     }
 )
@@ -787,47 +778,32 @@ SCORE_DELTA_TECHNIQUES: Dict[int, Dict[str, object]] = (
         1: {
             "tecnica": "Puño al peto / Gam-jeom",
             "puntos": 1,
-            "explicacion": (
-                "Punto oficial confirmado (+1 pt, Art. 12/14 WT): golpe válido de puño al peto "
-                "o penalización (Gam-jeom) otorgada por falta del rival."
-            ),
+            "explicacion": "Punto por golpe recto de puño al peto o falta del rival (+1 pt).",
         },
         2: {
             "tecnica": "Patada al peto",
             "puntos": 2,
-            "explicacion": (
-                "Impacto válido al peto (+2 pts, Art. 12 WT) confirmado por el marcador oficial "
-                "del sistema electrónico."
-            ),
+            "explicacion": "Patada limpia con el pie sobre el protector del torso (+2 pts).",
         },
         3: {
             "tecnica": "Patada a la cabeza",
             "puntos": 3,
-            "explicacion": (
-                "Impacto válido al casco (+3 pts, Art. 12 WT) confirmado por el marcador oficial "
-                "del sistema electrónico."
-            ),
+            "explicacion": "Patada limpia que conecta en el casco del rival (+3 pts).",
         },
         4: {
             "tecnica": "Patada con giro al peto",
             "puntos": 4,
-            "explicacion": (
-                "Patada giratoria válida al peto (+4 pts, Art. 12 WT) confirmada por el marcador oficial."
-            ),
+            "explicacion": "Patada al peto con giro completo del cuerpo (+4 pts).",
         },
         5: {
             "tecnica": "Patada con giro a la cabeza",
             "puntos": 5,
-            "explicacion": (
-                "Patada giratoria válida al casco (+5 pts, Art. 12 WT) confirmada por el marcador oficial."
-            ),
+            "explicacion": "Patada giratoria limpia a la cabeza (+5 pts).",
         },
         6: {
             "tecnica": "Patada con giro a la cabeza",
             "puntos": 6,
-            "explicacion": (
-                "Patada giratoria válida al casco (+6 pts, Art. 12 WT 2025-26) confirmada por el marcador oficial."
-            ),
+            "explicacion": "Patada giratoria a la cabeza con bono máximo (+6 pts).",
         },
     }
 )
@@ -1730,10 +1706,7 @@ class ScoreboardEventEngine:
             )
             tecnica = "Gam-jeom del rival"
             puntos = 1
-            explicacion = (
-                f"Penalización (Gam-jeom, Art. 14 WT) a {opponent}: suma +1 punto oficial para {competitor} "
-                f"(marcador oficial: {new_total}).{alert}{gap_note}"
-            )
+            explicacion = f"Falta de {opponent}: suma +1 punto para {competitor}.{alert}{gap_note}"
             return {
                 "timestampVideo": round(event_ts, 2),
                 "competidor": competitor,
@@ -1750,9 +1723,7 @@ class ScoreboardEventEngine:
         else:
             tecnica = "Combinación puntuable"
             puntos = int(delta)
-            explicacion = (
-                f"Acciones válidas consecutivas (+{delta} pts, Art. 12 WT) confirmadas por el marcador oficial."
-            )
+            explicacion = f"Secuencia rápida de impactos válidos (+{delta} pts)."
 
         pose_ctx = self._find_recent_pose(competitor, video_ts, max_age=2.8)
         if pose_ctx is not None:
@@ -1760,9 +1731,9 @@ class ScoreboardEventEngine:
             # Alinear timestamp al instante real del impacto detectado por pose (evita ~1s de retardo del gráfico TV)
             if delta >= 2:
                 event_ts = pose_ts
-            explicacion = f"{explicacion} Confirmado en video con {pose_tech.lower()} (marcador: {new_total}).{gap_note}"
+            explicacion = f"{explicacion}{gap_note}"
         else:
-            explicacion = f"{explicacion} (Marcador oficial: {new_total}).{gap_note}"
+            explicacion = f"{explicacion}{gap_note}"
 
         return {
             "timestampVideo": round(max(0.0, event_ts), 2),

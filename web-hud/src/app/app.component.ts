@@ -46,6 +46,7 @@ import {
   WT_SCORING_TABLE,
   WtScoringRuleItem,
   resolveTechniqueMeta,
+  simplifyExplanation,
 } from './data/wt-rules';
 
 interface SessionSyncRequest {
@@ -105,9 +106,10 @@ export class AppComponent implements OnInit, OnDestroy {
   readonly liveTestMode = signal<boolean>(this.loadSavedLiveMode());
 
   readonly activeHudEvent = signal<EventoTecnica | null>(null);
-  readonly secondaryHudEvent = signal<EventoTecnica | null>(null);
   readonly hudFadingOut = signal<boolean>(false);
   readonly hudRenderKey = signal<number>(0);
+  readonly hudDisplayDurationMs = signal<number>(5200);
+  readonly hudQueueCount = signal<number>(0);
 
   readonly pendingQueue = signal<EventoTecnica[]>([]);
   readonly history = signal<EventoHistorial[]>([]);
@@ -129,7 +131,7 @@ export class AppComponent implements OnInit, OnDestroy {
     ts: number;
     tecnica: string;
     koreanName: string;
-    article: string;
+    zoneLabel: string;
   } | null>(null);
   readonly gamjeomSlots = [1, 2, 3, 4, 5];
   readonly editingItemId = signal<number | null>(null);
@@ -294,7 +296,7 @@ export class AppComponent implements OnInit, OnDestroy {
       ts: number;
       tecnica: string;
       koreanName: string;
-      article: string;
+      zoneLabel: string;
     }> = [];
     for (const ev of combined) {
       const ts = ev.timestampVideo || 0;
@@ -315,7 +317,7 @@ export class AppComponent implements OnInit, OnDestroy {
         ts,
         tecnica: ev.tecnica,
         koreanName: meta.koreanName,
-        article: meta.article,
+        zoneLabel: meta.zoneLabel,
       });
     }
     return out.sort((a, b) => a.ts - b.ts);
@@ -358,6 +360,12 @@ export class AppComponent implements OnInit, OnDestroy {
   private uploadAbortController: AbortController | null = null;
   private fadeTimerId: ReturnType<typeof setTimeout> | null = null;
   private hideTimerId: ReturnType<typeof setTimeout> | null = null;
+  private readonly hudDisplayQueue: EventoTecnica[] = [];
+  private hudShownAtMs = 0;
+  private readonly HUD_SOLO_MS = 5200;
+  private readonly HUD_MIN_READ_MS = 3400;
+  private readonly HUD_QUEUED_MS = 3800;
+  private readonly HUD_MAX_QUEUE = 3;
   private chromeTimerId: ReturnType<typeof setTimeout> | null = null;
   private pulseTimerId: ReturnType<typeof setTimeout> | null = null;
   private feedbackToastTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -807,6 +815,10 @@ export class AppComponent implements OnInit, OnDestroy {
     return resolveTechniqueMeta(ev);
   }
 
+  getReadableExplanation(ev: EventoTecnica): string {
+    return simplifyExplanation(ev.explicacion, resolveTechniqueMeta(ev).shortRule);
+  }
+
   toggleHistoryDrawer(): void {
     const next = !this.historyDrawerOpen();
     this.historyDrawerOpen.set(next);
@@ -894,20 +906,11 @@ export class AppComponent implements OnInit, OnDestroy {
       competidor: rule.visualType === 'HEAD_KICK' || rule.visualType === 'SPIN_HEAD' ? 'HONG' : 'CHUNG',
       tecnica: rule.name,
       puntos: pts,
-      explicacion: `${rule.description} (${rule.article}).`,
+      explicacion: rule.description,
     };
     this.rulesModalOpen.set(false);
-    this.clearHudTimers();
-    this.hudFadingOut.set(false);
-    this.secondaryHudEvent.set(null);
-    this.activeHudEvent.set(sample);
-    this.hudRenderKey.update((k) => k + 1);
-    this.fadeTimerId = setTimeout(() => this.hudFadingOut.set(true), 4500);
-    this.hideTimerId = setTimeout(() => {
-      this.activeHudEvent.set(null);
-      this.secondaryHudEvent.set(null);
-      this.hudFadingOut.set(false);
-    }, 5000);
+    this.clearHudQueue();
+    this.showHudCardNow(sample, this.HUD_SOLO_MS);
   }
 
   loadBroadcast(): void {
@@ -950,6 +953,7 @@ export class AppComponent implements OnInit, OnDestroy {
     this.pendingQueue.set([]);
     if (previousVideoId && previousVideoId !== videoId) {
       this.history.set([]);
+      this.clearHudQueue();
       this.clearHudTimers();
       this.activeHudEvent.set(null);
       this.hudFadingOut.set(false);
@@ -1052,6 +1056,7 @@ export class AppComponent implements OnInit, OnDestroy {
   clearHistory(): void {
     this.history.set([]);
     this.pendingQueue.set([]);
+    this.clearHudQueue();
     this.editingItemId.set(null);
   }
 
@@ -1113,9 +1118,9 @@ export class AppComponent implements OnInit, OnDestroy {
     const startSec = this.safeGetPlayerTime();
     this.history.set([]);
     this.pendingQueue.set([]);
+    this.clearHudQueue();
     this.clearHudTimers();
     this.activeHudEvent.set(null);
-    this.secondaryHudEvent.set(null);
     this.hudFadingOut.set(false);
     // Invalida caché VOD atómicamente en /api/eventos/sesion con forceReanalyze=true
     this.emitSessionSync(videoId, startSec, this.activeWorkerUrl() || undefined, true, true);
@@ -1167,6 +1172,7 @@ export class AppComponent implements OnInit, OnDestroy {
 
     if (previousVideoId && previousVideoId !== videoId) {
       this.history.set([]);
+      this.clearHudQueue();
       this.clearHudTimers();
       this.activeHudEvent.set(null);
       this.hudFadingOut.set(false);
@@ -1358,29 +1364,70 @@ export class AppComponent implements OnInit, OnDestroy {
       return;
     }
 
-    const prev = this.activeHudEvent();
-    const isSimultaneousDual =
-      prev !== null &&
-      prev.competidor !== evento.competidor &&
-      Math.abs((prev.timestampVideo ?? 0) - (evento.timestampVideo ?? 0)) <= 1.8;
-
-    this.clearHudTimers();
-    this.hudFadingOut.set(false);
-    this.secondaryHudEvent.set(isSimultaneousDual ? prev : null);
-    this.activeHudEvent.set(evento);
-    this.hudRenderKey.update((k) => k + 1);
+    // El marcador superior siempre pulsa al instante, aunque la tarjeta espere su turno de lectura
     this.triggerScorePulse(evento.competidor, evento.puntos);
 
-    // Mostrar la tarjeta durante 5 segundos antes de desvanecerse por completo
+    // Mostrar siempre 1 sola tarjeta lower-third a la vez y garantizar tiempo mínimo de lectura
+    const active = this.activeHudEvent();
+    if (!active) {
+      this.showHudCardNow(evento, this.HUD_SOLO_MS);
+      return;
+    }
+
+    const elapsedMs = Date.now() - this.hudShownAtMs;
+    if (elapsedMs >= this.HUD_MIN_READ_MS && this.hudDisplayQueue.length === 0) {
+      this.showHudCardNow(evento, this.HUD_SOLO_MS);
+      return;
+    }
+
+    // Encolar para que el espectador alcance a leer la tarjeta actual sin tapar el tatami
+    this.hudDisplayQueue.push(evento);
+    if (this.hudDisplayQueue.length > this.HUD_MAX_QUEUE) {
+      this.hudDisplayQueue.splice(0, this.hudDisplayQueue.length - this.HUD_MAX_QUEUE);
+    }
+    this.hudQueueCount.set(this.hudDisplayQueue.length);
+
+    // Si la tarjeta actual ya tiene una siguiente esperando, acortar su cierre al mínimo legible (3.4s)
+    const remainingToMin = Math.max(350, this.HUD_MIN_READ_MS - elapsedMs);
+    this.scheduleHudExit(remainingToMin);
+  }
+
+  private showHudCardNow(evento: EventoTecnica, durationMs: number): void {
+    this.clearHudTimers();
+    this.hudFadingOut.set(false);
+    this.hudShownAtMs = Date.now();
+    this.hudDisplayDurationMs.set(durationMs);
+    this.hudQueueCount.set(this.hudDisplayQueue.length);
+    this.activeHudEvent.set(evento);
+    this.hudRenderKey.update((k) => k + 1);
+    this.scheduleHudExit(durationMs);
+  }
+
+  private scheduleHudExit(totalMs: number): void {
+    this.clearHudTimers();
+    const fadeLead = Math.min(420, Math.floor(totalMs * 0.2));
+    const fadeAt = Math.max(120, totalMs - fadeLead);
+
     this.fadeTimerId = setTimeout(() => {
       this.hudFadingOut.set(true);
-    }, 4500);
+    }, fadeAt);
 
     this.hideTimerId = setTimeout(() => {
-      this.activeHudEvent.set(null);
-      this.secondaryHudEvent.set(null);
-      this.hudFadingOut.set(false);
-    }, 5000);
+      const nextEv = this.hudDisplayQueue.shift();
+      this.hudQueueCount.set(this.hudDisplayQueue.length);
+      if (nextEv) {
+        const nextDuration = this.hudDisplayQueue.length > 0 ? this.HUD_QUEUED_MS : this.HUD_SOLO_MS;
+        this.showHudCardNow(nextEv, nextDuration);
+      } else {
+        this.activeHudEvent.set(null);
+        this.hudFadingOut.set(false);
+      }
+    }, totalMs);
+  }
+
+  private clearHudQueue(): void {
+    this.hudDisplayQueue.length = 0;
+    this.hudQueueCount.set(0);
   }
 
   private emitSessionSync(

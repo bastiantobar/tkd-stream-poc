@@ -184,6 +184,25 @@
   line-height: 1.2;
 }
 
+.avatar-right-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.avatar-queue-chip {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #fde68a;
+  background: rgba(245, 180, 0, 0.16);
+  border: 1px solid rgba(253, 224, 71, 0.34);
+  white-space: nowrap;
+}
+
 .avatar-time {
   font-family: var(--font-mono);
   font-size: 11px;

@@ -1,7 +1,7 @@
 import { CommonModule } from '@angular/common';
 import { Component, Input } from '@angular/core';
 import { EventoTecnica } from '../../models/evento-tecnica.model';
-import { TechniqueRuleMeta, resolveTechniqueMeta } from '../../data/wt-rules';
+import { TechniqueRuleMeta, resolveTechniqueMeta, simplifyExplanation } from '../../data/wt-rules';
 
 @Component({
   selector: 'app-technique-avatar',
@@ -14,9 +14,15 @@ export class TechniqueAvatarComponent {
   @Input({ required: true }) event!: EventoTecnica;
   @Input() fading = false;
   @Input() formattedTime = '';
+  @Input() durationMs = 5200;
+  @Input() queuedCount = 0;
 
   get meta(): TechniqueRuleMeta {
     return resolveTechniqueMeta(this.event);
+  }
+
+  get readableDescription(): string {
+    return simplifyExplanation(this.event.explicacion, this.meta.shortRule);
   }
 
   get isChung(): boolean {
