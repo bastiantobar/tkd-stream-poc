@@ -74,8 +74,10 @@ def main() -> int:
     parser.add_argument("--urls-file", type=str, default="", help="Archivo .txt con 1 URL por línea.")
     parser.add_argument("--out", type=str, default=str(DEFAULT_DATASET_DIR), help="Carpeta destino del dataset.")
     parser.add_argument("--profile", type=str, default="AUTO", help="Perfil de marcador (AUTO, WT_VERTICAL, HORIZONTAL_CHILE).")
-    parser.add_argument("--skip", type=int, default=2, help="Frames saltados entre lecturas (default: 2).")
-    parser.add_argument("--max-minutes", type=float, default=12.0, help="Máximo de minutos por video.")
+    parser.add_argument("--skip", type=int, default=2, help="Frames saltados entre lecturas (default: 2; usa 3 en streams largos).")
+    parser.add_argument("--max-minutes", type=float, default=12.0, help="Duración máxima en minutos por tramo (o video si --slices=1).")
+    parser.add_argument("--slices", type=int, default=1, help="Cantidad de tramos espaciados a muestrear en videos de varias horas (default: 1).")
+    parser.add_argument("--step-minutes", type=float, default=35.0, help="Salto en minutos entre tramos cuando --slices > 1 (default: 35).")
     parser.add_argument("--cookies-browser", type=str, default=None, help="Navegador para cookies de YouTube (chrome, firefox, safari).")
     parser.add_argument("--cookies-file", type=str, default=None, help="Archivo cookies.txt opcional.")
     parser.add_argument("--prune-idle", action="store_true", help="Elimina clips nuevos donde no haya patada, giro ni puño.")
@@ -96,27 +98,49 @@ def main() -> int:
     action_clf = action_net.ActionNetInference()
 
     total_events = 0
-    for idx, raw_url in enumerate(targets, start=1):
-        vid = detector.extract_video_id(raw_url)
-        start_sec = detector.parse_start_seconds(raw_url)
-        print(f"\n[MINER {idx}/{len(targets)}] Analizando {vid} desde t={start_sec:.0f}s...", flush=True)
-        res = detector.analyze_video_once(
-            url=raw_url,
-            endpoint="",  # Modo batch offline: cero tráfico hacia Render
-            video_id=vid,
-            start_sec=start_sec,
-            preloaded_model=yolo_model,
-            preloaded_action_net=action_clf,
-            save_clips_dir=str(out_dir),
-            scoreboard_profile=args.profile,
-            skip=args.skip,
-            max_video_seconds=max(60.0, float(args.max_minutes) * 60.0),
-            max_wall_seconds=max(180.0, float(args.max_minutes) * 90.0),
-            cookies_path=args.cookies_file,
-            cookies_browser=args.cookies_browser,
-        )
-        total_events += int(res.get("eventsSent") or 0)
-        print(f"[MINER {idx}/{len(targets)}] Resultado: {res}", flush=True)
+    slice_sec = max(60.0, float(args.max_minutes) * 60.0)
+    step_sec = max(slice_sec, float(args.step_minutes) * 60.0)
+    num_slices = max(1, int(args.slices))
+    store = SupabaseDatasetStore() if args.sync_supabase else None
+
+    try:
+        for idx, raw_url in enumerate(targets, start=1):
+            vid = detector.extract_video_id(raw_url)
+            cur_start = detector.parse_start_seconds(raw_url)
+            for s_idx in range(1, num_slices + 1):
+                tag = f"{idx}/{len(targets)}" + (f" · tramo {s_idx}/{num_slices}" if num_slices > 1 else "")
+                print(f"\n[MINER {tag}] Analizando {vid} desde t={cur_start:.0f}s ({cur_start/60.0:.1f} min)...", flush=True)
+                res = detector.analyze_video_once(
+                    url=raw_url,
+                    endpoint="",  # Modo batch offline: cero tráfico hacia Render
+                    video_id=vid,
+                    start_sec=cur_start,
+                    preloaded_model=yolo_model,
+                    preloaded_action_net=action_clf,
+                    save_clips_dir=str(out_dir),
+                    scoreboard_profile=args.profile,
+                    skip=args.skip,
+                    max_video_seconds=slice_sec,
+                    max_wall_seconds=max(180.0, float(args.max_minutes) * 90.0),
+                    cookies_path=args.cookies_file,
+                    cookies_browser=args.cookies_browser,
+                )
+                total_events += int(res.get("eventsSent") or 0)
+                print(f"[MINER {tag}] Resultado: {res}", flush=True)
+
+                if res.get("status") != "done":
+                    break
+                last_ts = float(res.get("lastTimestamp") or 0.0)
+                # Si el video terminó antes de completar el tramo, ya llegamos al final (no es stream de varias horas)
+                if last_ts < (cur_start + slice_sec - 20.0):
+                    break
+                cur_start += step_sec
+
+            # Sincronizar al terminar cada video para no perder progreso si el usuario detiene luego
+            if store is not None and store.configured:
+                store.push_local_dataset(out_dir)
+    except KeyboardInterrupt:
+        print("\n[MINER] Detenido por usuario (Ctrl+C). Guardando y limpiando clips capturados hasta ahora...", flush=True)
 
     after_files = sorted(out_dir.glob("*.npz"))
     new_files = [p for p in after_files if p.stem not in before_set]
@@ -136,8 +160,7 @@ def main() -> int:
         flush=True,
     )
 
-    if args.sync_supabase:
-        store = SupabaseDatasetStore()
+    if store is not None and store.configured:
         store.push_local_dataset(out_dir)
 
     return 0
