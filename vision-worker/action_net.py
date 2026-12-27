@@ -1282,11 +1282,14 @@ def auto_label_clip_kinematics(
     if gj_delta > 0 or ref_raised or delta <= 0:
         return None, False
     vf, max_vel = compute_limb_motion_velocity(kps_seq, kp_conf=kp_conf)
-    if vf < 5 or max_vel < 0.85:
+    if vf < 5:
         return None, False
 
     kin = analyze_sequence_kinematics(kps_seq, timestamps, kp_conf=kp_conf)
     is_spin = bool(has_spin or kin.has_real_spin or max(float(spin_score), float(kin.spin_score)) >= 0.45)
+    has_active_motion = bool(max_vel >= 0.85 or kin.max_ankle_above_hip >= -0.05)
+    if not has_active_motion:
+        return None, False
 
     if delta == 2:
         return "DIRECT_BODY", True

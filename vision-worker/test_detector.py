@@ -997,6 +997,27 @@ def test_skip_label_exclusion_and_dataset_miner_filter() -> None:
         assert mine_dataset.is_informative_clip(kick_path) is True
         assert mine_dataset.is_informative_clip(idle_path) is False
 
+        # Descubrimiento automático: filtro de candidatos, detección de playlists/canales y deduplicación
+        assert mine_dataset.is_valid_match_candidate("World Taekwondo Grand Prix Final M-68kg", 620) is True
+        assert mine_dataset.is_valid_match_candidate("Taekwondo Poomsae Final 2025", 400) is False
+        assert mine_dataset.is_valid_match_candidate("Amazing spinning kick #shorts", 30) is False
+        assert mine_dataset.is_valid_match_candidate("Quick clip", 90) is False
+        assert mine_dataset._is_playlist_or_channel_url("https://www.youtube.com/@WorldTaekwondo/videos") is True
+        assert mine_dataset._is_playlist_or_channel_url("https://www.youtube.com/playlist?list=PL12345") is True
+        assert mine_dataset._is_playlist_or_channel_url("https://www.youtube.com/watch?v=BrAVR_Zo3sQ") is False
+        seen_ids = mine_dataset.collect_already_mined_ids(ds)
+        assert "FightZ" in seen_ids
+
+        # Auto-etiquetado por marcador oficial + filtro anti-IVR
+        import action_net
+
+        ts_idle = [i * 0.08 for i in range(len(idle_seq))]
+        ts_kick = [i * 0.08 for i in range(len(kick_seq))]
+        lbl_idle, av_idle = action_net.auto_label_clip_kinematics(idle_seq, ts_idle, delta=3)
+        assert lbl_idle is None and av_idle is False, "IVR/pausa estática no debe auto-verificarse"
+        lbl_spin6, av_spin6 = action_net.auto_label_clip_kinematics(kick_seq, ts_kick, delta=6, has_spin=True, spin_score=0.7)
+        assert lbl_spin6 == "SPIN_HEAD" and av_spin6 is True
+
         # Auto-upload en segundo plano se desactiva limpiamente con TKD_DISABLE_AUTO_SUPABASE=1
         import os
         import dataset_store
