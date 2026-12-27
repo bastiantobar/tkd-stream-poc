@@ -45,6 +45,7 @@ import {
   WT_RULEBOOK_TITLE,
   WT_SCORING_TABLE,
   WtScoringRuleItem,
+  normalizeTechniqueTitle,
   resolveTechniqueMeta,
   simplifyExplanation,
 } from './data/wt-rules';
@@ -130,7 +131,7 @@ export class AppComponent implements OnInit, OnDestroy {
     points: number;
     ts: number;
     tecnica: string;
-    koreanName: string;
+    categoryLabel: string;
     zoneLabel: string;
   } | null>(null);
   readonly gamjeomSlots = [1, 2, 3, 4, 5];
@@ -153,33 +154,59 @@ export class AppComponent implements OnInit, OnDestroy {
     { short: 'Giro Peto', label: 'SPIN_BODY', tecnica: 'Patada con giro al peto', puntos: 4 },
     { short: 'Giro Cabeza', label: 'SPIN_HEAD', tecnica: 'Patada con giro a la cabeza', puntos: 5 },
     { short: 'Puño +1', label: 'PUNCH', tecnica: 'Puño al peto', puntos: 1 },
-    { short: 'Gam-jeom +1', label: 'GAMJEOM', tecnica: 'Gam-jeom del rival', puntos: 1 },
-    { short: 'Combo', label: 'COMBO', tecnica: 'Combinación puntuable', puntos: 3 },
+    { short: 'Falta +1', label: 'GAMJEOM', tecnica: 'Falta', puntos: 1 },
+    { short: 'Combo', label: 'COMBO', tecnica: 'Combinación', puntos: 3 },
   ];
 
-  readonly chungScore = computed(() => {
+  /**
+   * Eventos del segmento de marcador vigente (desde el último reinicio de round o ajuste oficial).
+   * Evita que al alinearse dos impactos simultáneos con distinto timestampVideo el marcador retroceda.
+   */
+  readonly activeScoreSegment = computed(() => {
     const hist = this.history();
-    const latestOfficial = hist.find((e) => typeof e.marcadorChung === 'number');
-    if (latestOfficial && typeof latestOfficial.marcadorChung === 'number') {
-      return latestOfficial.marcadorChung;
+    const out: EventoHistorial[] = [];
+    for (const item of hist) {
+      out.push(item);
+      if ((item.puntos ?? 0) <= 0 && typeof item.marcadorChung === 'number') {
+        break;
+      }
     }
-    return hist
-      .filter((e) => e.competidor === 'CHUNG')
+    return out;
+  });
+
+  readonly chungScore = computed(() => {
+    const seg = this.activeScoreSegment();
+    let bestOfficial: number | null = null;
+    for (const e of seg) {
+      if (typeof e.marcadorChung === 'number') {
+        bestOfficial = bestOfficial === null ? e.marcadorChung : Math.max(bestOfficial, e.marcadorChung);
+      }
+    }
+    if (bestOfficial !== null) {
+      return bestOfficial;
+    }
+    return seg
+      .filter((e) => e.competidor === 'CHUNG' && (e.puntos || 0) > 0)
       .reduce((acc, e) => acc + (e.puntos || 0), 0);
   });
 
   readonly hongScore = computed(() => {
-    const hist = this.history();
-    const latestOfficial = hist.find((e) => typeof e.marcadorHong === 'number');
-    if (latestOfficial && typeof latestOfficial.marcadorHong === 'number') {
-      return latestOfficial.marcadorHong;
+    const seg = this.activeScoreSegment();
+    let bestOfficial: number | null = null;
+    for (const e of seg) {
+      if (typeof e.marcadorHong === 'number') {
+        bestOfficial = bestOfficial === null ? e.marcadorHong : Math.max(bestOfficial, e.marcadorHong);
+      }
     }
-    return hist
-      .filter((e) => e.competidor === 'HONG')
+    if (bestOfficial !== null) {
+      return bestOfficial;
+    }
+    return seg
+      .filter((e) => e.competidor === 'HONG' && (e.puntos || 0) > 0)
       .reduce((acc, e) => acc + (e.puntos || 0), 0);
   });
 
-  // Faltas (Gam-jeom) acumuladas en el round actual para los 5 indicadores estilo OBS París 2024
+  // Faltas acumuladas en el round actual para los 5 indicadores estilo OBS París 2024
   readonly currentRoundEvents = computed(() => {
     const hist = this.history();
     const out: EventoHistorial[] = [];
@@ -198,9 +225,9 @@ export class AppComponent implements OnInit, OnDestroy {
     let count = 0;
     for (const ev of this.currentRoundEvents()) {
       const t = (ev.tecnica || '').toLowerCase();
-      // Si HONG recibe punto por Gam-jeom, la falta fue cometida por CHUNG
-      if (ev.competidor === 'HONG' && t.includes('gam-jeom')) {
-        count += t.includes('doble') ? 2 : 1;
+      // Si HONG recibe punto por falta, la falta fue cometida por CHUNG
+      if (ev.competidor === 'HONG' && (t.includes('falta') || t.includes('gam-jeom'))) {
+        count += !t.includes('+') && (ev.puntos || 1) >= 2 ? 2 : 1;
       }
     }
     return Math.min(5, count);
@@ -210,8 +237,8 @@ export class AppComponent implements OnInit, OnDestroy {
     let count = 0;
     for (const ev of this.currentRoundEvents()) {
       const t = (ev.tecnica || '').toLowerCase();
-      if (ev.competidor === 'CHUNG' && t.includes('gam-jeom')) {
-        count += t.includes('doble') ? 2 : 1;
+      if (ev.competidor === 'CHUNG' && (t.includes('falta') || t.includes('gam-jeom'))) {
+        count += !t.includes('+') && (ev.puntos || 1) >= 2 ? 2 : 1;
       }
     }
     return Math.min(5, count);
@@ -295,7 +322,7 @@ export class AppComponent implements OnInit, OnDestroy {
       points: number;
       ts: number;
       tecnica: string;
-      koreanName: string;
+      categoryLabel: string;
       zoneLabel: string;
     }> = [];
     for (const ev of combined) {
@@ -315,8 +342,8 @@ export class AppComponent implements OnInit, OnDestroy {
         competitor: ev.competidor,
         points: ev.puntos || 1,
         ts,
-        tecnica: ev.tecnica,
-        koreanName: meta.koreanName,
+        tecnica: normalizeTechniqueTitle(ev),
+        categoryLabel: meta.categoryLabel,
         zoneLabel: meta.zoneLabel,
       });
     }
@@ -502,7 +529,7 @@ export class AppComponent implements OnInit, OnDestroy {
             cached: req.forceReanalyze
               ? of([] as EventoTecnica[])
               : this.eventStream
-                  .getCachedEvents(req.videoId, req.startSeconds)
+                  .getCachedEvents(req.videoId)
                   .pipe(catchError(() => of([] as EventoTecnica[]))),
           }).pipe(
             switchMap(({ cached }) => of({ videoId: req.videoId, startSeconds: req.startSeconds, cached }))
@@ -521,7 +548,7 @@ export class AppComponent implements OnInit, OnDestroy {
         switchMap(() => {
           const videoId = this.currentVideoId()!;
           const nowSec = this.safeGetPlayerTime();
-          return this.eventStream.getCachedEvents(videoId, nowSec).pipe(
+          return this.eventStream.getCachedEvents(videoId).pipe(
             catchError(() => of([] as EventoTecnica[])),
             switchMap((cached) => of({ videoId, startSeconds: nowSec, cached }))
           );
@@ -796,6 +823,7 @@ export class AppComponent implements OnInit, OnDestroy {
     this.ignoreSeekUntil = Date.now() + 1800;
     this.lastObservedTime = target;
     this.currentTime.set(target);
+    this.reconcileStateForSeek(target);
     if (this.playerMode() === 'mp4') {
       const videoEl = this.mp4PlayerRef?.nativeElement;
       if (videoEl) {
@@ -813,6 +841,10 @@ export class AppComponent implements OnInit, OnDestroy {
 
   getTechniqueMeta(ev: EventoTecnica): TechniqueRuleMeta {
     return resolveTechniqueMeta(ev);
+  }
+
+  getDisplayTitle(ev: EventoTecnica): string {
+    return normalizeTechniqueTitle(ev);
   }
 
   getReadableExplanation(ev: EventoTecnica): string {
@@ -1293,7 +1325,7 @@ export class AppComponent implements OnInit, OnDestroy {
       }
 
       if (isSeek && videoId) {
-        this.pendingQueue.set([]);
+        this.reconcileStateForSeek(t);
         const workerUrl =
           this.playerMode() === 'youtube'
             ? `https://www.youtube.com/watch?v=${videoId}&t=${Math.floor(Math.max(0, t))}s`
@@ -1322,60 +1354,81 @@ export class AppComponent implements OnInit, OnDestroy {
     });
   }
 
-  private appendHistoryOnly(evento: EventoTecnica, origen: 'LIVE/TEST' | 'SYNC VOD'): void {
-    const isDup = this.history().some(
-      (h) =>
-        h.competidor === evento.competidor &&
-        h.tecnica === evento.tecnica &&
-        Math.abs((h.timestampVideo ?? 0) - (evento.timestampVideo ?? 0)) < 0.75
+  private upsertHistoryChronological(evento: EventoTecnica, origen: 'LIVE/TEST' | 'SYNC VOD'): boolean {
+    let added = false;
+    this.history.update((items) => {
+      const isDup = items.some(
+        (h) =>
+          h.competidor === evento.competidor &&
+          h.puntos === evento.puntos &&
+          Math.abs((h.timestampVideo ?? 0) - (evento.timestampVideo ?? 0)) < 0.75
+      );
+      if (isDup) {
+        return items;
+      }
+      added = true;
+      const entry: EventoHistorial = {
+        ...evento,
+        id: this.historySeq++,
+        recibidoEn: new Date().toLocaleTimeString('es-ES', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        origen,
+      };
+      // Mantener orden estrictamente cronológico por timestampVideo (más reciente primero)
+      // para que llegadas tardías/desordenadas nunca desincronicen el marcador superior.
+      return [entry, ...items]
+        .sort((a, b) => {
+          const ta = a.timestampVideo || 0;
+          const tb = b.timestampVideo || 0;
+          if (ta > 0 && tb > 0 && Math.abs(tb - ta) > 0.05) {
+            return tb - ta;
+          }
+          return b.id - a.id;
+        })
+        .slice(0, 80);
+    });
+    return added;
+  }
+
+  private reconcileStateForSeek(targetSec: number): void {
+    this.pendingQueue.set([]);
+    this.clearHudQueue();
+    this.clearHudTimers();
+    this.activeHudEvent.set(null);
+    this.hudFadingOut.set(false);
+    // Eliminar eventos futuros respecto al nuevo segundo del video para resincronizar marcador al instante
+    const cutoff = targetSec - this.syncOffsetSec() + 0.4;
+    this.history.update((items) =>
+      items.filter((h) => (h.timestampVideo || 0) <= 0 || (h.timestampVideo || 0) <= cutoff)
     );
-    if (isDup) {
-      return;
-    }
-    const entry: EventoHistorial = {
-      ...evento,
-      id: this.historySeq++,
-      recibidoEn: new Date().toLocaleTimeString('es-ES', {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      }),
-      origen,
-    };
-    this.history.update((items) => [entry, ...items].slice(0, 50));
+  }
+
+  private appendHistoryOnly(evento: EventoTecnica, origen: 'LIVE/TEST' | 'SYNC VOD'): void {
+    this.upsertHistoryChronological(evento, origen);
   }
 
   private displayEvent(evento: EventoTecnica, origen: 'LIVE/TEST' | 'SYNC VOD'): void {
-    const entry: EventoHistorial = {
-      ...evento,
-      id: this.historySeq++,
-      recibidoEn: new Date().toLocaleTimeString('es-ES', {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      }),
-      origen,
-    };
-
-    this.history.update((items) => [entry, ...items].slice(0, 50));
+    this.upsertHistoryChronological(evento, origen);
 
     // Eventos de sincronización (ej. Inicio de nuevo round 0-0 / Ajuste oficial) actualizan el marcador sin tapar el video
     if ((evento.puntos ?? 0) <= 0) {
       return;
     }
 
-    // El marcador superior siempre pulsa al instante, aunque la tarjeta espere su turno de lectura
-    this.triggerScorePulse(evento.competidor, evento.puntos);
-
     // Mostrar siempre 1 sola tarjeta lower-third a la vez y garantizar tiempo mínimo de lectura
     const active = this.activeHudEvent();
     if (!active) {
+      this.triggerScorePulse(evento.competidor, evento.puntos);
       this.showHudCardNow(evento, this.HUD_SOLO_MS);
       return;
     }
 
     const elapsedMs = Date.now() - this.hudShownAtMs;
     if (elapsedMs >= this.HUD_MIN_READ_MS && this.hudDisplayQueue.length === 0) {
+      this.triggerScorePulse(evento.competidor, evento.puntos);
       this.showHudCardNow(evento, this.HUD_SOLO_MS);
       return;
     }
@@ -1417,6 +1470,7 @@ export class AppComponent implements OnInit, OnDestroy {
       this.hudQueueCount.set(this.hudDisplayQueue.length);
       if (nextEv) {
         const nextDuration = this.hudDisplayQueue.length > 0 ? this.HUD_QUEUED_MS : this.HUD_SOLO_MS;
+        this.triggerScorePulse(nextEv.competidor, nextEv.puntos);
         this.showHudCardNow(nextEv, nextDuration);
       } else {
         this.activeHudEvent.set(null);
@@ -1468,7 +1522,19 @@ export class AppComponent implements OnInit, OnDestroy {
     if (!cached || cached.length === 0 || this.currentVideoId() !== videoId) {
       return;
     }
-    const upcoming = cached.filter((e) => (e.timestampVideo ?? 0) >= startSeconds);
+    const offset = this.syncOffsetSec();
+    const cutoff = startSeconds - offset;
+
+    // 1) Hidratar eventos pasados silenciosamente en historial para clavar el marcador oficial al segundo actual
+    for (const ev of cached) {
+      const ts = ev.timestampVideo ?? 0;
+      if (ts > 0 && ts <= cutoff) {
+        this.upsertHistoryChronological(ev, 'SYNC VOD');
+      }
+    }
+
+    // 2) Encolar eventos futuros para mostrarlos en el instante exacto del impacto
+    const upcoming = cached.filter((e) => (e.timestampVideo ?? 0) > cutoff);
     if (upcoming.length === 0) {
       return;
     }
@@ -1477,7 +1543,7 @@ export class AppComponent implements OnInit, OnDestroy {
       const exists = merged.some(
         (m) =>
           m.competidor === ev.competidor &&
-          m.tecnica === ev.tecnica &&
+          m.puntos === ev.puntos &&
           Math.abs((m.timestampVideo ?? 0) - (ev.timestampVideo ?? 0)) < 0.75
       );
       if (!exists) {

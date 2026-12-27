@@ -167,7 +167,7 @@ def test_scoreboard_locator_and_event_engine() -> None:
     assert evs[0]["tecnica"] == "Patada a la cabeza"
     assert evs[0]["timestampVideo"] == 14.2, f"Debe alinear al impacto real (14.2), obtuvo {evs[0]['timestampVideo']}"
 
-    # Punto +1 CHUNG tras Gam-jeom de HONG -> debe clasificarse como 'Gam-jeom del rival'
+    # Punto +1 CHUNG tras falta de HONG -> debe clasificarse como 'Falta'
     sb.record_gamjeom(0, 0, video_ts=17.0)
     sb.record_gamjeom(0, 1, video_ts=18.0)
     for idx in range(2):
@@ -176,7 +176,7 @@ def test_scoreboard_locator_and_event_engine() -> None:
     assert len(evs_gj) == 1
     assert evs_gj[0]["competidor"] == "CHUNG"
     assert evs_gj[0]["puntos"] == 1
-    assert evs_gj[0]["tecnica"] == "Gam-jeom del rival"
+    assert evs_gj[0]["tecnica"] == "Falta"
 
     # Punto real +2 HONG (desde 4-0 a 4-2)
     for idx in range(2):
@@ -318,7 +318,7 @@ def test_action_net_and_spin_disambiguation() -> None:
     tech_combo, _ = action_net.resolve_technique_classification(
         delta=5, new_total=13, competitor="CHUNG", kinematics=kin_combo, neural_pred=pred_cb
     )
-    assert tech_combo == "Combinación peto + cabeza", f"Esperado combo sin giro, obtenido {tech_combo}"
+    assert tech_combo == "Combinación", f"Esperado combo sin giro, obtenido {tech_combo}"
 
     # 3) Giro real (+5) SÍ debe clasificarse como 'Patada con giro a la cabeza'
     kin_spin = action_net.analyze_sequence_kinematics(spin_head_seq, ts_list)
@@ -378,17 +378,17 @@ def test_action_net_and_spin_disambiguation() -> None:
         max_wrist_ext=0.35,
     )
 
-    # +1 con Gam-jeom 4/5 y 5/5
+    # +1 con falta 4/5 y 5/5 (unificado como 'Falta')
     t_gj4, exp_gj4 = action_net.resolve_technique_classification(
         delta=1, new_total=5, competitor="CHUNG", kinematics=idle_kin, neural_pred=None,
         gamjeom_delta=1, opponent_gamjeom_total=4,
     )
-    assert t_gj4 == "Gam-jeom del rival" and "4/5" in exp_gj4
+    assert t_gj4 == "Falta" and "4/5" in exp_gj4
     t_gj5, exp_gj5 = action_net.resolve_technique_classification(
         delta=1, new_total=6, competitor="CHUNG", kinematics=idle_kin, neural_pred=None,
         gamjeom_delta=1, opponent_gamjeom_total=5,
     )
-    assert t_gj5 == "Gam-jeom del rival" and "descalificación" in exp_gj5
+    assert t_gj5 == "Falta" and "descalificación" in exp_gj5
 
     # +1 Puño confirmado vs +1 ambiguo sin golpe ni contador Gam-jeom
     t_punch, _ = action_net.resolve_technique_classification(
@@ -398,38 +398,56 @@ def test_action_net_and_spin_disambiguation() -> None:
     t_ambig, _ = action_net.resolve_technique_classification(
         delta=1, new_total=8, competitor="HONG", kinematics=idle_kin, neural_pred=None,
     )
-    assert t_ambig == "Falta (Gam-jeom) o puño"
+    assert t_ambig == "Falta"
 
-    # +2 Doble Gam-jeom y Puño + Gam-jeom
+    # +1 con brazo moderadamente extendido (0.80 < 0.88) NO debe falsificar puño
+    guard_kin = action_net.KinematicsAnalysis(
+        impact_ts=16.0,
+        impact_frame_idx=5,
+        has_real_spin=False,
+        spin_score=0.03,
+        peak_zone="PUNCH",
+        distinct_kicks=0,
+        valid_frames=8,
+        max_ankle_above_hip=-0.45,
+        max_ankle_above_shoulder=-0.95,
+        max_wrist_ext=0.80,
+    )
+    t_guard, _ = action_net.resolve_technique_classification(
+        delta=1, new_total=9, competitor="HONG", kinematics=guard_kin, neural_pred=None,
+    )
+    assert t_guard == "Falta", f"Guardia/clinch moderado no debe clasificarse como puño, obtuvo {t_guard}"
+
+    # +2 Doble falta y Puño + falta
     t_dgj, _ = action_net.resolve_technique_classification(
         delta=2, new_total=10, competitor="CHUNG", kinematics=idle_kin, neural_pred=None,
         gamjeom_delta=2, opponent_gamjeom_total=3,
     )
-    assert t_dgj == "Doble Gam-jeom del rival"
+    assert t_dgj == "Falta"
     t_pgj, _ = action_net.resolve_technique_classification(
         delta=2, new_total=11, competitor="CHUNG", kinematics=punch_kin, neural_pred=None,
         gamjeom_delta=1, opponent_gamjeom_total=2,
     )
-    assert t_pgj == "Puño + Gam-jeom"
+    assert t_pgj == "Puño + falta"
 
-    # +3 Peto + Gam-jeom vs +4 Cabeza + Gam-jeom vs +5 Giro al peto + Gam-jeom
+    # +3 Peto + falta vs +4 Cabeza + falta vs +5 Giro + falta
     t_3gj, _ = action_net.resolve_technique_classification(
         delta=3, new_total=14, competitor="CHUNG", kinematics=body_kin, neural_pred=None,
         gamjeom_delta=1, opponent_gamjeom_total=2,
     )
-    assert t_3gj == "Patada al peto + Gam-jeom"
+    assert t_3gj == "Patada al peto + falta"
     t_4gj, _ = action_net.resolve_technique_classification(
         delta=4, new_total=18, competitor="CHUNG", kinematics=head_kin, neural_pred=None,
         gamjeom_delta=1, opponent_gamjeom_total=3,
     )
-    assert t_4gj == "Cabeza + Gam-jeom"
+    assert t_4gj == "Patada a la cabeza + falta"
     t_5gj, _ = action_net.resolve_technique_classification(
         delta=5, new_total=23, competitor="CHUNG", kinematics=kin_spin, neural_pred=pred_sh,
         gamjeom_delta=1, opponent_gamjeom_total=4,
     )
-    assert t_5gj == "Giro al peto + Gam-jeom"
+    assert t_5gj == "Patada con giro + falta"
 
-    # 5) ScoreboardEventEngine no debe reutilizar un Gam-jeom ya consumido en una patada posterior
+    # 5) ScoreboardEventEngine no debe reutilizar una falta ya consumida en una patada posterior
     sb_gj = detector.ScoreboardEventEngine(stable_frames=2)
     sb_gj.update(0, 0, video_ts=1.0)
     sb_gj.update(0, 0, video_ts=1.2)
@@ -437,7 +455,7 @@ def test_action_net_and_spin_disambiguation() -> None:
     sb_gj.record_gamjeom(0, 1, video_ts=5.0)
     sb_gj.update(1, 0, video_ts=5.2)
     evs1 = sb_gj.update(1, 0, video_ts=5.4)
-    assert len(evs1) == 1 and evs1[0]["tecnica"] == "Gam-jeom del rival"
+    assert len(evs1) == 1 and evs1[0]["tecnica"] == "Falta"
     assert sb_gj.get_event_gamjeom("CHUNG", 5.4) == (1, 1)
     # 1.5s después CHUNG marca +2 limpio: el Gam-jeom anterior ya fue consumido -> delta_gj debe ser 0
     sb_gj.update(3, 0, video_ts=6.8)
@@ -498,8 +516,34 @@ def test_referee_gamjeom_signal_detection() -> None:
         gamjeom_delta=0,
         referee_signal=sig_raised,
     )
-    assert tech_ref_only == "Gam-jeom del rival"
+    assert tech_ref_only == "Falta"
     assert "brazo levantado del árbitro" in exp_ref_only
+
+    # 3b) La señal del árbitro SIEMPRE tiene prioridad sobre extensión de muñeca (evita confundir señal de falta con puño)
+    punch_like_kin = action_net.KinematicsAnalysis(
+        impact_ts=11.0,
+        impact_frame_idx=5,
+        has_real_spin=False,
+        spin_score=0.04,
+        peak_zone="PUNCH",
+        distinct_kicks=0,
+        valid_frames=8,
+        max_ankle_above_hip=-0.45,
+        max_ankle_above_shoulder=-0.95,
+        max_wrist_ext=0.95,
+    )
+    tech_ref_vs_punch, _ = action_net.resolve_technique_classification(
+        delta=1,
+        new_total=5,
+        competitor="CHUNG",
+        kinematics=punch_like_kin,
+        neural_pred=("PUNCH", 0.72, {"PUNCH": 0.72}),
+        gamjeom_delta=0,
+        referee_signal=sig_raised,
+    )
+    assert tech_ref_vs_punch == "Falta", (
+        f"La señal del árbitro debe ganar a un supuesto puño en +1, obtuvo {tech_ref_vs_punch}"
+    )
 
     # 4) Detección del árbitro central en frame sintético con camisa azul + pantalón oscuro (estilo Chile)
     frame = np.full((720, 1280, 3), 230, dtype=np.uint8)
@@ -626,7 +670,7 @@ def test_complex_kicks_spin_bonus_halftime_and_dedup() -> None:
         neural_pred=None,
         recent_spin_bonus_candidate=True,
     )
-    assert t_bonus == "Bono técnico por giro"
+    assert t_bonus == "Bono por giro"
 
     # 3) Devolución con la misma pierna + cambio de altura (peto -> cabeza)
     n_f = 18
@@ -652,7 +696,7 @@ def test_complex_kicks_spin_bonus_halftime_and_dedup() -> None:
     t_sl, _ = action_net.resolve_technique_classification(
         delta=3, new_total=9, competitor="HONG", kinematics=kin_sl, neural_pred=nn_combo
     )
-    assert t_sl == "Devolución misma pierna · cambio de altura", f"Obtenido {t_sl}"
+    assert t_sl == "Combinación", f"Obtenido {t_sl}"
     # Y si la red dice DIRECT_HEAD en +3, debe respetar Patada a la cabeza directa
     nn_head = ("DIRECT_HEAD", 0.86, {"DIRECT_HEAD": 0.86, "COMBO": 0.05, "DIRECT_BODY": 0.04, "SPIN_BODY": 0.02, "SPIN_HEAD": 0.02, "PUNCH": 0.01})
     t_head_direct, _ = action_net.resolve_technique_classification(
@@ -672,7 +716,7 @@ def test_complex_kicks_spin_bonus_halftime_and_dedup() -> None:
     t_alt, _ = action_net.resolve_technique_classification(
         delta=4, new_total=13, competitor="CHUNG", kinematics=kin_alt, neural_pred=None
     )
-    assert t_alt == "Patadas encadenadas al peto", f"Obtenido {t_alt}"
+    assert t_alt == "Combinación", f"Obtenido {t_alt}"
 
     # 5) Limpieza automática del marcador en entre-tiempo (>= 8s sin marcador visible)
     tracker = detector.BroadcastScoreboardTracker(stable_frames=2)

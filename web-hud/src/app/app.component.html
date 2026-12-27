@@ -348,7 +348,7 @@
                   <span class="hover-pts">+{{ hm.points }}</span>
                 </div>
                 <div class="hover-tech">{{ hm.tecnica }}</div>
-                <div class="hover-sub">{{ hm.koreanName }} · {{ hm.zoneLabel }}</div>
+                <div class="hover-sub">{{ hm.categoryLabel }}</div>
               </div>
             }
 
@@ -440,8 +440,8 @@
                       </span>
                       <span class="item-pts">+{{ item.puntos }}</span>
                     </div>
-                    <div class="item-tech">{{ item.tecnica }}</div>
-                    <div class="item-korean">{{ getTechniqueMeta(item).koreanName }}</div>
+                    <div class="item-tech">{{ getDisplayTitle(item) }}</div>
+                    <div class="item-korean">{{ getTechniqueMeta(item).categoryLabel }}</div>
                     <p class="item-exp">{{ getReadableExplanation(item) }}</p>
                   </article>
                 }
@@ -474,7 +474,7 @@
                         <span class="rule-preview-chip">Ver avatar ▶</span>
                       </div>
                       <div class="rule-name">{{ rule.name }}</div>
-                      <div class="rule-korean">{{ rule.korean }}</div>
+                      <div class="rule-korean">{{ rule.category }}</div>
                       <p class="rule-desc">{{ rule.description }}</p>
                     </button>
                   }

@@ -158,15 +158,15 @@
         <span class="avatar-pill pill-hong">HONG · ROJO</span>
       }
     </div>
-    <div class="avatar-tech-name">{{ event.tecnica }}</div>
+    <div class="avatar-tech-name">{{ displayTitle }}</div>
   </div>
 
   <div class="avatar-vdivider" aria-hidden="true"></div>
 
-  <!-- Zona 3: Nombre coreano + explicación clara -->
+  <!-- Zona 3: Tipo de acción + explicación clara -->
   <div class="avatar-desc-zone">
     <div class="avatar-korean-row">
-      <span class="avatar-korean-name">{{ meta.koreanName }}</span>
+      <span class="avatar-korean-name">{{ meta.categoryLabel }}</span>
       <div class="avatar-right-meta">
         @if (queuedCount > 0) {
           <span class="avatar-queue-chip">+{{ queuedCount }} siguiente</span>

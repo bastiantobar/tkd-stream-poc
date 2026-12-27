@@ -71,10 +71,9 @@ WT_TECHNIQUES: Dict[str, Dict[str, object]] = {
 
 WT_SCORE_DELTA_MAP: Dict[int, Dict[str, object]] = {
     1: {
-        "tecnica": "Puño al peto / Gam-jeom",
-        "korean": "Momtong Jireugi / Gam-jeom",
+        "tecnica": "Falta",
         "puntos": 1,
-        "explicacion": "Punto por golpe recto de puño al peto o falta del rival (+1 pt).",
+        "explicacion": "Falta sancionada por el árbitro (+1 punto para el rival).",
     },
     2: {
         "tecnica": "Patada al peto",

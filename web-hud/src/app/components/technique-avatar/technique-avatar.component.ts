@@ -1,7 +1,12 @@
 import { CommonModule } from '@angular/common';
 import { Component, Input } from '@angular/core';
 import { EventoTecnica } from '../../models/evento-tecnica.model';
-import { TechniqueRuleMeta, resolveTechniqueMeta, simplifyExplanation } from '../../data/wt-rules';
+import {
+  TechniqueRuleMeta,
+  normalizeTechniqueTitle,
+  resolveTechniqueMeta,
+  simplifyExplanation,
+} from '../../data/wt-rules';
 
 @Component({
   selector: 'app-technique-avatar',
@@ -19,6 +24,10 @@ export class TechniqueAvatarComponent {
 
   get meta(): TechniqueRuleMeta {
     return resolveTechniqueMeta(this.event);
+  }
+
+  get displayTitle(): string {
+    return normalizeTechniqueTitle(this.event);
   }
 
   get readableDescription(): string {

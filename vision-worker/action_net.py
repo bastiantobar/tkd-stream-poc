@@ -1055,23 +1055,26 @@ def resolve_technique_classification(
         kinematics is not None
         and (kinematics.peak_zone == "HEAD" or kinematics.max_ankle_above_shoulder >= -0.15)
     )
+    p_punch = float(probs_map.get("PUNCH", 0.0))
     clear_punch_motion = bool(
-        kinematics is not None
+        not ref_gamjeom
+        and kinematics is not None
         and kinematics.valid_frames >= 4
-        and kinematics.max_wrist_ext >= 0.78
-        and kinematics.max_ankle_above_hip < 0.12
+        and kinematics.max_wrist_ext >= 0.88
+        and kinematics.max_ankle_above_hip < 0.08
+        and (neural_pred is None or p_punch >= 0.45)
     )
 
     if delta == 1:
         if gj_delta >= 1:
             ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
-                "Gam-jeom del rival",
+                "Falta",
                 f"Falta de {opponent}{ref_confirm}: suma +1 punto para {competitor}.{_gj_alert_suffix()}",
             )
-        if ref_gamjeom and not clear_punch_motion:
+        if ref_gamjeom:
             return (
-                "Gam-jeom del rival",
+                "Falta",
                 f"Falta de {opponent} señalada por {ref_tag}: suma +1 punto para {competitor}.{_gj_alert_suffix()}",
             )
         if clear_punch_motion:
@@ -1080,122 +1083,102 @@ def resolve_technique_classification(
                 "Golpe recto con el puño cerrado sobre la zona del peto (+1 pt).",
             )
         return (
-            "Falta (Gam-jeom) o puño",
-            f"Suma +1 punto para {competitor} por falta del rival o golpe de puño al peto.",
+            "Falta",
+            f"Falta sancionada a {opponent}: suma +1 punto para {competitor}.{_gj_alert_suffix()}",
         )
 
     if delta == 2:
         if gj_delta >= 2:
             ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
-                "Doble Gam-jeom del rival",
+                "Falta",
                 f"Dos faltas consecutivas de {opponent}{ref_confirm}: suman +2 puntos para {competitor}.{_gj_alert_suffix()}",
             )
         if gj_delta == 1:
             ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
-                "Puño + Gam-jeom",
-                f"Puño al peto (+1) más falta de {opponent} (+1){ref_confirm} = +2 puntos.{_gj_alert_suffix()}",
+                "Puño + falta",
+                f"Puño al peto (+1) y falta de {opponent} (+1){ref_confirm} = +2 puntos.{_gj_alert_suffix()}",
             )
         if recent_spin_bonus_candidate:
             return (
-                "Bono técnico por giro",
-                "Puntos extra (+2) otorgados por los jueces a la patada con giro anterior.",
+                "Bono por giro",
+                "Puntos extra (+2) otorgados por la patada con giro anterior.",
             )
         if spin_confirmed and nn_spin_ratio >= 0.78 and spin_score >= 0.30:
             return (
                 "Patada con giro al peto",
-                "Patada giratoria limpia al peto (+2 pts; +4 si los jueces suman el bono por giro).",
-            )
-        if nn_says_combo and same_leg_chain and height_change == "HEAD_TO_BODY":
-            return (
-                "Devolución misma pierna · cambio de altura",
-                "Ataque continuo con la misma pierna bajando de cabeza a peto (+2 pts).",
+                "Patada giratoria al peto (+2 pts; suma extra si se otorga bono por giro).",
             )
         if nn_says_combo and same_leg_chain:
             return (
-                "Devolución misma pierna al peto",
-                "Patada rápida repitiendo la misma pierna sobre el peto (+2 pts).",
+                "Combinación",
+                "Ataque encadenado al peto con la misma pierna (+2 pts).",
             )
         return (
             "Patada al peto",
-            f"{sim_prefix}Patada directa limpia al peto (+2 pts).",
+            f"{sim_prefix}Patada directa al peto (+2 pts).",
         )
 
     if delta == 3:
         if (gj_delta == 1 or ref_gamjeom) and not ankle_near_head:
             ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
-                "Patada al peto + Gam-jeom",
-                f"{sim_prefix}Patada al peto (+2) más falta de {opponent} (+1){ref_confirm} = +3 puntos.{_gj_alert_suffix()}",
+                "Patada al peto + falta",
+                f"{sim_prefix}Patada al peto (+2) y falta de {opponent} (+1){ref_confirm} = +3 puntos.{_gj_alert_suffix()}",
             )
         if spin_confirmed and nn_spin_ratio >= 0.78 and spin_score >= 0.30:
             return (
                 "Patada con giro a la cabeza",
-                f"{sim_prefix}Patada giratoria limpia a la cabeza (+3 pts; suma extra si se otorga bono por giro).",
+                f"{sim_prefix}Patada giratoria a la cabeza (+3 pts; suma extra si se otorga bono por giro).",
             )
-        if nn_says_combo and same_leg_chain and height_change == "BODY_TO_HEAD":
+        if nn_says_combo and (same_leg_chain or alternating_chain) and height_change == "BODY_TO_HEAD":
             return (
-                "Devolución misma pierna · cambio de altura",
-                f"{sim_prefix}Ataque con la misma pierna sin bajar el pie, subiendo de peto a cabeza (+3 pts).",
-            )
-        if nn_says_combo and alternating_chain and height_change == "BODY_TO_HEAD":
-            return (
-                "Encadenada con cambio de altura",
-                f"{sim_prefix}Patadas encadenadas subiendo de peto a cabeza (+3 pts).",
+                "Combinación",
+                f"{sim_prefix}Patadas encadenadas cambiando de altura hacia la cabeza (+3 pts).",
             )
         clear_body_plus_punch = bool(
             kinematics is not None
             and kinematics.valid_frames >= 5
             and kinematics.max_ankle_above_hip >= 0.04
-            and kinematics.max_wrist_ext >= 0.78
+            and kinematics.max_wrist_ext >= 0.85
             and not ankle_near_head
             and nn_head_ratio < 0.40
         )
         if clear_body_plus_punch:
             return (
-                "Combinación peto + puño",
-                f"{sim_prefix}Combinación rápida de patada al peto (+2) y puño (+1) = +3 puntos.",
+                "Combinación",
+                f"{sim_prefix}Combinación de patada al peto (+2) y puño (+1) = +3 puntos.",
             )
         return (
             "Patada a la cabeza",
-            f"{sim_prefix}Patada directa limpia a la cabeza del rival (+3 pts).",
+            f"{sim_prefix}Patada directa a la cabeza (+3 pts).",
         )
 
     if delta == 4:
         if gj_delta == 1 and ankle_near_head:
             ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
-                "Cabeza + Gam-jeom",
-                f"{sim_prefix}Patada a la cabeza (+3) más falta de {opponent} (+1){ref_confirm} = +4 puntos.{_gj_alert_suffix()}",
+                "Patada a la cabeza + falta",
+                f"{sim_prefix}Patada a la cabeza (+3) y falta de {opponent} (+1){ref_confirm} = +4 puntos.{_gj_alert_suffix()}",
             )
         if mixed_spin_combo:
             return (
-                "Combinación con giro encadenado",
-                f"{sim_prefix}Combinación rápida mezclando patada directa y giro al peto (+4 pts).",
+                "Combinación",
+                f"{sim_prefix}Combinación de patada directa y giro al peto (+4 pts).",
             )
         if spin_confirmed:
             return (
                 "Patada con giro al peto",
-                f"{sim_prefix}Patada al peto con giro completo del cuerpo (+2 base y +2 extra por giro).",
+                f"{sim_prefix}Patada al peto con giro completo del cuerpo (+4 pts).",
             )
-        if same_leg_chain:
+        if same_leg_chain or alternating_chain or valid_pose:
             return (
-                "Doble acción misma pierna al peto",
-                f"{sim_prefix}Dos impactos seguidos al peto con la misma pierna (+4 pts).",
-            )
-        if alternating_chain:
-            return (
-                "Patadas encadenadas al peto",
-                f"{sim_prefix}Dos patadas rápidas alternando piernas sobre el peto (+4 pts).",
-            )
-        if valid_pose:
-            return (
-                "Doble patada al peto",
-                f"{sim_prefix}Combinación rápida de doble impacto al peto (+4 pts).",
+                "Combinación",
+                f"{sim_prefix}Doble patada rápida al peto (+4 pts).",
             )
         return (
-            "Combinación (+4 pts)",
+            "Combinación",
             f"{sim_prefix}Jugada combinada de +4 puntos.",
         )
 
@@ -1203,42 +1186,35 @@ def resolve_technique_classification(
         if delta == 5 and gj_delta == 1 and spin_confirmed:
             ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
-                "Giro al peto + Gam-jeom",
-                f"{sim_prefix}Patada con giro al peto (+4) más falta de {opponent} (+1){ref_confirm} = +5 puntos.{_gj_alert_suffix()}",
+                "Patada con giro + falta",
+                f"{sim_prefix}Patada con giro al peto (+4) y falta de {opponent} (+1){ref_confirm} = +5 puntos.{_gj_alert_suffix()}",
             )
         if mixed_spin_combo:
             return (
-                "Combinación con giro encadenado",
-                f"{sim_prefix}Combinación rápida mezclando patada directa y giro a la cabeza (+{delta} pts).",
+                "Combinación",
+                f"{sim_prefix}Combinación con giro a la cabeza (+{delta} pts).",
             )
         if spin_confirmed:
             return (
                 "Patada con giro a la cabeza",
-                f"{sim_prefix}Patada giratoria limpia a la cabeza con giro completo (+{delta} pts).",
+                f"{sim_prefix}Patada giratoria a la cabeza con giro completo (+{delta} pts).",
             )
         if delta == 6 and valid_pose:
             return (
-                "Doble patada a la cabeza" if ankle_near_head else "Combinación de alto puntaje",
-                f"{sim_prefix}Secuencia encadenada de alto puntaje (+6 pts).",
+                "Combinación",
+                f"{sim_prefix}Secuencia combinada de alto puntaje (+6 pts).",
             )
         if valid_pose:
-            combo_detail = (
-                "con la misma pierna subiendo de peto (+2) a cabeza (+3)"
-                if (same_leg_chain and height_change != "NONE")
-                else "encadenada cambiando de peto (+2) a cabeza (+3)"
-                if (alternating_chain and height_change != "NONE")
-                else "de patada al peto (+2) y patada a la cabeza (+3)"
-            )
             return (
-                "Combinación peto + cabeza",
-                f"{sim_prefix}Combinación rápida {combo_detail}.",
+                "Combinación",
+                f"{sim_prefix}Combinación de patada al peto (+2) y patada a la cabeza (+3).",
             )
         return (
-            f"Combinación (+{delta} pts)",
+            "Combinación",
             f"{sim_prefix}Jugada combinada de +{delta} puntos.",
         )
 
     return (
-        "Combinación puntuable",
+        "Combinación",
         f"{sim_prefix}Secuencia rápida de impactos válidos (+{delta} pts).",
     )

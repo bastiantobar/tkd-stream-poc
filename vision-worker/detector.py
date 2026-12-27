@@ -776,9 +776,9 @@ SCORE_DELTA_TECHNIQUES: Dict[int, Dict[str, object]] = (
     if wt_rules is not None
     else {
         1: {
-            "tecnica": "Puño al peto / Gam-jeom",
+            "tecnica": "Falta",
             "puntos": 1,
-            "explicacion": "Punto por golpe recto de puño al peto o falta del rival (+1 pt).",
+            "explicacion": "Falta sancionada por el árbitro (+1 punto para el rival).",
         },
         2: {
             "tecnica": "Patada al peto",
@@ -1704,7 +1704,7 @@ class ScoreboardEventEngine:
                 if wt_rules is not None
                 else ""
             )
-            tecnica = "Gam-jeom del rival"
+            tecnica = "Falta"
             puntos = 1
             explicacion = f"Falta de {opponent}: suma +1 punto para {competitor}.{alert}{gap_note}"
             return {
@@ -1721,7 +1721,7 @@ class ScoreboardEventEngine:
             puntos = int(meta["puntos"])
             explicacion = str(meta["explicacion"])
         else:
-            tecnica = "Combinación puntuable"
+            tecnica = "Combinación"
             puntos = int(delta)
             explicacion = f"Secuencia rápida de impactos válidos (+{delta} pts)."
 
