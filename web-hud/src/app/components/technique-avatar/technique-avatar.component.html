@@ -2,397 +2,183 @@
   class="avatar-hud-card"
   [class.avatar-chung]="isChung"
   [class.avatar-hong]="!isChung"
+  [class.avatar-simultaneous]="isSimultaneous"
   [class.avatar-gamjeom]="meta.visualType === 'GAMJEOM'"
   [class.avatar-fading]="fading"
 >
-  <div class="avatar-accent-rail"></div>
-
-  <!-- Escenario Premium del Avatar Animado -->
-  <div class="avatar-stage" [attr.data-technique]="meta.visualType" aria-hidden="true">
-    <div class="stage-ambient-glow"></div>
-
-    <svg viewBox="0 0 180 156" class="avatar-svg" xmlns="http://www.w3.org/2000/svg">
-      <defs>
-        <!-- Gradiente radial de impacto dorado -->
-        <radialGradient id="tkdImpactGlow" cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stop-color="#ffffff" stop-opacity="1" />
-          <stop offset="28%" stop-color="#fef08a" stop-opacity="0.95" />
-          <stop offset="62%" stop-color="#f59e0b" stop-opacity="0.52" />
-          <stop offset="100%" stop-color="#f59e0b" stop-opacity="0" />
-        </radialGradient>
-
-        <!-- Gradiente metálico del protector electrónico (hogu/casco) -->
-        <linearGradient id="tkdGearGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" [attr.stop-color]="gearBright" />
-          <stop offset="48%" [attr.stop-color]="gearMain" />
-          <stop offset="100%" [attr.stop-color]="gearDark" />
-        </linearGradient>
-
-        <!-- Gradiente del dobok blanco con sombreado atlético -->
-        <linearGradient id="tkdDobokGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="#ffffff" />
-          <stop offset="70%" stop-color="#e2e8f0" />
-          <stop offset="100%" stop-color="#cbd5e1" />
-        </linearGradient>
-
-        <!-- Estela luminosa de movimiento -->
-        <linearGradient id="tkdSwooshGrad" x1="0%" y1="50%" x2="100%" y2="50%">
-          <stop offset="0%" [attr.stop-color]="gearBright" stop-opacity="0" />
-          <stop offset="55%" [attr.stop-color]="gearBright" stop-opacity="0.65" />
-          <stop offset="100%" stop-color="#fef08a" stop-opacity="0.98" />
-        </linearGradient>
-
-        <!-- Suelo tatami octogonal -->
-        <radialGradient id="tkdTatami" cx="50%" cy="50%" r="50%">
-          <stop offset="0%" [attr.stop-color]="gearBright" stop-opacity="0.34" />
-          <stop offset="65%" stop-color="#1e293b" stop-opacity="0.22" />
-          <stop offset="100%" stop-color="#020617" stop-opacity="0" />
-        </radialGradient>
-
-        <!-- Filtro de brillo sutil para impactos -->
-        <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
-          <feGaussianBlur stdDeviation="2.4" result="blur" />
-          <feMerge>
-            <feMergeNode in="blur" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
-      </defs>
-
-      <!-- Tatami octogonal oficial World Taekwondo en perspectiva -->
-      <polygon
-        points="22,135 50,124 130,124 158,135 130,147 50,147"
-        fill="rgba(225, 29, 72, 0.22)"
-        stroke="rgba(251, 113, 133, 0.42)"
-        stroke-width="1.2"
-      />
-      <polygon
-        points="36,135 58,127 122,127 144,135 122,144 58,144"
-        fill="rgba(37, 99, 235, 0.32)"
-        stroke="#fde047"
-        stroke-width="1"
-        stroke-opacity="0.55"
-      />
-
+  <!-- Zona 1: Silueta blanca minimalista de la técnica -->
+  <div class="avatar-icon-zone" [attr.data-technique]="meta.visualType" aria-hidden="true">
+    <svg viewBox="0 0 112 76" class="avatar-svg" xmlns="http://www.w3.org/2000/svg">
       @switch (meta.visualType) {
-        <!-- 1. PATADA AL PETO (Momtong Bandal Chagi · +2) -->
+        <!-- 1. PATADA AL PETO (Momtong Bandal Chagi) -->
         @case ('BODY_KICK') {
-          <!-- Silueta holográfica del oponente (zona PETO iluminada) -->
-          <g class="target-dummy anim-target-recoil">
-            <ellipse cx="140" cy="39" rx="10" ry="12" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="1.3" opacity="0.72" />
-            <!-- Peto electrónico objetivo resaltado -->
-            <path d="M 127 54 Q 140 50 153 54 L 151 92 Q 140 96 129 92 Z" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="2" />
-            <line x1="130" y1="68" x2="150" y2="68" stroke="#fde047" stroke-width="1.2" stroke-dasharray="3 2" opacity="0.75" />
-            <line x1="130" y1="78" x2="150" y2="78" stroke="#fde047" stroke-width="1.2" stroke-dasharray="3 2" opacity="0.75" />
-            <path d="M 134 94 L 130 135 M 146 94 L 150 135" [attr.stroke]="oppStroke" stroke-width="6" stroke-linecap="round" opacity="0.38" />
+          <!-- Defensor (derecha) -->
+          <g class="sil-defender">
+            <circle cx="88" cy="17" r="6" fill="#ffffff" />
+            <path d="M 82 25 Q 88 23 94 25 L 93 45 L 83 45 Z" fill="#ffffff" />
+            <rect x="83" y="27" width="10" height="14" rx="2.5" [attr.fill]="defenderAccent" />
+            <path d="M 83 28 L 76 35 L 82 38" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M 85 45 L 81 69 M 91 45 L 96 69" fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" />
           </g>
-
-          <!-- Estela energética semicircular -->
-          <path d="M 46 112 Q 82 76 126 71" fill="none" stroke="url(#tkdSwooshGrad)" stroke-width="10" stroke-linecap="round" opacity="0.55" class="swoosh-ribbon" />
-          <path d="M 52 106 Q 84 78 126 71" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="7 5" class="motion-arc" />
-
-          <!-- Explosión de impacto en el PETO -->
-          <g class="impact-burst" transform="translate(126, 71)" filter="url(#softGlow)">
-            <circle r="24" fill="url(#tkdImpactGlow)" class="impact-pulse" />
-            <circle r="11" fill="none" stroke="#fde047" stroke-width="2.4" class="impact-ring" />
-            <circle r="18" fill="none" [attr.stroke]="gearBright" stroke-width="1.4" class="impact-ring-delayed" />
-            <path d="M -9 -10 L -18 -17 M 9 -10 L 17 -16 M -11 8 L -19 13 M 10 8 L 18 14" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" />
-          </g>
-
-          <!-- Taekwondista estilizado ejecutando Bandal Chagi -->
-          <g class="fighter-pose anim-body-kick">
-            <!-- Pierna de apoyo con pantalón de dobok -->
-            <path d="M 55 88 L 48 112 L 42 135" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" />
-            <ellipse cx="43" cy="136" rx="8" ry="3.6" fill="#f8fafc" />
-            <!-- Cintas del cinturón negro ondeando -->
-            <path d="M 49 85 Q 34 92 26 104" fill="none" stroke="#0f172a" stroke-width="4" stroke-linecap="round" class="belt-tail" />
-            <path d="M 51 87 Q 38 98 33 109" fill="none" stroke="#1e293b" stroke-width="3.5" stroke-linecap="round" class="belt-tail" />
-            <!-- Pierna pateando horizontal al peto + empeine electrónico -->
-            <path d="M 60 83 L 92 74 L 122 71" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="11.5" stroke-linecap="round" stroke-linejoin="round" class="strike-limb" />
-            <path d="M 116 69 L 127 71 L 122 76 Z" fill="#0f172a" stroke="#fde047" stroke-width="1.5" />
-            <!-- Torso Dobok + Hogu esculpido -->
-            <g transform="rotate(-15 56 68)">
-              <path d="M 43 49 L 69 49 L 66 87 L 46 87 Z" fill="url(#tkdDobokGrad)" rx="6" />
-              <!-- Cuello negro V-neck de cinturón negro -->
-              <path d="M 50 49 L 56 58 L 62 49" fill="none" stroke="#0f172a" stroke-width="3.2" stroke-linejoin="round" />
-              <!-- Peto electrónico (Hogu) -->
-              <path d="M 43 55 Q 56 51 69 55 L 67 84 Q 56 88 45 84 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.3" />
-              <!-- Banda de sensores y cinturón negro -->
-              <rect x="44" y="80" width="24" height="5.5" rx="2.5" fill="#0f172a" />
-              <circle cx="56" cy="68" r="4.2" fill="none" stroke="rgba(255,255,255,0.45)" stroke-width="1.3" />
-            </g>
-            <!-- Brazos en guardia cerrada -->
-            <path d="M 48 59 L 36 72 L 49 75" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round" />
-            <circle cx="51" cy="75" r="4.2" fill="#f8fafc" stroke="#94a3b8" stroke-width="1" />
-            <!-- Casco olímpico esculpido -->
-            <g transform="translate(50, 34)">
-              <path d="M -11 2 C -12 -11, 11 -13, 12 0 C 12 8, 6 12, -2 11 C -9 11, -11 7, -11 2 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.4" />
-              <!-- Rostro / abertura del casco -->
-              <path d="M 4 -4 C 10 -4, 11 5, 5 9 L 2 5 Z" fill="#fde68a" />
-              <circle cx="-2" cy="1" r="3" fill="rgba(255,255,255,0.22)" />
-            </g>
+          <!-- Atacante (izquierda) pateando horizontal al peto -->
+          <g class="sil-attacker anim-kick">
+            <circle cx="29" cy="17" r="6" fill="#ffffff" />
+            <path d="M 24 25 L 35 26 L 34 45 L 24 44 Z" fill="#ffffff" />
+            <rect x="25" y="27" width="9" height="14" rx="2.5" [attr.fill]="attackerAccent" />
+            <path d="M 25 29 L 17 37 L 23 41" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" />
+            <!-- Pierna de apoyo -->
+            <path d="M 27 44 L 22 69" fill="none" stroke="#ffffff" stroke-width="5.8" stroke-linecap="round" />
+            <!-- Pierna extendida al peto -->
+            <path d="M 33 41 L 56 36 L 78 35" fill="none" stroke="#ffffff" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="80" cy="35" r="3" fill="#ffd13b" class="sil-impact-dot" />
           </g>
         }
 
-        <!-- 2. PATADA A LA CABEZA (Eolgul Dollyo / Naeryo Chagi · +3) -->
+        <!-- 2. PATADA A LA CABEZA (Eolgul Dollyo / Naeryo Chagi) -->
         @case ('HEAD_KICK') {
-          <g class="target-dummy anim-target-recoil">
-            <!-- Casco objetivo resaltado con halo -->
-            <ellipse cx="140" cy="38" rx="11.5" ry="13" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="2.2" />
-            <path d="M 128 55 Q 140 51 152 55 L 150 92 Q 140 96 130 92 Z" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="1.3" opacity="0.52" />
-            <path d="M 134 94 L 130 135 M 146 94 L 150 135" [attr.stroke]="oppStroke" stroke-width="5.5" stroke-linecap="round" opacity="0.32" />
+          <g class="sil-defender">
+            <circle cx="88" cy="18" r="6.2" [attr.fill]="defenderAccent" stroke="#ffffff" stroke-width="1.6" />
+            <path d="M 82 26 Q 88 24 94 26 L 93 46 L 83 46 Z" fill="#ffffff" />
+            <path d="M 85 46 L 81 69 M 91 46 L 96 69" fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" />
           </g>
-
-          <!-- Arco ascendente dorado a la cabeza -->
-          <path d="M 44 118 Q 78 52 128 38" fill="none" stroke="url(#tkdSwooshGrad)" stroke-width="11" stroke-linecap="round" opacity="0.62" class="swoosh-ribbon" />
-          <path d="M 50 112 Q 82 54 128 38" fill="none" stroke="#fde047" stroke-width="2.6" stroke-dasharray="7 5" class="motion-arc" />
-
-          <g class="impact-burst" transform="translate(129, 38)" filter="url(#softGlow)">
-            <circle r="26" fill="url(#tkdImpactGlow)" class="impact-pulse" />
-            <circle r="12" fill="none" stroke="#fde047" stroke-width="2.6" class="impact-ring" />
-            <circle r="20" fill="none" [attr.stroke]="gearBright" stroke-width="1.5" class="impact-ring-delayed" />
-            <path d="M -10 -11 L -19 -18 M 10 -11 L 19 -18 M -12 9 L -20 14 M 11 9 L 19 15" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" />
-          </g>
-
-          <g class="fighter-pose anim-head-kick">
-            <path d="M 56 89 L 51 114 L 46 136" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" />
-            <ellipse cx="47" cy="136" rx="8" ry="3.6" fill="#f8fafc" />
-            <path d="M 47 86 Q 31 94 23 107" fill="none" stroke="#0f172a" stroke-width="4" stroke-linecap="round" class="belt-tail" />
-            <!-- Pierna extendida al casco -->
-            <path d="M 60 83 L 94 58 L 125 38" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="11.5" stroke-linecap="round" stroke-linejoin="round" class="strike-limb" />
-            <path d="M 118 37 L 130 37 L 125 44 Z" fill="#0f172a" stroke="#fde047" stroke-width="1.6" />
-            <!-- Torso inclinado hacia atrás en patada alta -->
-            <g transform="rotate(-28 53 70)">
-              <path d="M 40 50 L 66 50 L 63 88 L 43 88 Z" fill="url(#tkdDobokGrad)" />
-              <path d="M 47 50 L 53 59 L 59 50" fill="none" stroke="#0f172a" stroke-width="3.2" />
-              <path d="M 40 56 Q 53 52 66 56 L 64 85 Q 53 89 42 85 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.3" />
-              <rect x="41" y="81" width="24" height="5.5" rx="2.5" fill="#0f172a" />
-            </g>
-            <path d="M 44 62 L 32 76 L 44 80" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="7.2" stroke-linecap="round" stroke-linejoin="round" />
-            <g transform="translate(41, 38) rotate(-14)">
-              <path d="M -11 2 C -12 -11, 11 -13, 12 0 C 12 8, 6 12, -2 11 C -9 11, -11 7, -11 2 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.4" />
-              <path d="M 4 -4 C 10 -4, 11 5, 5 9 L 2 5 Z" fill="#fde68a" />
-            </g>
+          <g class="sil-attacker anim-head">
+            <circle cx="23" cy="21" r="5.8" fill="#ffffff" />
+            <path d="M 21 28 L 32 30 L 35 46 L 25 46 Z" fill="#ffffff" />
+            <rect x="23" y="30" width="9" height="12" rx="2.5" [attr.fill]="attackerAccent" transform="rotate(-18 27 36)" />
+            <path d="M 28 46 L 23 69" fill="none" stroke="#ffffff" stroke-width="5.8" stroke-linecap="round" />
+            <!-- Pierna alta al casco -->
+            <path d="M 34 42 L 57 29 L 79 18" fill="none" stroke="#ffffff" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="81" cy="18" r="3.4" fill="#ffd13b" class="sil-impact-dot" />
           </g>
         }
 
-        <!-- 3. PATADA CON GIRO AL PETO (Momtong Dwi Chagi · +4) -->
+        <!-- 3. PATADA CON GIRO AL PETO (Momtong Dwi Chagi) -->
         @case ('SPIN_BODY') {
-          <g class="target-dummy anim-target-recoil">
-            <ellipse cx="144" cy="39" rx="10" ry="12" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="1.3" opacity="0.65" />
-            <path d="M 131 54 Q 144 50 157 54 L 155 92 Q 144 96 133 92 Z" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="2.2" />
-            <path d="M 138 94 L 134 135 M 150 94 L 154 135" [attr.stroke]="oppStroke" stroke-width="5.5" stroke-linecap="round" opacity="0.36" />
+          <g class="sil-defender">
+            <circle cx="90" cy="17" r="6" fill="#ffffff" />
+            <path d="M 84 25 Q 90 23 96 25 L 95 45 L 85 45 Z" fill="#ffffff" />
+            <rect x="85" y="27" width="10" height="14" rx="2.5" [attr.fill]="defenderAccent" />
+            <path d="M 87 45 L 83 69 M 93 45 L 98 69" fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" />
           </g>
-
-          <!-- Vórtice 3D de rotación corporal 180°/360° -->
-          <g class="spin-vortex" transform="translate(58, 78)">
-            <ellipse rx="34" ry="11" fill="none" [attr.stroke]="gearBright" stroke-width="3" stroke-dasharray="26 10" />
-            <ellipse rx="27" ry="8" cy="18" fill="none" stroke="#fde047" stroke-width="2.2" stroke-dasharray="18 9" opacity="0.9" />
-            <ellipse rx="22" ry="6" cy="-18" fill="none" [attr.stroke]="gearBright" stroke-width="1.6" stroke-dasharray="14 8" opacity="0.6" />
-          </g>
-
-          <!-- Estela recta de empuje trasero (Dwi Chagi) -->
-          <path d="M 60 76 L 128 71" fill="none" stroke="url(#tkdSwooshGrad)" stroke-width="12" stroke-linecap="round" opacity="0.6" class="swoosh-ribbon" />
-
-          <g class="impact-burst" transform="translate(130, 71)" filter="url(#softGlow)">
-            <circle r="26" fill="url(#tkdImpactGlow)" class="impact-pulse" />
-            <circle r="13" fill="none" stroke="#fde047" stroke-width="2.6" class="impact-ring" />
-            <circle r="21" fill="none" [attr.stroke]="gearBright" stroke-width="1.6" class="impact-ring-delayed" />
-            <path d="M -11 -11 L -20 -18 M 11 -11 L 19 -17 M -11 11 L -20 16 M 11 11 L 19 16" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" />
-          </g>
-
-          <g class="fighter-pose anim-spin-kick">
-            <path d="M 58 88 L 53 114 L 49 136" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="12" stroke-linecap="round" />
-            <path d="M 52 84 Q 32 82 22 92" fill="none" stroke="#0f172a" stroke-width="4.2" stroke-linecap="round" class="belt-tail" />
-            <!-- Empuje de talón hacia atrás (Dwi Chagi) -->
-            <line x1="62" y1="78" x2="126" y2="71" stroke="url(#tkdDobokGrad)" stroke-width="12.5" stroke-linecap="round" class="strike-limb" />
-            <rect x="122" y="65" width="7" height="12" rx="3" fill="#0f172a" stroke="#fde047" stroke-width="1.6" />
-            <!-- Torso girado mirando sobre el hombro -->
-            <g transform="rotate(-22 54 68)">
-              <path d="M 41 50 L 67 50 L 64 87 L 44 87 Z" fill="url(#tkdDobokGrad)" />
-              <path d="M 41 55 Q 54 51 67 55 L 65 84 Q 54 88 43 84 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.4" />
-              <rect x="42" y="80" width="24" height="5.5" rx="2.5" fill="#0f172a" />
-            </g>
-            <g transform="translate(46, 36)">
-              <path d="M -11 2 C -12 -11, 11 -13, 12 0 C 12 8, 6 12, -2 11 C -9 11, -11 7, -11 2 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.4" />
-              <path d="M 5 -3 C 10 -3, 11 4, 6 8 L 3 4 Z" fill="#fde68a" />
-            </g>
+          <!-- Arco de giro -->
+          <path d="M 16 44 C 12 31, 44 26, 48 39" fill="none" stroke="#ffd13b" stroke-width="2" stroke-dasharray="5 3" class="sil-spin-arc" />
+          <g class="sil-attacker anim-spin">
+            <circle cx="28" cy="18" r="5.8" fill="#ffffff" />
+            <path d="M 24 26 L 35 27 L 34 45 L 24 44 Z" fill="#ffffff" />
+            <rect x="25" y="28" width="9" height="13" rx="2.5" [attr.fill]="attackerAccent" />
+            <path d="M 28 45 L 25 69" fill="none" stroke="#ffffff" stroke-width="5.8" stroke-linecap="round" />
+            <line x1="34" y1="38" x2="80" y2="35" stroke="#ffffff" stroke-width="6" stroke-linecap="round" />
+            <circle cx="82" cy="35" r="3.4" fill="#ffd13b" class="sil-impact-dot" />
           </g>
         }
 
-        <!-- 4. PATADA CON GIRO A LA CABEZA (Momdollyo / Huryeo Chagi · +5/+6) -->
+        <!-- 4. PATADA CON GIRO A LA CABEZA (Momdollyo Chagi) -->
         @case ('SPIN_HEAD') {
-          <g class="target-dummy anim-target-recoil">
-            <ellipse cx="144" cy="38" rx="12" ry="13.5" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="2.4" />
-            <path d="M 132 55 Q 144 51 156 55 L 154 92 Q 144 96 134 92 Z" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="1.3" opacity="0.48" />
-            <path d="M 138 94 L 134 135 M 150 94 L 154 135" [attr.stroke]="oppStroke" stroke-width="5.5" stroke-linecap="round" opacity="0.3" />
+          <g class="sil-defender">
+            <circle cx="90" cy="18" r="6.2" [attr.fill]="defenderAccent" stroke="#ffffff" stroke-width="1.6" />
+            <path d="M 84 26 Q 90 24 96 26 L 95 46 L 85 46 Z" fill="#ffffff" />
+            <path d="M 87 46 L 83 69 M 93 46 L 98 69" fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" />
           </g>
-
-          <!-- Vórtice dorado de giro aéreo 360° -->
-          <g class="spin-vortex" transform="translate(62, 70)">
-            <ellipse rx="36" ry="12" fill="none" stroke="#fde047" stroke-width="3" stroke-dasharray="28 10" />
-            <ellipse rx="28" ry="9" cy="22" fill="none" [attr.stroke]="gearBright" stroke-width="2.2" stroke-dasharray="20 9" />
-            <ellipse rx="26" ry="8" cy="-18" fill="none" stroke="#fef08a" stroke-width="1.8" stroke-dasharray="16 8" opacity="0.8" />
-          </g>
-
-          <path d="M 46 108 Q 84 44 132 37" fill="none" stroke="url(#tkdSwooshGrad)" stroke-width="13" stroke-linecap="round" opacity="0.68" class="swoosh-ribbon" />
-
-          <g class="impact-burst" transform="translate(133, 37)" filter="url(#softGlow)">
-            <circle r="29" fill="url(#tkdImpactGlow)" class="impact-pulse" />
-            <circle r="14" fill="none" stroke="#fde047" stroke-width="2.8" class="impact-ring" />
-            <circle r="23" fill="none" [attr.stroke]="gearBright" stroke-width="1.8" class="impact-ring-delayed" />
-            <path d="M -12 -12 L -22 -20 M 12 -12 L 22 -20 M -12 12 L -21 18 M 12 12 L 21 18 M 0 -16 L 0 -26" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" />
-          </g>
-
-          <g class="fighter-pose anim-spin-kick">
-            <path d="M 58 88 L 53 112 L 50 132" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="12" stroke-linecap="round" />
-            <path d="M 48 85 Q 28 84 18 96" fill="none" stroke="#0f172a" stroke-width="4.2" stroke-linecap="round" class="belt-tail" />
-            <path d="M 62 81 L 96 55 L 129 37" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="12.5" stroke-linecap="round" stroke-linejoin="round" class="strike-limb" />
-            <circle cx="131" cy="37" r="5.2" fill="#fde047" stroke="#0f172a" stroke-width="1.5" />
-            <g transform="rotate(-30 51 70)">
-              <path d="M 38 51 L 64 51 L 61 87 L 41 87 Z" fill="url(#tkdDobokGrad)" />
-              <path d="M 38 56 Q 51 52 64 56 L 62 84 Q 51 88 40 84 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.4" />
-              <rect x="39" y="80" width="24" height="5.5" rx="2.5" fill="#0f172a" />
-            </g>
-            <g transform="translate(39, 41) rotate(-18)">
-              <path d="M -11 2 C -12 -11, 11 -13, 12 0 C 12 8, 6 12, -2 11 C -9 11, -11 7, -11 2 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.4" />
-              <path d="M 5 -3 C 10 -3, 11 4, 6 8 L 3 4 Z" fill="#fde68a" />
-            </g>
+          <path d="M 15 44 C 12 28, 46 22, 50 36" fill="none" stroke="#ffd13b" stroke-width="2.2" stroke-dasharray="5 3" class="sil-spin-arc" />
+          <g class="sil-attacker anim-spin">
+            <circle cx="24" cy="22" r="5.8" fill="#ffffff" />
+            <path d="M 22 29 L 33 31 L 35 46 L 25 46 Z" fill="#ffffff" />
+            <rect x="24" y="31" width="9" height="12" rx="2.5" [attr.fill]="attackerAccent" transform="rotate(-18 28 37)" />
+            <path d="M 29 46 L 25 69" fill="none" stroke="#ffffff" stroke-width="5.8" stroke-linecap="round" />
+            <path d="M 35 41 L 58 28 L 81 18" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="83" cy="18" r="3.8" fill="#ffd13b" class="sil-impact-dot" />
           </g>
         }
 
-        <!-- 5. PUÑO AL PETO (Momtong Jireugi · +1) -->
+        <!-- 5. PUÑO AL PETO (Momtong Jireugi) -->
         @case ('PUNCH') {
-          <g class="target-dummy anim-target-recoil">
-            <ellipse cx="140" cy="39" rx="10" ry="12" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="1.3" opacity="0.65" />
-            <path d="M 127 54 Q 140 50 153 54 L 151 92 Q 140 96 129 92 Z" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="2.2" />
-            <path d="M 134 94 L 130 135 M 146 94 L 150 135" [attr.stroke]="oppStroke" stroke-width="5.5" stroke-linecap="round" opacity="0.36" />
+          <g class="sil-defender">
+            <circle cx="88" cy="17" r="6" fill="#ffffff" />
+            <path d="M 82 25 Q 88 23 94 25 L 93 45 L 83 45 Z" fill="#ffffff" />
+            <rect x="83" y="27" width="10" height="14" rx="2.5" [attr.fill]="defenderAccent" />
+            <path d="M 85 45 L 81 69 M 91 45 L 96 69" fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" />
           </g>
-
-          <!-- Líneas de velocidad lineal del puño -->
-          <path d="M 72 67 L 126 67" fill="none" stroke="url(#tkdSwooshGrad)" stroke-width="10" stroke-linecap="round" opacity="0.58" class="swoosh-ribbon" />
-          <line x1="74" y1="59" x2="118" y2="59" [attr.stroke]="gearBright" stroke-width="2" stroke-dasharray="6 4" class="motion-arc" />
-          <line x1="76" y1="75" x2="118" y2="75" stroke="#fde047" stroke-width="2" stroke-dasharray="5 4" class="motion-arc" />
-
-          <g class="impact-burst" transform="translate(127, 67)" filter="url(#softGlow)">
-            <circle r="21" fill="url(#tkdImpactGlow)" class="impact-pulse" />
-            <circle r="10" fill="none" stroke="#fde047" stroke-width="2.4" class="impact-ring" />
-            <path d="M -8 -9 L -15 -14 M 8 -9 L 15 -14 M -8 9 L -15 14 M 8 9 L 15 14" stroke="#ffffff" stroke-width="2" stroke-linecap="round" />
-          </g>
-
-          <g class="fighter-pose anim-punch">
-            <!-- Postura baja firme Ap Kubi -->
-            <path d="M 55 88 L 43 114 L 35 136" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="12" stroke-linecap="round" />
-            <path d="M 66 88 L 82 110 L 78 136" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" />
-            <path d="M 52 84 Q 36 92 28 106" fill="none" stroke="#0f172a" stroke-width="4" stroke-linecap="round" class="belt-tail" />
-            <g transform="rotate(8 61 68)">
-              <path d="M 48 49 L 74 49 L 71 87 L 51 87 Z" fill="url(#tkdDobokGrad)" />
-              <path d="M 55 49 L 61 58 L 67 49" fill="none" stroke="#0f172a" stroke-width="3.2" />
-              <path d="M 48 55 Q 61 51 74 55 L 72 84 Q 61 88 50 84 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.3" />
-              <rect x="49" y="80" width="24" height="5.5" rx="2.5" fill="#0f172a" />
-            </g>
-            <!-- Brazo extendido con guante oficial -->
-            <line x1="68" y1="66" x2="122" y2="67" stroke="url(#tkdDobokGrad)" stroke-width="10" stroke-linecap="round" class="strike-limb" />
-            <rect x="119" y="61" width="11" height="11" rx="4.5" fill="#ffffff" stroke="#fde047" stroke-width="2" />
-            <g transform="translate(65, 35)">
-              <path d="M -11 2 C -12 -11, 11 -13, 12 0 C 12 8, 6 12, -2 11 C -9 11, -11 7, -11 2 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.4" />
-              <path d="M 4 -4 C 10 -4, 11 5, 5 9 L 2 5 Z" fill="#fde68a" />
-            </g>
+          <g class="sil-attacker anim-punch">
+            <circle cx="34" cy="17" r="6" fill="#ffffff" />
+            <path d="M 28 25 L 40 25 L 39 45 L 29 45 Z" fill="#ffffff" />
+            <rect x="29" y="27" width="10" height="14" rx="2.5" [attr.fill]="attackerAccent" />
+            <path d="M 31 45 L 21 69 M 38 45 L 47 69" fill="none" stroke="#ffffff" stroke-width="5.8" stroke-linecap="round" />
+            <line x1="39" y1="33" x2="78" y2="33" stroke="#ffffff" stroke-width="5.6" stroke-linecap="round" />
+            <circle cx="80" cy="33" r="3.4" fill="#ffd13b" class="sil-impact-dot" />
           </g>
         }
 
-        <!-- 6. GAM-JEOM (Árbitro oficial WT señalando falta · Art. 14 WT) -->
+        <!-- 6. GAM-JEOM (Árbitro oficial WT) -->
         @case ('GAMJEOM') {
-          <g class="referee-pose anim-gamjeom">
-            <circle cx="92" cy="46" r="34" fill="url(#tkdImpactGlow)" class="impact-pulse" opacity="0.7" />
-            <path d="M 82 90 L 76 135 M 100 90 L 106 135" stroke="#1e293b" stroke-width="12" stroke-linecap="round" />
-            <!-- Camisa oficial celeste de árbitro WT con corbata -->
-            <path d="M 73 50 Q 91 46 109 50 L 106 91 L 76 91 Z" fill="#38bdf8" stroke="#e0f2fe" stroke-width="1.4" />
-            <path d="M 88 50 L 94 50 L 92 78 L 91 82 L 90 78 Z" fill="#0f172a" />
-            <circle cx="91" cy="34" r="12" fill="#fde68a" stroke="#ffffff" stroke-width="1.5" />
-            <path d="M 81 28 Q 91 18 101 28" fill="#1e293b" />
-            <!-- Brazo señalando falta con tarjeta/indicador Gam-jeom -->
-            <path d="M 106 56 L 130 34 L 138 24" fill="none" stroke="#38bdf8" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" class="strike-limb" />
-            <g transform="translate(141, 19) rotate(14)" filter="url(#softGlow)">
-              <rect x="-9" y="-12" width="18" height="24" rx="4" fill="#f59e0b" stroke="#fef08a" stroke-width="2" />
-              <text x="0" y="5" text-anchor="middle" fill="#090d16" font-size="14" font-weight="900">!</text>
-            </g>
-            <!-- Brazo extendido señalando al infractor -->
-            <line x1="74" y1="60" x2="42" y2="68" stroke="#38bdf8" stroke-width="8.5" stroke-linecap="round" />
-            <circle cx="39" cy="69" r="4.5" fill="#fde68a" />
+          <g class="sil-attacker anim-ref">
+            <circle cx="54" cy="16" r="6.5" fill="#ffffff" />
+            <path d="M 45 25 Q 54 23 63 25 L 61 46 L 47 46 Z" fill="#38bdf8" />
+            <path d="M 49 46 L 45 69 M 59 46 L 63 69" fill="none" stroke="#ffffff" stroke-width="5.8" stroke-linecap="round" />
+            <path d="M 46 28 L 28 35" fill="none" stroke="#38bdf8" stroke-width="5" stroke-linecap="round" />
+            <path d="M 62 28 L 76 15" fill="none" stroke="#38bdf8" stroke-width="5" stroke-linecap="round" />
+            <rect x="75" y="7" width="11" height="15" rx="2.5" fill="#ffd13b" />
+            <text x="80.5" y="18.5" text-anchor="middle" fill="#0b1324" font-size="11" font-weight="900">!</text>
           </g>
         }
 
-        <!-- 7. COMBINACIÓN / ENCADENADA (doble impacto peto + casco) -->
+        <!-- 7. COMBINACIÓN / ENCADENADA -->
         @default {
-          <g class="target-dummy anim-target-recoil">
-            <ellipse cx="142" cy="38" rx="11" ry="12.5" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="2" />
-            <path d="M 129 54 Q 142 50 155 54 L 153 92 Q 142 96 131 92 Z" [attr.fill]="oppFill" [attr.stroke]="oppStroke" stroke-width="2" />
-            <path d="M 136 94 L 132 135 M 148 94 L 152 135" [attr.stroke]="oppStroke" stroke-width="5.5" stroke-linecap="round" opacity="0.34" />
+          <g class="sil-defender">
+            <circle cx="88" cy="17" r="6" [attr.fill]="defenderAccent" stroke="#ffffff" stroke-width="1.4" />
+            <path d="M 82 25 Q 88 23 94 25 L 93 45 L 83 45 Z" fill="#ffffff" />
+            <rect x="83" y="27" width="10" height="14" rx="2.5" [attr.fill]="defenderAccent" />
+            <path d="M 85 45 L 81 69 M 91 45 L 96 69" fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" />
           </g>
-
-          <!-- Doble estela de encadenamiento peto -> cabeza -->
-          <path d="M 52 108 Q 88 80 128 72" fill="none" stroke="url(#tkdSwooshGrad)" stroke-width="8" stroke-linecap="round" opacity="0.48" class="swoosh-ribbon" />
-          <path d="M 50 98 Q 84 48 129 38" fill="none" stroke="url(#tkdSwooshGrad)" stroke-width="10" stroke-linecap="round" opacity="0.65" class="swoosh-ribbon" />
-
-          <g class="impact-burst" transform="translate(129, 38)" filter="url(#softGlow)">
-            <circle r="21" fill="url(#tkdImpactGlow)" class="impact-pulse" />
-            <circle r="10" fill="none" stroke="#fde047" stroke-width="2.4" class="impact-ring" />
-          </g>
-          <g class="impact-burst" transform="translate(128, 72)" filter="url(#softGlow)">
-            <circle r="20" fill="url(#tkdImpactGlow)" class="impact-pulse" />
-            <circle r="10" fill="none" [attr.stroke]="gearBright" stroke-width="2.2" class="impact-ring-delayed" />
-          </g>
-
-          <g class="fighter-pose anim-head-kick">
-            <path d="M 56 89 L 50 114 L 45 136" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="12" stroke-linecap="round" />
-            <path d="M 48 86 Q 32 94 24 106" fill="none" stroke="#0f172a" stroke-width="4" stroke-linecap="round" class="belt-tail" />
-            <path d="M 60 82 L 94 57 L 126 39" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="11.5" stroke-linecap="round" stroke-linejoin="round" class="strike-limb" />
-            <path d="M 64 66 L 118 72" fill="none" stroke="url(#tkdDobokGrad)" stroke-width="8" stroke-linecap="round" opacity="0.88" />
-            <g transform="rotate(-22 54 69)">
-              <path d="M 41 50 L 67 50 L 64 87 L 44 87 Z" fill="url(#tkdDobokGrad)" />
-              <path d="M 41 55 Q 54 51 67 55 L 65 84 Q 54 88 43 84 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.3" />
-              <rect x="42" y="80" width="24" height="5.5" rx="2.5" fill="#0f172a" />
-            </g>
-            <g transform="translate(44, 37)">
-              <path d="M -11 2 C -12 -11, 11 -13, 12 0 C 12 8, 6 12, -2 11 C -9 11, -11 7, -11 2 Z" fill="url(#tkdGearGrad)" stroke="#ffffff" stroke-width="1.4" />
-              <path d="M 4 -4 C 10 -4, 11 5, 5 9 L 2 5 Z" fill="#fde68a" />
-            </g>
+          <g class="sil-attacker anim-head">
+            <circle cx="26" cy="19" r="5.8" fill="#ffffff" />
+            <path d="M 22 27 L 33 28 L 34 45 L 24 45 Z" fill="#ffffff" />
+            <rect x="23" y="29" width="9" height="13" rx="2.5" [attr.fill]="attackerAccent" />
+            <path d="M 27 45 L 22 69" fill="none" stroke="#ffffff" stroke-width="5.8" stroke-linecap="round" />
+            <path d="M 33 41 L 56 36 L 78 35" fill="none" stroke="#ffffff" stroke-width="4.5" stroke-linecap="round" opacity="0.7" />
+            <path d="M 33 40 L 57 27 L 79 18" fill="none" stroke="#ffffff" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="80" cy="35" r="2.8" fill="#ffd13b" class="sil-impact-dot" />
+            <circle cx="81" cy="18" r="3.4" fill="#ffd13b" class="sil-impact-dot" />
           </g>
         }
       }
     </svg>
-
-    <div class="avatar-zone-chip">{{ meta.zoneLabel }}</div>
   </div>
 
-  <!-- Información Broadcast Limpia -->
-  <div class="avatar-info">
-    <div class="avatar-meta-row">
-      <span class="avatar-comp-pill">
-        {{ isChung ? 'CHUNG · AZUL' : 'HONG · ROJO' }}
-      </span>
-      <span class="avatar-wt-pill">{{ meta.article }}</span>
-      @if (contextTag) {
-        <span class="avatar-context-pill">{{ contextTag }}</span>
+  <div class="avatar-vdivider" aria-hidden="true"></div>
+
+  <!-- Zona 2: Píldora(s) de competidor + Título grande -->
+  <div class="avatar-title-zone">
+    <div class="avatar-pills-row">
+      @if (isSimultaneous) {
+        <span class="avatar-pill pill-chung" [class.pill-secondary]="!isChung">CHUNG · AZUL</span>
+        <span class="avatar-pill pill-hong" [class.pill-secondary]="isChung">HONG · ROJO</span>
+      } @else if (isChung) {
+        <span class="avatar-pill pill-chung">CHUNG · AZUL</span>
+      } @else {
+        <span class="avatar-pill pill-hong">HONG · ROJO</span>
       }
+    </div>
+    <div class="avatar-tech-name">{{ event.tecnica }}</div>
+  </div>
+
+  <div class="avatar-vdivider" aria-hidden="true"></div>
+
+  <!-- Zona 3: Nombre coreano + explicación reglamentaria -->
+  <div class="avatar-desc-zone">
+    <div class="avatar-korean-row">
+      <span class="avatar-korean-name">{{ meta.koreanName }}</span>
       @if (formattedTime) {
         <span class="avatar-time">{{ formattedTime }}</span>
       }
     </div>
-
-    <div class="avatar-title-row">
-      <div class="avatar-titles">
-        <div class="avatar-tech-name">{{ event.tecnica }}</div>
-        <div class="avatar-korean-name">{{ meta.koreanName }}</div>
-      </div>
-      <div class="avatar-pts-badge">+{{ event.puntos }}</div>
-    </div>
-
     <p class="avatar-desc">{{ event.explicacion || meta.shortRule }}</p>
+  </div>
 
-    <div class="avatar-countdown-track">
-      <div class="avatar-countdown-fill"></div>
-    </div>
+  <!-- Zona 4: Badge dorado olímpico de puntos -->
+  <div class="avatar-pts-badge">+{{ event.puntos }}</div>
+
+  <!-- Barra de duración ultra fina al ras inferior -->
+  <div class="avatar-countdown-track" aria-hidden="true">
+    <div class="avatar-countdown-fill"></div>
   </div>
 </div>

@@ -82,7 +82,9 @@ tkd-stream-poc/
 │       ├── services/event-stream.service.ts # Cliente SSE/HTTP con soporte ?includeLogs y forceReanalyze
 │       └── data/wt-rules.ts               # Guía reglamentaria WT y metadatos coreano/español
 ├── iniciar_youtube_worker.command # Lanzador macOS conectado a producción
-└── iniciar_youtube_worker.bat     # Lanzador Windows conectado a producción
+├── iniciar_youtube_worker.bat     # Lanzador Windows conectado a producción
+├── desplegar_todo.command         # Orquestador 1-clic macOS (retrain, tests, push, Modal y health check)
+└── desplegar_todo.bat             # Orquestador 1-clic Windows (tests, push, Modal y health check)
 ```
 
 ---
@@ -121,6 +123,22 @@ tkd-stream-poc/
 ---
 
 ## Cómo Desplegar Cada Componente
+
+### Opción Rápida — Todo-en-Uno (1 solo comando / doble clic)
+Ejecuta un único archivo que valida las capas modificadas, reentrena `TkdTemporalNet` si actualizaste `dataset/labels.json`, hace `commit + push` (disparando Vercel, Render y CI), despliega Modal si cambió `vision-worker/` y comprueba la salud en vivo de las 4 capas:
+
+- **macOS (Terminal o doble clic en Finder):**
+  ```zsh
+  ./desplegar_todo.command                  # Flujo automático completo
+  ./desplegar_todo.command -m "Mi mejora"   # Con mensaje de commit directo
+  ./desplegar_todo.command --retrain        # Fuerza reentrenamiento IA + deploy
+  ./desplegar_todo.command --modal          # Fuerza deploy en Modal
+  ./desplegar_todo.command --check-only     # Solo pruebas locales + health check en vivo
+  ```
+- **Windows:**
+  ```powershell
+  .\desplegar_todo.bat
+  ```
 
 ### 1. Frontend (`web-hud/` en Vercel)
 - **Despliegue automático:** conectado a GitHub (rama `main`, Root Directory: `web-hud`).

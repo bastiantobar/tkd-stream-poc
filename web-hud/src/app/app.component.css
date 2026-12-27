@@ -677,18 +677,23 @@
 }
 
 /* =========================================================
-   Avatar HUD en esquina inferior izquierda
+   Avatar HUD estilo Lower-Third centrado en zona inferior
    ========================================================= */
 .hud-overlay-corner {
   position: absolute;
-  left: 22px;
-  bottom: 76px;
+  left: 50%;
+  bottom: 62px;
+  transform: translateX(-50%);
   z-index: 25;
   pointer-events: none;
-  max-width: calc(100% - 44px);
+  width: min(1060px, calc(100vw - 44px));
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.shell-tv .hud-overlay-corner {
+  bottom: 28px;
 }
 
 /* =========================================================
@@ -1357,8 +1362,8 @@
   }
 
   .hud-overlay-corner {
-    left: 12px;
-    bottom: 64px;
+    width: calc(100vw - 24px);
+    bottom: 58px;
   }
 }
 

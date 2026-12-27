@@ -24,45 +24,15 @@ export class TechniqueAvatarComponent {
   }
 
   get isSimultaneous(): boolean {
-    return (this.event.explicacion || '').toLowerCase().includes('simultáneo');
+    const text = `${this.event.tecnica || ''} ${this.event.explicacion || ''}`.toLowerCase();
+    return text.includes('simultáneo') || text.includes('simultaneo');
   }
 
-  get isChained(): boolean {
-    const t = `${this.event.tecnica || ''} ${this.event.explicacion || ''}`.toLowerCase();
-    return (
-      t.includes('encadenada') ||
-      t.includes('devolución') ||
-      t.includes('combinación') ||
-      t.includes('doble')
-    );
+  get attackerAccent(): string {
+    return this.isChung ? '#3b82f6' : '#ef4444';
   }
 
-  get contextTag(): string | null {
-    if (this.isSimultaneous) return 'SIMULTÁNEO';
-    if (this.meta.visualType === 'SPIN_HEAD' || this.meta.visualType === 'SPIN_BODY') {
-      return 'GIRO TÉCNICO';
-    }
-    if (this.isChained) return 'ENCADENADA';
-    return null;
-  }
-
-  get gearMain(): string {
-    return this.isChung ? '#2563eb' : '#e11d48';
-  }
-
-  get gearDark(): string {
-    return this.isChung ? '#1e3a8a' : '#881337';
-  }
-
-  get gearBright(): string {
-    return this.isChung ? '#38bdf8' : '#fb7185';
-  }
-
-  get oppFill(): string {
-    return this.isChung ? 'rgba(244, 63, 94, 0.22)' : 'rgba(56, 189, 248, 0.22)';
-  }
-
-  get oppStroke(): string {
-    return this.isChung ? '#fb7185' : '#60a5fa';
+  get defenderAccent(): string {
+    return this.isChung ? '#ef4444' : '#3b82f6';
   }
 }
