@@ -26,6 +26,9 @@ import getpass
 import hashlib
 import json
 import os
+import queue
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -427,6 +430,88 @@ class SupabaseDatasetStore:
             flush=True,
         )
         return True
+
+
+class _AsyncSupabaseUploader:
+    """Cola en segundo plano (1 hilo persistente + debounce de stats) para subir clips sin frenar el video."""
+
+    def __init__(self) -> None:
+        self._queue: "queue.Queue[Tuple[str, Path, Optional[Path], Optional[str]]]" = queue.Queue(maxsize=150)
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._store: Optional[SupabaseDatasetStore] = None
+        self._stats_dirty = False
+        self._last_stats_ts = 0.0
+
+    def _ensure_started(self) -> Optional[SupabaseDatasetStore]:
+        if os.environ.get("TKD_DISABLE_AUTO_SUPABASE") == "1":
+            return None
+        with self._lock:
+            if self._store is None:
+                load_local_env()
+                self._store = SupabaseDatasetStore()
+            if not self._store.configured:
+                return None
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+            return self._store
+
+    def enqueue(
+        self,
+        clip_id: str,
+        npz_path: Path,
+        jpg_path: Optional[Path] = None,
+        human_label: Optional[str] = None,
+    ) -> bool:
+        store = self._ensure_started()
+        if store is None:
+            return False
+        try:
+            self._queue.put_nowait((clip_id, Path(npz_path), Path(jpg_path) if jpg_path else None, human_label))
+            return True
+        except queue.Full:
+            return False
+
+    def _run(self) -> None:
+        while True:
+            try:
+                item = self._queue.get(timeout=4.0)
+                cid, npz_p, jpg_p, h_lbl = item
+                if self._store is not None and npz_p.is_file():
+                    ok = self._store.upsert_clip(cid, npz_p, jpg_p if (jpg_p and jpg_p.is_file()) else None, human_label=h_lbl)
+                    if ok:
+                        self._stats_dirty = True
+                        tag = f" ({h_lbl})" if h_lbl else ""
+                        print(f"[SUPABASE AUTO] Clip sincronizado: {cid}{tag}", flush=True)
+                self._queue.task_done()
+            except queue.Empty:
+                pass
+            except Exception:
+                pass
+
+            if self._stats_dirty and self._store is not None:
+                now = time.monotonic()
+                if self._queue.empty() and (now - self._last_stats_ts) >= 10.0:
+                    try:
+                        if self._store.refresh_dataset_stats():
+                            self._stats_dirty = False
+                            self._last_stats_ts = time.monotonic()
+                    except Exception:
+                        pass
+
+
+_ASYNC_UPLOADER = _AsyncSupabaseUploader()
+
+
+def enqueue_clip_upload(
+    clip_id: str,
+    npz_path: Path,
+    jpg_path: Optional[Path] = None,
+    human_label: Optional[str] = None,
+) -> bool:
+    """Encola un clip o etiqueta humana para subida asíncrona a Supabase (0 ms de impacto en FPS)."""
+    return _ASYNC_UPLOADER.enqueue(clip_id, npz_path, jpg_path, human_label)
 
 
 def main() -> int:

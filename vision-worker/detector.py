@@ -2808,9 +2808,22 @@ def _save_training_clip(
 
         with open(npz_path, "wb") as fh:
             fh.write(npz_bytes)
+        jpg_path = os.path.join(save_dir, f"{clip_id}.jpg")
         if jpg_bytes:
-            with open(os.path.join(save_dir, f"{clip_id}.jpg"), "wb") as fh:
+            with open(jpg_path, "wb") as fh:
                 fh.write(jpg_bytes)
+        # Sincronización automática en segundo plano hacia Supabase (solo para el dataset real, nunca carpetas tmp de tests)
+        try:
+            import dataset_store
+
+            if Path(save_dir).resolve() == dataset_store.DEFAULT_DATASET_DIR.resolve():
+                dataset_store.enqueue_clip_upload(
+                    clip_id,
+                    Path(npz_path),
+                    Path(jpg_path) if jpg_bytes else None,
+                )
+        except Exception:
+            pass
         return True
     except Exception:
         return False

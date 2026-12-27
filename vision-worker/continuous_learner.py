@@ -371,6 +371,22 @@ class ContinuousFeedbackLearner:
                     f"({self._state['pendingHuman']}/{self.human_threshold})",
                     flush=True,
                 )
+                # Empujar etiqueta humana a Supabase en segundo plano (solo dataset real)
+                try:
+                    import dataset_store
+
+                    if self.dataset_dir.resolve() == dataset_store.DEFAULT_DATASET_DIR.resolve():
+                        npz_p = self.dataset_dir / f"{matched_clip}.npz"
+                        jpg_p = self.dataset_dir / f"{matched_clip}.jpg"
+                        if npz_p.is_file():
+                            dataset_store.enqueue_clip_upload(
+                                matched_clip,
+                                npz_p,
+                                jpg_p if jpg_p.is_file() else None,
+                                human_label=label,
+                            )
+                except Exception:
+                    pass
                 if int(self._state["pendingHuman"]) >= self.human_threshold and not self._retraining:
                     should_train = True
             else:
@@ -443,6 +459,22 @@ class ContinuousFeedbackLearner:
                     f"{total_clips} clips reales, {labeled_n} etiquetas) · recargada en vivo"
                 )
                 print(f"[AUTO-LEARN] {msg}", flush=True)
+                # Publicar también el reentrenamiento local en Supabase para verlo en #dashboard -> Centro IA
+                try:
+                    import dataset_store
+
+                    if self.dataset_dir.resolve() == dataset_store.DEFAULT_DATASET_DIR.resolve():
+                        store = dataset_store.SupabaseDatasetStore()
+                        if store.configured:
+                            store.upload_model(
+                                self.model_path,
+                                val_acc=val_acc,
+                                human_clips=labeled_n,
+                                source="local-auto",
+                                epochs=26,
+                            )
+                except Exception:
+                    pass
                 if self.status_callback is not None:
                     self.status_callback("ANALYZING", msg)
             except Exception as exc:

@@ -948,6 +948,20 @@ def test_skip_label_exclusion_and_dataset_miner_filter() -> None:
         assert mine_dataset.is_informative_clip(kick_path) is True
         assert mine_dataset.is_informative_clip(idle_path) is False
 
+        # Auto-upload en segundo plano se desactiva limpiamente con TKD_DISABLE_AUTO_SUPABASE=1
+        import os
+        import dataset_store
+
+        prev_flag = os.environ.get("TKD_DISABLE_AUTO_SUPABASE")
+        os.environ["TKD_DISABLE_AUTO_SUPABASE"] = "1"
+        try:
+            assert dataset_store.enqueue_clip_upload("test_clip", kick_path) is False
+        finally:
+            if prev_flag is None:
+                os.environ.pop("TKD_DISABLE_AUTO_SUPABASE", None)
+            else:
+                os.environ["TKD_DISABLE_AUTO_SUPABASE"] = prev_flag
+
 
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
