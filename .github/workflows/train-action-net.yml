@@ -34,6 +34,7 @@ jobs:
       - name: Check Supabase secrets configured
         id: check_secrets
         shell: bash
+        working-directory: .
         run: |
           if [[ -n "${SUPABASE_URL:-}" && -n "${SUPABASE_SERVICE_KEY:-}" ]]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
