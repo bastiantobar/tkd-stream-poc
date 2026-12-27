@@ -23,6 +23,8 @@ import {
   FeedbackEntry,
   ScoreboardProfile,
   StorageHealth,
+  SupabaseDatasetStats,
+  SupabaseModelRun,
   SystemLogEntry,
   WorkerStatus,
 } from '../../models/evento-tecnica.model';
@@ -110,6 +112,10 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
   readonly storageLatencyMs = signal<number | null>(null);
   readonly storageHealth = signal<StorageHealth | null>(null);
 
+  readonly supabaseOnline = signal<boolean>(false);
+  readonly supabaseStats = signal<SupabaseDatasetStats | null>(null);
+  readonly modelRuns = signal<SupabaseModelRun[]>([]);
+
   readonly datasetCount = signal<number>(0);
   readonly labeledCount = signal<number>(0);
   readonly modelMeta = signal<DatasetModelMeta | null>(null);
@@ -135,17 +141,108 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
 
   readonly logs = signal<SystemLogEntry[]>([]);
   readonly selectedLayer = signal<string>('ALL');
+  readonly selectedLevel = signal<string>('ALL');
+  readonly logSearch = signal<string>('');
   readonly layerFilters = ['ALL', 'BAT', 'AI', 'WORKER', 'BROKER', 'SSE', 'CACHE', 'STORAGE'];
+  readonly levelFilters = ['ALL', 'ERROR', 'WARN', 'OK', 'INFO'];
 
   readonly endpoints = this.eventStream.getEndpointsInfo();
 
+  readonly errorLogsCount = computed(
+    () => this.logs().filter((l) => (l.level || '').toUpperCase() === 'ERROR').length
+  );
+
+  readonly warnLogsCount = computed(
+    () => this.logs().filter((l) => (l.level || '').toUpperCase() === 'WARN').length
+  );
+
   readonly filteredLogs = computed(() => {
-    const filter = this.selectedLayer();
-    const all = this.logs();
-    if (filter === 'ALL') {
-      return all;
+    const layerFilter = this.selectedLayer();
+    const levelFilter = this.selectedLevel();
+    const query = this.logSearch().trim().toLowerCase();
+    return this.logs().filter((entry) => {
+      if (layerFilter !== 'ALL' && (entry.layer || '').toUpperCase() !== layerFilter) {
+        return false;
+      }
+      if (levelFilter !== 'ALL' && (entry.level || '').toUpperCase() !== levelFilter) {
+        return false;
+      }
+      if (query) {
+        const hay = `${entry.layer || ''} ${entry.level || ''} ${entry.message || ''} ${entry.detail || ''}`.toLowerCase();
+        if (!hay.includes(query)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  });
+
+  readonly latestModelRun = computed<SupabaseModelRun | null>(() => {
+    const runs = this.modelRuns();
+    return runs.length > 0 ? runs[0] : null;
+  });
+
+  readonly aiReadiness = computed(() => {
+    const stats = this.supabaseStats();
+    const latest = this.latestModelRun();
+    const total = stats?.total_clips ?? this.datasetCount();
+    const labeled = stats?.labeled_clips ?? this.labeledCount();
+    const skipped = stats?.skipped_clips ?? 0;
+    const unlabeled = stats?.unlabeled_clips ?? Math.max(0, total - labeled - skipped);
+    const trainedHuman = latest?.human_clips ?? this.modelMeta()?.labeledClips ?? 0;
+    const newLabelsSinceTrain = Math.max(0, labeled - trainedHuman);
+    const livePending = this.humanFeedback().length;
+
+    let status: 'ready_to_train' | 'needs_labels' | 'up_to_date' = 'up_to_date';
+    let headline = 'Modelo al día';
+    let detail = 'Todas las etiquetas verificadas ya están incluidas en el último entrenamiento.';
+
+    if (newLabelsSinceTrain >= 3 || livePending >= 3) {
+      status = 'ready_to_train';
+      headline = 'Conviene reentrenar ahora';
+      detail = `Hay ${Math.max(newLabelsSinceTrain, livePending)} etiquetas nuevas sin incluir en el modelo actual.`;
+    } else if (unlabeled > 0) {
+      status = 'needs_labels';
+      headline = `${unlabeled} clips pendientes por revisar`;
+      detail = 'Etiqueta los clips nuevos con label_clips.py (teclas 1-6 / X) para mejorar la precisión real.';
     }
-    return all.filter((entry) => (entry.layer || '').toUpperCase() === filter);
+
+    return {
+      status,
+      headline,
+      detail,
+      total,
+      labeled,
+      skipped,
+      unlabeled,
+      newLabelsSinceTrain,
+      valAcc: latest?.val_acc ?? this.modelMeta()?.valAcc ?? null,
+      modelSizeBytes: latest?.model_size_bytes ?? this.modelMeta()?.modelSizeBytes ?? 0,
+      trainedAt: latest?.trained_at ?? this.modelMeta()?.trainedAt ?? null,
+      source: latest?.source ?? (this.modelMeta() ? 'modal' : 'local'),
+    };
+  });
+
+  readonly aiClassBreakdown = computed(() => {
+    const counts = this.supabaseStats()?.class_counts || {};
+    const defs: Array<{ key: ActionClassLabel; label: string; color: string }> = [
+      { key: 'DIRECT_BODY', label: 'Patada al peto (+2)', color: '#38bdf8' },
+      { key: 'DIRECT_HEAD', label: 'Patada a la cabeza (+3)', color: '#fb7185' },
+      { key: 'SPIN_BODY', label: 'Giro al peto (+4)', color: '#a78bfa' },
+      { key: 'SPIN_HEAD', label: 'Giro a la cabeza (+5/+6)', color: '#f59e0b' },
+      { key: 'COMBO', label: 'Combo / Encadenada', color: '#34d399' },
+      { key: 'PUNCH', label: 'Puño al peto (+1)', color: '#60a5fa' },
+    ];
+    const maxVal = Math.max(1, ...defs.map((d) => Number(counts[d.key] || 0)));
+    return defs.map((d) => {
+      const count = Number(counts[d.key] || 0);
+      return {
+        ...d,
+        count,
+        pct: count > 0 ? Math.max(8, Math.round((count / maxVal) * 100)) : 0,
+        low: count < 10,
+      };
+    });
   });
 
   readonly recentLogsPreview = computed(() => this.logs().slice(0, 6));
@@ -349,11 +446,17 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
   refreshDatasetOnly(): void {
     this.lastDatasetFetchMs = Date.now();
     forkJoin({
+      supabase: this.eventStream.getSupabaseAiSummary().pipe(catchError(() => of(null))),
       dataset: this.eventStream.getDatasetClips(24).pipe(catchError(() => of(null))),
       feedback: this.eventStream.getFeedbackList().pipe(catchError(() => of([] as FeedbackEntry[]))),
     })
       .pipe(takeUntil(this.destroy$))
-      .subscribe(({ dataset, feedback }) => {
+      .subscribe(({ supabase, dataset, feedback }) => {
+        if (supabase) {
+          this.supabaseOnline.set(supabase.online);
+          this.supabaseStats.set(supabase.stats);
+          this.modelRuns.set(supabase.runs);
+        }
         if (dataset) {
           this.datasetCount.set(dataset.count || 0);
           this.labeledCount.set(dataset.labeledCount || 0);
@@ -376,6 +479,7 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     const tab = this.activeTab();
     const fetchLogs = !silent || this.logs().length === 0;
     const fetchStorage = !silent || tab === 'controls' || this.autoRefreshTick % 3 === 0;
+    const fetchSupabase = !silent || tab === 'dataset' || this.autoRefreshTick % 3 === 0;
     const fetchDataset = !silent || tab === 'dataset';
     const fetchFeedback = !silent || tab === 'dataset';
 
@@ -391,6 +495,9 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
     const storageReq$ = fetchStorage
       ? this.eventStream.getStorageHealth().pipe(catchError(() => of(null)))
       : of(this.storageHealth());
+    const supabaseReq$ = fetchSupabase
+      ? this.eventStream.getSupabaseAiSummary().pipe(catchError(() => of(null)))
+      : of(null);
     const datasetReq$ = fetchDataset
       ? this.eventStream.getDatasetClips(24).pipe(catchError(() => of(null)))
       : of(null);
@@ -402,11 +509,12 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
       broker: brokerReq$,
       logs: logsReq$,
       storage: storageReq$,
+      supabase: supabaseReq$,
       dataset: datasetReq$,
       feedback: feedbackReq$,
     })
       .pipe(takeUntil(this.destroy$))
-      .subscribe(({ broker, logs, storage, dataset, feedback }) => {
+      .subscribe(({ broker, logs, storage, supabase, dataset, feedback }) => {
         const now = performance.now();
         const timeLabel = new Date().toLocaleTimeString('es-ES', {
           hour: '2-digit',
@@ -463,6 +571,12 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
           [...arr, { label: timeLabel, brokerMs: bMs, storageMs: sMs }].slice(-20)
         );
 
+        if (supabase) {
+          this.supabaseOnline.set(supabase.online);
+          this.supabaseStats.set(supabase.stats);
+          this.modelRuns.set(supabase.runs);
+        }
+
         if (dataset) {
           this.lastDatasetFetchMs = Date.now();
           this.datasetCount.set(dataset.count || 0);
@@ -510,6 +624,30 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
 
   selectLayer(layer: string): void {
     this.selectedLayer.set(layer);
+  }
+
+  selectLevel(level: string): void {
+    this.selectedLevel.set(level);
+  }
+
+  onLogSearch(val: string): void {
+    this.logSearch.set(val);
+  }
+
+  formatDateTime(iso: string | null | undefined): string {
+    if (!iso) {
+      return 'Sin registro';
+    }
+    try {
+      return new Date(iso).toLocaleString('es-ES', {
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return iso;
+    }
   }
 
   clearVisibleLogs(): void {

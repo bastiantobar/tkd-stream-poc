@@ -1,6 +1,6 @@
 import { Injectable, NgZone, inject } from '@angular/core';
 import { HttpClient, HttpEvent, HttpHeaders } from '@angular/common/http';
-import { BehaviorSubject, Observable, Subject } from 'rxjs';
+import { BehaviorSubject, Observable, Subject, catchError, forkJoin, map, of } from 'rxjs';
 import { environment } from '../../environments/environment';
 import {
   ActionClassLabel,
@@ -12,6 +12,9 @@ import {
   ScoreboardProfile,
   SesionVideo,
   StorageHealth,
+  SupabaseAiSummary,
+  SupabaseDatasetStats,
+  SupabaseModelRun,
   SystemLogEntry,
   WorkerStatus,
 } from '../models/evento-tecnica.model';
@@ -385,10 +388,45 @@ export class EventStreamService {
     );
   }
 
-  getEndpointsInfo(): { brokerUrl: string; storageUrl: string } {
+  getSupabaseAiSummary(): Observable<SupabaseAiSummary> {
+    const baseUrl = (environment.supabaseUrl || '').replace(/\/+$/, '');
+    const key = (environment.supabasePublishableKey || '').trim();
+    if (!baseUrl || !key) {
+      return of({ online: false, stats: null, runs: [] });
+    }
+    const headers = new HttpHeaders({ apikey: key });
+    const stats$ = this.http
+      .get<SupabaseDatasetStats[]>(`${baseUrl}/rest/v1/tkd_dataset_stats?id=eq.1&select=*`, {
+        headers,
+      })
+      .pipe(catchError(() => of(null)));
+    const runs$ = this.http
+      .get<SupabaseModelRun[]>(
+        `${baseUrl}/rest/v1/tkd_model_runs?select=*&order=trained_at.desc&limit=8`,
+        { headers }
+      )
+      .pipe(catchError(() => of(null)));
+
+    return forkJoin({ stats: stats$, runs: runs$ }).pipe(
+      map(({ stats, runs }) => ({
+        online: stats !== null || runs !== null,
+        stats: stats && stats.length > 0 ? stats[0] : null,
+        runs: runs || [],
+      }))
+    );
+  }
+
+  getEndpointsInfo(): {
+    brokerUrl: string;
+    storageUrl: string;
+    supabaseUrl: string;
+    githubTrainWorkflowUrl: string;
+  } {
     return {
       brokerUrl: this.brokerBaseUrl,
       storageUrl: this.videoApiBaseUrl,
+      supabaseUrl: environment.supabaseUrl,
+      githubTrainWorkflowUrl: environment.githubTrainWorkflowUrl,
     };
   }
 

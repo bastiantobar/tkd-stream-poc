@@ -128,6 +128,35 @@ export interface DatasetResponse {
   clips: DatasetClipItem[];
 }
 
+export interface SupabaseDatasetStats {
+  id: number;
+  total_clips: number;
+  labeled_clips: number;
+  skipped_clips: number;
+  unlabeled_clips: number;
+  class_counts: Record<string, number>;
+  updated_at: string;
+}
+
+export interface SupabaseModelRun {
+  id: number;
+  trained_at: string;
+  val_acc: number;
+  human_clips: number;
+  auto_clips: number;
+  total_clips: number;
+  model_size_bytes: number;
+  sha256: string;
+  source: string;
+  epochs: number;
+}
+
+export interface SupabaseAiSummary {
+  online: boolean;
+  stats: SupabaseDatasetStats | null;
+  runs: SupabaseModelRun[];
+}
+
 export interface YtPlayerInstance {
   loadVideoById(videoId: string | { videoId: string; startSeconds?: number }): void;
   getCurrentTime(): number;

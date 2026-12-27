@@ -114,11 +114,31 @@
       </div>
     </article>
 
+    <article class="layer-card" [class.layer-ok]="supabaseOnline()" [class.layer-warn]="!supabaseOnline()">
+      <div class="layer-top">
+        <span class="layer-step">CAPA 4 · IA SUPABASE</span>
+        <span class="status-badge" [class.badge-ok]="supabaseOnline()" [class.badge-warn]="!supabaseOnline()">
+          {{ supabaseOnline() ? (aiReadiness().valAcc !== null ? aiReadiness().valAcc + '% ACC' : 'ONLINE') : 'SIN CONEXIÓN' }}
+        </span>
+      </div>
+      <h3>TkdTemporalNet</h3>
+      <div class="layer-metrics">
+        <div class="metric-row">
+          <span>Etiquetados</span>
+          <strong>{{ aiReadiness().labeled }} / {{ aiReadiness().total }} clips</strong>
+        </div>
+        <div class="metric-row">
+          <span>Pendientes</span>
+          <strong>{{ aiReadiness().unlabeled }} por revisar</strong>
+        </div>
+      </div>
+    </article>
+
     <article class="layer-card" [class.layer-ok]="storageOnline()" [class.layer-err]="!storageOnline()">
       <div class="layer-top">
-        <span class="layer-step">CAPA 4 · STORAGE</span>
+        <span class="layer-step">CAPA 5 · MODAL .MP4</span>
         <span class="status-badge" [class.badge-ok]="storageOnline()" [class.badge-err]="!storageOnline()">
-          {{ storageOnline() ? 'UP · ' + (storageLatencyMs() ?? 0) + ' ms' : 'INACTIVA' }}
+          {{ storageOnline() ? 'UP · ' + (storageLatencyMs() ?? 0) + ' ms' : 'OPCIONAL OFF' }}
         </span>
       </div>
       <h3>Modal Volume</h3>
@@ -128,14 +148,14 @@
           <strong>{{ cloudVideos.length }} ({{ formatBytes(totalStorageBytes()) }})</strong>
         </div>
         <div class="metric-row">
-          <span>Clips IA</span>
-          <strong>{{ datasetCount() }} clips</strong>
+          <span>Estado</span>
+          <strong>{{ storageOnline() ? 'Listo .mp4' : 'Solo YouTube activo' }}</strong>
         </div>
       </div>
     </article>
   </div>
 
-  <!-- Navegación segmentada del Dashboard -->
+  <!-- Navegación segmentada del Dashboard: vistas separadas para no saturar -->
   <nav class="dash-tabs" role="tablist" aria-label="Secciones del dashboard">
     <button
       type="button"
@@ -144,7 +164,33 @@
       [class.dash-tab-active]="activeTab() === 'overview'"
       (click)="setTab('overview')"
     >
-      <span>Resumen &amp; Gráficas</span>
+      <span>Estado &amp; Combate</span>
+    </button>
+    <button
+      type="button"
+      role="tab"
+      class="dash-tab"
+      [class.dash-tab-active]="activeTab() === 'dataset'"
+      (click)="setTab('dataset')"
+    >
+      <span>Centro IA</span>
+      @if (aiReadiness().valAcc !== null) {
+        <span class="tab-pill tab-pill-ok">{{ aiReadiness().valAcc }}%</span>
+      }
+    </button>
+    <button
+      type="button"
+      role="tab"
+      class="dash-tab"
+      [class.dash-tab-active]="activeTab() === 'logs'"
+      (click)="setTab('logs')"
+    >
+      <span>Trazas &amp; Errores</span>
+      @if (errorLogsCount() > 0) {
+        <span class="tab-pill tab-pill-err">{{ errorLogsCount() }} err</span>
+      } @else {
+        <span class="tab-pill">{{ logs().length }}</span>
+      }
     </button>
     <button
       type="button"
@@ -156,28 +202,6 @@
       <span>Controles &amp; Videos</span>
       @if (uploadingVideo) {
         <span class="tab-pill">{{ uploadProgress }}%</span>
-      }
-    </button>
-    <button
-      type="button"
-      role="tab"
-      class="dash-tab"
-      [class.dash-tab-active]="activeTab() === 'logs'"
-      (click)="setTab('logs')"
-    >
-      <span>Consola de Logs</span>
-      <span class="tab-pill">{{ logs().length }}</span>
-    </button>
-    <button
-      type="button"
-      role="tab"
-      class="dash-tab"
-      [class.dash-tab-active]="activeTab() === 'dataset'"
-      (click)="setTab('dataset')"
-    >
-      <span>Dataset IA</span>
-      @if (datasetCount() > 0) {
-        <span class="tab-pill">{{ labeledCount() }}/{{ datasetCount() }}</span>
       }
     </button>
   </nav>
@@ -569,19 +593,45 @@
   }
 
   <!-- ======================================================
-       TAB 3: CONSOLA COMPLETA DE LOGS
+       TAB 3: TRAZAS, LOGS Y ERRORES
        ====================================================== -->
   @if (activeTab() === 'logs') {
     <section class="panel console-panel">
       <div class="panel-header">
         <div>
-          <h3>Consola de Logs en Vivo</h3>
-          <span class="panel-sub">Eventos SSE, worker IA, caché VOD y cambios de sesión</span>
+          <h3>Trazas, Logs &amp; Errores en Vivo</h3>
+          <span class="panel-sub">Diagnóstico técnico aislado por severidad y capa (SSE, worker, caché y broker)</span>
         </div>
         <div class="console-tools">
-          <span class="count-chip">{{ filteredLogs().length }} líneas</span>
+          <span class="count-chip">{{ filteredLogs().length }} / {{ logs().length }} líneas</span>
           <button type="button" class="mini-btn" (click)="clearVisibleLogs()">Limpiar</button>
         </div>
+      </div>
+
+      <div class="log-severity-bar">
+        <div class="filter-bar" style="margin: 0;">
+          @for (lvl of levelFilters; track lvl) {
+            <button
+              type="button"
+              class="filter-pill"
+              [class.filter-active]="selectedLevel() === lvl"
+              [class.pill-err-tint]="lvl === 'ERROR' && errorLogsCount() > 0"
+              (click)="selectLevel(lvl)"
+            >
+              @if (lvl === 'ALL') { Todos }
+              @else if (lvl === 'ERROR') { Errores ({{ errorLogsCount() }}) }
+              @else if (lvl === 'WARN') { Alertas ({{ warnLogsCount() }}) }
+              @else { {{ lvl }} }
+            </button>
+          }
+        </div>
+        <input
+          type="search"
+          class="log-search-input"
+          [ngModel]="logSearch()"
+          (ngModelChange)="onLogSearch($event)"
+          placeholder="Buscar en trazas o errores..."
+        />
       </div>
 
       @if (logLayerDistribution().length > 0) {
@@ -612,7 +662,7 @@
             [class.filter-active]="selectedLayer() === layer"
             (click)="selectLayer(layer)"
           >
-            {{ layer === 'ALL' ? 'TODOS' : layer === 'BAT' ? 'LOG .BAT' : layer }}
+            {{ layer === 'ALL' ? 'TODAS LAS CAPAS' : layer === 'BAT' ? 'WORKER LOCAL' : layer }}
           </button>
         }
       </div>
@@ -620,7 +670,7 @@
       <div class="log-stream log-stream-tall">
         @if (filteredLogs().length === 0) {
           <div class="empty-box">
-            Sin logs aún en esta categoría. Carga un video o pulsa <strong>Simular evento SSE</strong> en Controles.
+            Sin líneas con los filtros actuales.
           </div>
         } @else {
           @for (entry of filteredLogs(); track entry.id + '-' + entry.timestamp) {
@@ -643,114 +693,217 @@
   }
 
   <!-- ======================================================
-       TAB 4: AUTO-DATASET & ENTRENAMIENTO IA
+       TAB 4: CENTRO IA & ENTRENAMIENTO (Supabase + GitHub Actions)
        ====================================================== -->
   @if (activeTab() === 'dataset') {
-    <section class="panel dataset-panel">
-      <div class="panel-header">
-        <div>
-          <h3>Auto-Dataset &amp; Entrenamiento IA (<code>TkdTemporalNet</code>)</h3>
-          <span class="panel-sub">
-            Reentrenamiento automático en nube cada <strong>5 correcciones</strong> o <strong>20 clips auto-verificados</strong>.
-            @if (autoLearnState()) {
-              · <strong>Cola:</strong> {{ autoLearnState()!.pendingHuman }}/5 humanas · {{ autoLearnState()!.pendingAuto }}/20 auto (corridas: {{ autoLearnState()!.autoTrainRuns }})
+    <div class="ai-center-stack">
+      <!-- KPIs de Precisión, Estado de Reentrenamiento y Dataset Supabase -->
+      <div class="ai-kpi-grid">
+        <article class="panel ai-kpi-card">
+          <span class="ai-kpi-label">PRECISIÓN DEL MODELO (VAL_ACC)</span>
+          <div class="ai-kpi-big ai-kpi-acc">
+            {{ aiReadiness().valAcc !== null ? aiReadiness().valAcc + '%' : '--' }}
+          </div>
+          <div class="ai-kpi-sub">
+            Último entrenamiento: <strong>{{ formatDateTime(aiReadiness().trainedAt) }}</strong>
+            · {{ aiReadiness().source }}
+            @if (aiReadiness().modelSizeBytes > 0) {
+              · {{ formatBytes(aiReadiness().modelSizeBytes) }}
             }
-            @if (modelMeta()) {
-              · <strong>Modelo:</strong> val_acc {{ modelMeta()!.valAcc }}% ({{ modelMeta()!.labeledClips }} clips reales)
-            }
-          </span>
-        </div>
-        <div class="dataset-head-actions">
-          <span class="count-chip">{{ humanFeedback().length }} correcciones en vivo</span>
-          <span class="count-chip">{{ labeledCount() }} / {{ datasetCount() }} clips Modal</span>
-          <button
-            type="button"
-            class="dash-btn dash-btn-retrain"
-            [disabled]="retraining()"
-            (click)="retrainModelInCloud()"
-          >
-            {{ retraining() ? 'Entrenando...' : 'Reentrenar IA ahora' }}
-          </button>
-        </div>
+          </div>
+        </article>
+
+        <article
+          class="panel ai-kpi-card"
+          [class.ai-state-warn]="aiReadiness().status === 'ready_to_train'"
+          [class.ai-state-info]="aiReadiness().status === 'needs_labels'"
+          [class.ai-state-ok]="aiReadiness().status === 'up_to_date'"
+        >
+          <span class="ai-kpi-label">ESTADO DE REENTRENAMIENTO</span>
+          <div class="ai-kpi-headline">{{ aiReadiness().headline }}</div>
+          <div class="ai-kpi-sub">{{ aiReadiness().detail }}</div>
+        </article>
+
+        <article class="panel ai-kpi-card">
+          <span class="ai-kpi-label">DATASET REAL EN SUPABASE</span>
+          <div class="ai-kpi-metrics-row">
+            <div><strong>{{ aiReadiness().total }}</strong><span>Total</span></div>
+            <div><strong class="c-emerald">{{ aiReadiness().labeled }}</strong><span>Etiquetados</span></div>
+            <div><strong class="c-amber">{{ aiReadiness().unlabeled }}</strong><span>Pendientes</span></div>
+            <div><strong class="c-muted">{{ aiReadiness().skipped }}</strong><span>Descartados</span></div>
+          </div>
+          <div class="ai-kpi-sub">
+            Nuevas etiquetas desde último entrenamiento: <strong>+{{ aiReadiness().newLabelsSinceTrain }}</strong>
+          </div>
+        </article>
       </div>
 
-      @if (retrainMessage()) {
-        <div class="retrain-banner">{{ retrainMessage() }}</div>
-      }
-
-      @if (humanFeedback().length > 0) {
-        <div class="cache-list" style="margin-bottom: 14px;">
-          @for (fb of humanFeedback().slice(0, 8); track fb.id) {
-            <div class="cache-row">
-              <div>
-                <strong class="mono">{{ fb.competidor }} · {{ fb.tecnicaCorregida || fb.actionLabel }}</strong>
-                <span class="cache-count">
-                  {{ fb.videoId || '-' }} · t={{ formatVideoSec(fb.timestampVideo || 0) }}
-                  @if (fb.tecnicaOriginal) { · antes: {{ fb.tecnicaOriginal }} }
-                </span>
-              </div>
-              <span class="count-chip">{{ fb.triggerRetrain ? 'RETRAIN' : fb.actionLabel }}</span>
+      <!-- Fila 2: Distribución por técnica + Historial de Entrenamientos -->
+      <div class="dash-grid-2">
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h3>Balance del Dataset Real por Técnica</h3>
+              <span class="panel-sub">Las clases con menos de 10 clips reales conviene reforzarlas</span>
             </div>
-          }
-        </div>
-      }
+            <button type="button" class="mini-btn" (click)="refreshDatasetOnly()">Refrescar IA</button>
+          </div>
 
-      @if (parsedClips().length === 0) {
-        <div class="empty-box compact">Aún no hay clips disponibles en <code>/dataset</code>.</div>
-      } @else {
-        <div class="clips-grid">
-          @for (item of parsedClips(); track item.clip.clipId) {
-            <article class="clip-card" [class.clip-labeled]="!!item.clip.savedLabel">
-              <div class="clip-head">
-                <span
-                  class="clip-comp"
-                  [class.comp-chung]="item.competitor === 'CHUNG'"
-                  [class.comp-hong]="item.competitor === 'HONG'"
-                >
-                  {{ item.competitor }} @if (item.points > 0) { +{{ item.points }} }
-                </span>
-                <div class="clip-head-right">
-                  <span class="mono clip-ts">{{ formatVideoSec(item.timestampSec) }}</span>
-                  <button
-                    type="button"
-                    class="clip-del-btn"
-                    (click)="deleteClip(item.clip.clipId)"
-                    title="Eliminar clip"
-                    aria-label="Eliminar clip"
-                  >
-                    ×
-                  </button>
+          <div class="tech-bars">
+            @for (cls of aiClassBreakdown(); track cls.key) {
+              <div class="tech-row">
+                <div class="tech-row-top">
+                  <span>{{ cls.label }}</span>
+                  <strong class="mono">
+                    {{ cls.count }} clips
+                    @if (cls.low) { <em class="low-tag">reforzar</em> }
+                  </strong>
+                </div>
+                <div class="tech-track">
+                  <div class="tech-fill" [style.width.%]="cls.pct" [style.background]="cls.color"></div>
                 </div>
               </div>
+            }
+          </div>
+        </section>
 
-              @if (item.clip.thumbUrl) {
-                <img class="clip-thumb" [src]="item.clip.thumbUrl" [alt]="'Impacto ' + item.clip.clipId" loading="lazy" />
-              }
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h3>Historial de Entrenamientos (<code>TkdTemporalNet</code>)</h3>
+              <span class="panel-sub">Cada corrida en GitHub Actions / Local queda registrada aquí</span>
+            </div>
+            <div class="row-btns">
+              <a
+                class="dash-btn dash-btn-primary"
+                [href]="endpoints.githubTrainWorkflowUrl"
+                target="_blank"
+                rel="noopener"
+              >
+                Entrenar en GitHub ↗
+              </a>
+              <button
+                type="button"
+                class="dash-btn dash-btn-retrain"
+                [disabled]="retraining()"
+                (click)="retrainModelInCloud()"
+              >
+                {{ retraining() ? 'Entrenando...' : 'Worker' }}
+              </button>
+            </div>
+          </div>
 
-              <div class="clip-label-grid">
-                @for (opt of actionLabelChoices; track opt.id) {
-                  <button
-                    type="button"
-                    class="clip-lbl-btn"
-                    [class.clip-lbl-active]="item.clip.savedLabel === opt.id"
-                    [disabled]="savingClipId() === item.clip.clipId"
-                    (click)="labelClip(item.clip.clipId, opt.id)"
-                  >
-                    {{ opt.short }}
-                  </button>
-                }
-              </div>
-
-              <div class="clip-foot">
-                <span class="truncate" [title]="item.clip.clipId">{{ item.videoTag }}</span>
-                <a class="clip-link" [href]="item.clip.npzUrl" target="_blank" rel="noopener">
-                  .npz ({{ formatBytes(item.clip.sizeBytes) }})
-                </a>
-              </div>
-            </article>
+          @if (retrainMessage()) {
+            <div class="retrain-banner">{{ retrainMessage() }}</div>
           }
-        </div>
+
+          @if (modelRuns().length === 0) {
+            <div class="empty-box compact">Aún no hay corridas registradas en <code>tkd_model_runs</code>.</div>
+          } @else {
+            <div class="runs-list">
+              @for (run of modelRuns(); track run.id) {
+                <div class="run-row">
+                  <div>
+                    <strong class="run-acc">{{ run.val_acc }}%</strong>
+                    <span class="run-meta">
+                      {{ run.human_clips }} humanos · {{ run.total_clips }} total · {{ run.epochs }} épocas
+                    </span>
+                  </div>
+                  <div class="run-right">
+                    <span class="count-chip">{{ run.source }}</span>
+                    <span class="mono run-date">{{ formatDateTime(run.trained_at) }}</span>
+                  </div>
+                </div>
+              }
+            </div>
+          }
+        </section>
+      </div>
+
+      <!-- Correcciones en vivo desde el HUD + clips Modal (si está activo) -->
+      @if (humanFeedback().length > 0 || parsedClips().length > 0) {
+        <section class="panel dataset-panel">
+          <div class="panel-header">
+            <div>
+              <h3>Correcciones en Vivo &amp; Clips</h3>
+              <span class="panel-sub">Feedback reciente enviado desde el HUD y clips disponibles en Modal</span>
+            </div>
+            <span class="count-chip">{{ humanFeedback().length }} correcciones</span>
+          </div>
+
+          @if (humanFeedback().length > 0) {
+            <div class="cache-list" style="margin-bottom: 14px;">
+              @for (fb of humanFeedback().slice(0, 8); track fb.id) {
+                <div class="cache-row">
+                  <div>
+                    <strong class="mono">{{ fb.competidor }} · {{ fb.tecnicaCorregida || fb.actionLabel }}</strong>
+                    <span class="cache-count">
+                      {{ fb.videoId || '-' }} · t={{ formatVideoSec(fb.timestampVideo || 0) }}
+                      @if (fb.tecnicaOriginal) { · antes: {{ fb.tecnicaOriginal }} }
+                    </span>
+                  </div>
+                  <span class="count-chip">{{ fb.triggerRetrain ? 'RETRAIN' : fb.actionLabel }}</span>
+                </div>
+              }
+            </div>
+          }
+
+          @if (parsedClips().length > 0) {
+            <div class="clips-grid">
+              @for (item of parsedClips(); track item.clip.clipId) {
+                <article class="clip-card" [class.clip-labeled]="!!item.clip.savedLabel">
+                  <div class="clip-head">
+                    <span
+                      class="clip-comp"
+                      [class.comp-chung]="item.competitor === 'CHUNG'"
+                      [class.comp-hong]="item.competitor === 'HONG'"
+                    >
+                      {{ item.competitor }} @if (item.points > 0) { +{{ item.points }} }
+                    </span>
+                    <div class="clip-head-right">
+                      <span class="mono clip-ts">{{ formatVideoSec(item.timestampSec) }}</span>
+                      <button
+                        type="button"
+                        class="clip-del-btn"
+                        (click)="deleteClip(item.clip.clipId)"
+                        title="Eliminar clip"
+                        aria-label="Eliminar clip"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+
+                  @if (item.clip.thumbUrl) {
+                    <img class="clip-thumb" [src]="item.clip.thumbUrl" [alt]="'Impacto ' + item.clip.clipId" loading="lazy" />
+                  }
+
+                  <div class="clip-label-grid">
+                    @for (opt of actionLabelChoices; track opt.id) {
+                      <button
+                        type="button"
+                        class="clip-lbl-btn"
+                        [class.clip-lbl-active]="item.clip.savedLabel === opt.id"
+                        [disabled]="savingClipId() === item.clip.clipId"
+                        (click)="labelClip(item.clip.clipId, opt.id)"
+                      >
+                        {{ opt.short }}
+                      </button>
+                    }
+                  </div>
+
+                  <div class="clip-foot">
+                    <span class="truncate" [title]="item.clip.clipId">{{ item.videoTag }}</span>
+                    <a class="clip-link" [href]="item.clip.npzUrl" target="_blank" rel="noopener">
+                      .npz ({{ formatBytes(item.clip.sizeBytes) }})
+                    </a>
+                  </div>
+                </article>
+              }
+            </div>
+          }
+        </section>
       }
-    </section>
+    </div>
   }
 </section>

@@ -96,7 +96,16 @@ jobs:
           ckpt = torch.load("models/tkd_action_net.pt", map_location="cpu", weights_only=True)
           val_acc = float(ckpt.get("val_acc", 0.0)) * 100.0
           human_n = int(ckpt.get("human_clips", 0))
-          ok = SupabaseDatasetStore().upload_model(Path("models/tkd_action_net.pt"), val_acc=val_acc, human_clips=human_n)
+          auto_n = int(ckpt.get("auto_clips", 0))
+          epochs_n = int("${{ github.event.inputs.epochs || '28' }}")
+          ok = SupabaseDatasetStore().upload_model(
+              Path("models/tkd_action_net.pt"),
+              val_acc=val_acc,
+              human_clips=human_n,
+              auto_clips=auto_n,
+              source="github-actions",
+              epochs=epochs_n,
+          )
           assert ok, "No se pudo subir tkd_action_net.pt a Supabase Storage"
-          print(f"[OK] Modelo publicado en Supabase (val_acc={val_acc:.1f}%, human_clips={human_n})")
+          print(f"[OK] Modelo publicado en Supabase (val_acc={val_acc:.1f}%, human_clips={human_n}, auto_clips={auto_n})")
           '

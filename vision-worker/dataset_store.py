@@ -227,7 +227,49 @@ class SupabaseDatasetStore:
         print(f"[SUPABASE] Push completado: {ok_n} clips sincronizados, {err_n} errores.", flush=True)
         if err_n > 0 and self._last_error:
             print(f"[SUPABASE] Último error: {self._last_error}", flush=True)
+        if ok_n > 0:
+            self.refresh_dataset_stats()
         return ok_n, err_n
+
+    def refresh_dataset_stats(self) -> bool:
+        """Recalcula el resumen agregado en public.tkd_dataset_stats para el Dashboard."""
+        if not self.configured:
+            return False
+        rows = self.list_remote_clips(only_labeled=False, limit=5000)
+        total = len(rows)
+        labeled = 0
+        skipped = 0
+        unlabeled = 0
+        class_counts: Dict[str, int] = {}
+        for r in rows:
+            hl = str(r.get("human_label") or "").strip().upper()
+            if not hl:
+                unlabeled += 1
+            elif hl == "SKIP":
+                skipped += 1
+            else:
+                labeled += 1
+                class_counts[hl] = class_counts.get(hl, 0) + 1
+
+        payload = {
+            "id": 1,
+            "total_clips": total,
+            "labeled_clips": labeled,
+            "skipped_clips": skipped,
+            "unlabeled_clips": unlabeled,
+            "class_counts": class_counts,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        resp = self._session.post(
+            f"{self.base_url}/rest/v1/tkd_dataset_stats",
+            json=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Prefer": "resolution=merge-duplicates,return=minimal",
+            },
+            timeout=self.timeout,
+        )
+        return resp.status_code in (200, 201, 204)
 
     def list_remote_clips(self, only_labeled: bool = False, limit: int = 2000) -> List[Dict[str, Any]]:
         if not self.configured:
@@ -300,25 +342,60 @@ class SupabaseDatasetStore:
         )
         return downloaded, labels_path
 
-    def upload_model(self, model_path: Path, val_acc: float, human_clips: int = 0) -> bool:
+    def upload_model(
+        self,
+        model_path: Path,
+        val_acc: float,
+        human_clips: int = 0,
+        auto_clips: int = 0,
+        source: str = "local",
+        epochs: int = 28,
+    ) -> bool:
         if not self.configured or not model_path.is_file():
             return False
         raw = model_path.read_bytes()
         digest = sha256_file(model_path)
         if not self._storage_upload("models/tkd_action_net.pt", raw, "application/octet-stream"):
             return False
+        trained_at = datetime.now(timezone.utc).isoformat()
         meta = {
             "sha256": digest,
             "sizeBytes": len(raw),
             "valAcc": round(float(val_acc), 2),
             "humanClips": int(human_clips),
-            "trainedAt": datetime.now(timezone.utc).isoformat(),
+            "autoClips": int(auto_clips),
+            "source": source,
+            "epochs": int(epochs),
+            "trainedAt": trained_at,
         }
-        return self._storage_upload(
+        ok_meta = self._storage_upload(
             "models/model_meta.json",
             json.dumps(meta, indent=2).encode("utf-8"),
             "application/json",
         )
+        # Registrar la corrida en public.tkd_model_runs y refrescar resumen del dataset
+        total_clips = len(self.list_remote_clips(only_labeled=False, limit=5000))
+        self._session.post(
+            f"{self.base_url}/rest/v1/tkd_model_runs",
+            json={
+                "trained_at": trained_at,
+                "val_acc": round(float(val_acc), 2),
+                "human_clips": int(human_clips),
+                "auto_clips": int(auto_clips),
+                "total_clips": total_clips,
+                "model_size_bytes": len(raw),
+                "sha256": digest,
+                "source": source,
+                "epochs": int(epochs),
+            },
+            headers={
+                "Content-Type": "application/json",
+                "Prefer": "return=minimal",
+            },
+            timeout=self.timeout,
+        )
+        self.refresh_dataset_stats()
+        return ok_meta
 
     def sync_latest_model(self, local_model_path: Path = DEFAULT_MODEL_PATH) -> bool:
         """Descarga tkd_action_net.pt desde Supabase solo si el SHA-256 remoto difiere del local."""
@@ -372,6 +449,9 @@ def main() -> int:
     p_pm.add_argument("--model", type=str, default=str(DEFAULT_MODEL_PATH))
     p_pm.add_argument("--val-acc", type=float, default=0.0)
     p_pm.add_argument("--human-clips", type=int, default=0)
+    p_pm.add_argument("--auto-clips", type=int, default=0)
+    p_pm.add_argument("--source", type=str, default="local")
+    p_pm.add_argument("--epochs", type=int, default=28)
 
     p_sm = sub.add_parser("sync-model", help="Descarga el último modelo desde Supabase si cambió.")
     p_sm.add_argument("--model", type=str, default=str(DEFAULT_MODEL_PATH))
@@ -419,7 +499,14 @@ def main() -> int:
         return 0
 
     if args.cmd == "push-model":
-        ok = store.upload_model(Path(args.model), val_acc=args.val_acc, human_clips=args.human_clips)
+        ok = store.upload_model(
+            Path(args.model),
+            val_acc=args.val_acc,
+            human_clips=args.human_clips,
+            auto_clips=args.auto_clips,
+            source=args.source,
+            epochs=args.epochs,
+        )
         if ok:
             print("[OK] Modelo subido a Supabase.")
         else:
