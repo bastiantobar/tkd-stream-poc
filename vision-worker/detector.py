@@ -3296,7 +3296,7 @@ def refine_score_events_with_retro_window(
             )
             # Regla de pureza para auto-entrenamiento: solo auto-verificamos ground-truth oficial
             # no ambiguo del marcador WT (evita envenenar la red con falsos giros en +2/+3 o faltas como puño).
-            ref_raised = bool(ref_sig is not None and ref_sig.gamjeom_detected)
+            ref_raised = bool(ref_sig is not None and ref_sig.gamjeom_signal)
             auto_verified = bool(
                 kin.valid_frames >= 5
                 and gj_delta == 0
