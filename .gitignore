@@ -1,3 +1,7 @@
+# Secrets / Env
+**/.env
+**/.env.local
+
 # macOS
 **/.DS_Store
 

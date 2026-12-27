@@ -48,7 +48,7 @@ jobs:
 
       - name: Syntax check all modules
         run: |
-          python -m py_compile detector.py action_net.py wt_rules.py digit_ocr.py continuous_learner.py train_action_net.py modal_worker.py test_detector.py
+          python -m py_compile detector.py action_net.py wt_rules.py digit_ocr.py continuous_learner.py train_action_net.py modal_worker.py dataset_store.py mine_dataset.py label_clips.py test_detector.py
 
       - name: Run unit tests
         run: python test_detector.py

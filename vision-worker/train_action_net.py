@@ -19,7 +19,7 @@ import json
 import math
 import random
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -285,9 +285,11 @@ def load_real_dataset(
             is_human = clip_id in label_overrides
             is_auto_verified = bool(data["auto_verified"]) if "auto_verified" in data else False
             if is_human:
-                raw_label = str(label_overrides[clip_id])
+                raw_label = str(label_overrides[clip_id]).strip().upper()
+                if raw_label == "SKIP":
+                    continue
             elif is_auto_verified:
-                raw_label = str(data["label"]) if "label" in data else ""
+                raw_label = str(data["label"]).strip().upper() if "label" in data else ""
             else:
                 continue
 
@@ -441,15 +443,20 @@ def main() -> None:
     parser.add_argument("--out", type=str, default=str(DEFAULT_MODEL_PATH), help="Ruta de salida .pt.")
     parser.add_argument("--synthetic", type=int, default=480, help="Muestras sintéticas por clase.")
     parser.add_argument("--epochs", type=int, default=28, help="Épocas de entrenamiento.")
+    parser.add_argument("--min-val-acc", type=float, default=0.0, help="Umbral mínimo de val_acc (0-100) para aceptar.")
     args = parser.parse_args()
 
-    train(
+    best_acc = train(
         out_path=Path(args.out),
         dataset_dir=Path(args.dataset) if args.dataset else None,
         labels_path=Path(args.labels) if args.labels else None,
         synthetic_per_class=args.synthetic,
         epochs=args.epochs,
     )
+    if args.min_val_acc > 0 and (best_acc * 100.0) < args.min_val_acc:
+        raise SystemExit(
+            f"[ERROR] val_acc={best_acc * 100:.1f}% por debajo del umbral mínimo {args.min_val_acc:.1f}%."
+        )
 
 
 if __name__ == "__main__":

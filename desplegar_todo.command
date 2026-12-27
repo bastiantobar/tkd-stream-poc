@@ -107,7 +107,7 @@ if [[ $CHECK_ONLY -eq 1 || $TOUCHED_VISION -eq 1 ]]; then
     echo "  -> Validando vision-worker (py_compile + test_detector.py)..."
     (
       cd "$SCRIPT_DIR/vision-worker"
-      "$PYTHON_BIN" -m py_compile detector.py action_net.py wt_rules.py digit_ocr.py continuous_learner.py train_action_net.py modal_worker.py test_detector.py
+      "$PYTHON_BIN" -m py_compile detector.py action_net.py wt_rules.py digit_ocr.py continuous_learner.py train_action_net.py modal_worker.py dataset_store.py mine_dataset.py label_clips.py test_detector.py
       "$PYTHON_BIN" test_detector.py
     ) || { echo "[ERROR] Fallaron las pruebas de vision-worker. Abortando despliegue."; exit 1; }
     echo "  [OK] vision-worker validado."

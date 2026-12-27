@@ -2155,6 +2155,8 @@ def notify_worker_status(
     revision: int = 0,
 ) -> None:
     """Informa el estado del worker (STARTING_GPU, ANALYZING, DONE, ERROR) al event-broker."""
+    if not endpoint or not endpoint.strip():
+        return
     url = derive_worker_status_endpoint(endpoint)
     payload = {
         "status": status,
@@ -2174,6 +2176,8 @@ def send_event_async(
     video_id: Optional[str] = None,
 ) -> None:
     """Envía el evento JSON por HTTP POST en segundo plano con keep-alive y timeout holgado para nube."""
+    if not endpoint or not endpoint.strip():
+        return
     target_url = endpoint
     if video_id:
         sep = "&" if "?" in endpoint else "?"
@@ -3718,6 +3722,15 @@ def main() -> int:
             flush=True,
         )
         if continuous_learner is not None and action_clf is not None:
+            try:
+                import dataset_store
+
+                store = dataset_store.SupabaseDatasetStore()
+                if store.configured and store.sync_latest_model():
+                    if hasattr(action_clf, "reload"):
+                        action_clf.reload(str(dataset_store.DEFAULT_MODEL_PATH))
+            except Exception:
+                pass
             learner = continuous_learner.ContinuousFeedbackLearner(
                 events_endpoint=args.endpoint,
                 action_clf=action_clf,

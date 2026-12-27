@@ -907,6 +907,48 @@ def test_continuous_learner_pruning_and_busy_deferral() -> None:
         assert learner._deferred_retrain_reason == "auto_test"
 
 
+def test_skip_label_exclusion_and_dataset_miner_filter() -> None:
+    import tempfile
+    from pathlib import Path
+    import mine_dataset
+    import train_action_net
+
+    rng = np.random.default_rng(42)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ds = Path(tmpdir)
+        # Clip real de patada al peto (debe incluirse) + clip pausa marcado SKIP (debe excluirse aunque auto_verified=True)
+        kick_seq = train_action_net._synthesize_single_sequence("DIRECT_BODY", rng)
+        idle_seq = np.zeros((16, 17, 3), dtype=np.float32)
+        for j, (x, y) in (
+            (5, (280, 180)),
+            (6, (320, 180)),
+            (9, (290, 235)),
+            (10, (310, 235)),
+            (11, (285, 280)),
+            (12, (315, 280)),
+            (15, (285, 420)),
+            (16, (315, 420)),
+        ):
+            idle_seq[:, j, :] = [x, y, 0.9]
+
+        kick_path = ds / "FightZ_001000_chung_p2.npz"
+        idle_path = ds / "FightZ_002000_hong_p1.npz"
+        np.savez_compressed(kick_path, keypoints=kick_seq, label="DIRECT_BODY", auto_verified=True)
+        np.savez_compressed(idle_path, keypoints=idle_seq, label="PUNCH", auto_verified=True)
+
+        labels_path = ds / "labels.json"
+        labels_path.write_text(
+            '{"FightZ_001000_chung_p2": "DIRECT_BODY", "FightZ_002000_hong_p1": "SKIP"}',
+            encoding="utf-8",
+        )
+
+        xs, ys, n_human, n_auto = train_action_net.load_real_dataset(ds, labels_path, rng, aug_factor=2)
+        assert n_human == 1 and n_auto == 0, f"SKIP debía excluirse; obtenido human={n_human}, auto={n_auto}"
+        assert len(xs) == len(ys) and len(xs) >= 3
+        assert mine_dataset.is_informative_clip(kick_path) is True
+        assert mine_dataset.is_informative_clip(idle_path) is False
+
+
 if __name__ == "__main__":
     test_hsv_classification_and_center_filter()
     test_body_and_head_kick_rules_and_cooldown()
@@ -919,4 +961,5 @@ if __name__ == "__main__":
     test_complex_kicks_spin_bonus_halftime_and_dedup()
     test_simultaneous_swaps_chains_and_wt6()
     test_continuous_learner_pruning_and_busy_deferral()
+    test_skip_label_exclusion_and_dataset_miner_filter()
     print("[OK] Todas las pruebas de vision-worker pasaron correctamente.")
