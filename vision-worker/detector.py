@@ -123,8 +123,8 @@ TECHNIQUES = (
         },
         "SPIN_HEAD": {
             "tecnica": "Patada con giro a la cabeza",
-            "puntos": 5,
-            "explicacion": "Patada giratoria limpia a la cabeza (+5 pts).",
+            "puntos": 6,
+            "explicacion": "Patada giratoria a la cabeza (+3 base y +3 extra por giro = +6 pts).",
         },
     }
 )
@@ -796,14 +796,14 @@ SCORE_DELTA_TECHNIQUES: Dict[int, Dict[str, object]] = (
             "explicacion": "Patada al peto con giro completo del cuerpo (+4 pts).",
         },
         5: {
-            "tecnica": "Patada con giro a la cabeza",
+            "tecnica": "Combinación",
             "puntos": 5,
-            "explicacion": "Patada giratoria limpia a la cabeza (+5 pts).",
+            "explicacion": "Combinación de patada al peto (+2) y patada a la cabeza (+3) = +5 pts.",
         },
         6: {
             "tecnica": "Patada con giro a la cabeza",
             "puntos": 6,
-            "explicacion": "Patada giratoria a la cabeza con bono máximo (+6 pts).",
+            "explicacion": "Patada giratoria a la cabeza (+3 base y +3 extra por giro = +6 pts).",
         },
     }
 )
@@ -1477,10 +1477,11 @@ class ScoreboardEventEngine:
         self, competitor: str, video_ts: float, delta: int, has_new_kick: bool
     ) -> bool:
         """
-        Detecta cuando Daedo/WT suma un giro en 2 pasos (+2 peto o +3 cabeza y 0.8..2.6s después
-        los jueces suman +2 de bono técnico sin que haya existido una nueva patada).
+        Detecta cuando Daedo/WT suma un giro en 2 pasos:
+        - Giro al peto (+4): +2 base y 0.25..2.8s después +2 bono por giro
+        - Giro a la cabeza (+6): +3 base y 0.25..2.8s después +3 bono por giro
         """
-        if delta != 2:
+        if delta not in (2, 3):
             return False
         prev = self._last_kick_info.get(competitor)
         if prev is None:
@@ -1489,7 +1490,7 @@ class ScoreboardEventEngine:
         dt = float(video_ts) - prev_ts
         if not (0.25 <= dt <= 2.8):
             return False
-        if prev_delta in (2, 3) and (prev_spin or not has_new_kick):
+        if prev_delta == delta and (prev_spin or not has_new_kick):
             return True
         return False
 
@@ -3286,7 +3287,7 @@ def refine_score_events_with_retro_window(
             and tecnica != "Falta (Gam-jeom) o puño"
         ):
             auto_label = (
-                "SPIN_HEAD" if (delta in (5, 6) and "giro" in tecnica.lower())
+                "SPIN_HEAD" if (delta == 6 and "giro" in tecnica.lower())
                 else "SPIN_BODY" if (delta == 4 and "giro" in tecnica.lower())
                 else "COMBO" if (delta in (4, 5, 6) or "combinación" in tecnica.lower() or "encadenada" in tecnica.lower() or "devolución" in tecnica.lower())
                 else "DIRECT_HEAD" if delta == 3
@@ -3305,7 +3306,7 @@ def refine_score_events_with_retro_window(
                     or (delta == 3 and auto_label == "DIRECT_HEAD" and kin.max_ankle_above_hip >= 0.0)
                     or (delta == 1 and auto_label == "PUNCH" and kin.max_wrist_ext >= 0.88 and kin.max_ankle_above_hip < 0.08)
                     or (delta == 4 and auto_label == "SPIN_BODY" and kin.has_real_spin and kin.spin_score >= 0.55)
-                    or (delta in (5, 6) and auto_label == "SPIN_HEAD" and kin.has_real_spin and kin.spin_score >= 0.55)
+                    or (delta == 6 and auto_label == "SPIN_HEAD" and kin.has_real_spin and kin.spin_score >= 0.55)
                     or (delta in (4, 5, 6) and auto_label == "COMBO" and not kin.has_real_spin and kin.distinct_kicks >= 2)
                 )
             )

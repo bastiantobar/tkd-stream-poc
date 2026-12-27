@@ -56,11 +56,11 @@ export const WT_SCORING_TABLE: WtScoringRuleItem[] = [
     description: 'Patada al peto con giro completo del cuerpo (+2 base y +2 extra por giro).',
   },
   {
-    points: '+5 / +6',
+    points: '+6',
     name: 'Patada con giro a la cabeza',
     category: 'Giro a la cabeza',
     visualType: 'SPIN_HEAD',
-    description: 'Patada giratoria a la cabeza: la técnica de mayor puntaje por su dificultad.',
+    description: 'Patada giratoria a la cabeza (+3 base y +3 extra por giro): el mayor puntaje.',
   },
   {
     points: '+1 rival',
@@ -143,8 +143,6 @@ export function normalizeTechniqueTitle(ev: EventoTecnica): string {
   const meta = resolveTechniqueMeta(ev);
   if (hasPlusFault) {
     switch (meta.visualType) {
-      case 'PUNCH':
-        return 'Puño + falta';
       case 'BODY_KICK':
         return 'Patada al peto + falta';
       case 'HEAD_KICK':
@@ -153,7 +151,7 @@ export function normalizeTechniqueTitle(ev: EventoTecnica): string {
       case 'SPIN_HEAD':
         return 'Patada con giro + falta';
       default:
-        return 'Combinación + falta';
+        return 'Falta';
     }
   }
   switch (meta.visualType) {
@@ -208,12 +206,21 @@ export function resolveTechniqueMeta(ev: EventoTecnica): TechniqueRuleMeta {
     };
   }
 
-  if (name.includes('giro') && (name.includes('cabeza') || name.includes('casco') || pts >= 5)) {
+  if (name.includes('giro') && (name.includes('cabeza') || name.includes('casco') || pts >= 6)) {
     return {
       visualType: 'SPIN_HEAD',
       categoryLabel: 'Giro a la cabeza',
       zoneLabel: 'CASCO · GIRO',
-      shortRule: 'Patada giratoria a la cabeza con puntaje máximo por giro.',
+      shortRule: 'Patada giratoria a la cabeza (+3 base y +3 extra por giro = +6 pts).',
+    };
+  }
+
+  if (pts === 5 && !name.includes('giro')) {
+    return {
+      visualType: 'COMBO',
+      categoryLabel: 'Ataque combinado',
+      zoneLabel: 'COMBO',
+      shortRule: 'Combinación de patada al peto (+2) y patada a la cabeza (+3).',
     };
   }
 

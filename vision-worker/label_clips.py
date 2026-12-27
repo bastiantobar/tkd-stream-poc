@@ -31,7 +31,7 @@ CLASS_LABELS_ES = {
     "DIRECT_BODY": "[1] Directa Peto (+2)",
     "DIRECT_HEAD": "[2] Directa Cabeza (+3)",
     "SPIN_BODY": "[3] Giro Peto (+4)",
-    "SPIN_HEAD": "[4] Giro Cabeza (+5/+6)",
+    "SPIN_HEAD": "[4] Giro Cabeza (+6)",
     "COMBO": "[5] Combo / Encadenada",
     "PUNCH": "[6] Puño al peto (+1)",
     "SKIP": "[X] Descartar (pausa / falta)",

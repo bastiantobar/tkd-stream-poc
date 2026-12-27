@@ -152,7 +152,7 @@ export class AppComponent implements OnInit, OnDestroy {
     { short: 'Peto +2', label: 'DIRECT_BODY', tecnica: 'Patada al peto', puntos: 2 },
     { short: 'Cabeza +3', label: 'DIRECT_HEAD', tecnica: 'Patada a la cabeza', puntos: 3 },
     { short: 'Giro Peto', label: 'SPIN_BODY', tecnica: 'Patada con giro al peto', puntos: 4 },
-    { short: 'Giro Cabeza', label: 'SPIN_HEAD', tecnica: 'Patada con giro a la cabeza', puntos: 5 },
+    { short: 'Giro Cabeza', label: 'SPIN_HEAD', tecnica: 'Patada con giro a la cabeza', puntos: 6 },
     { short: 'Puño +1', label: 'PUNCH', tecnica: 'Puño al peto', puntos: 1 },
     { short: 'Falta +1', label: 'GAMJEOM', tecnica: 'Falta', puntos: 1 },
     { short: 'Combo', label: 'COMBO', tecnica: 'Combinación', puntos: 3 },
@@ -286,7 +286,7 @@ export class AppComponent implements OnInit, OnDestroy {
     const pct = (a: number, b: number): number =>
       a + b > 0 ? Math.round((a / (a + b)) * 100) : 50;
     return [
-      { label: 'Casco (+3/+5)', chung: counts.chungHead, hong: counts.hongHead, bluePct: pct(counts.chungHead, counts.hongHead) },
+      { label: 'Casco (+3/+6)', chung: counts.chungHead, hong: counts.hongHead, bluePct: pct(counts.chungHead, counts.hongHead) },
       { label: 'Peto (+2/+4)', chung: counts.chungBody, hong: counts.hongBody, bluePct: pct(counts.chungBody, counts.hongBody) },
       { label: 'Giros Técnicos', chung: counts.chungSpin, hong: counts.hongSpin, bluePct: pct(counts.chungSpin, counts.hongSpin) },
       { label: 'Puño / Faltas', chung: counts.chungOther, hong: counts.hongOther, bluePct: pct(counts.chungOther, counts.hongOther) },
@@ -364,13 +364,16 @@ export class AppComponent implements OnInit, OnDestroy {
     if (c === h && c > 0) {
       return '¡MARCADOR EMPATADO!';
     }
-    if (ev.puntos >= 5) {
-      return 'ACCIÓN DE ALTO IMPACTO (+5)';
+    if (ev.puntos >= 6) {
+      return 'ACCIÓN DE ALTO IMPACTO (+6)';
+    }
+    if (ev.puntos === 5) {
+      return 'COMBINACIÓN (+5)';
     }
     if (ev.puntos === 3) {
       return 'IMPACTO AL CASCO (+3)';
     }
-    if (ev.tecnica.toLowerCase().includes('gam-jeom')) {
+    if (ev.tecnica.toLowerCase().includes('falta') || ev.tecnica.toLowerCase().includes('gam-jeom')) {
       return 'PENALIZACIÓN OFICIAL';
     }
     if (c > h && ev.competidor === 'CHUNG') {
@@ -932,7 +935,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   previewRuleAvatar(rule: WtScoringRuleItem): void {
-    const pts = rule.visualType === 'SPIN_HEAD' ? 5 : Number(rule.points.replace(/[^0-9]/g, '')) || 1;
+    const pts = rule.visualType === 'SPIN_HEAD' ? 6 : Number(rule.points.replace(/[^0-9]/g, '')) || 1;
     const sample: EventoTecnica = {
       timestampVideo: this.currentTime(),
       competidor: rule.visualType === 'HEAD_KICK' || rule.visualType === 'SPIN_HEAD' ? 'HONG' : 'CHUNG',

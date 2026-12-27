@@ -320,13 +320,18 @@ def test_action_net_and_spin_disambiguation() -> None:
     )
     assert tech_combo == "Combinación", f"Esperado combo sin giro, obtenido {tech_combo}"
 
-    # 3) Giro real (+5) SÍ debe clasificarse como 'Patada con giro a la cabeza'
+    # 3) Giro real (+6) SÍ debe clasificarse como 'Patada con giro a la cabeza' (+4 giro al peto, +6 giro a la cara)
     kin_spin = action_net.analyze_sequence_kinematics(spin_head_seq, ts_list)
     assert kin_spin.has_real_spin is True
     tech_spin, _ = action_net.resolve_technique_classification(
+        delta=6, new_total=18, competitor="CHUNG", kinematics=kin_spin, neural_pred=pred_sh
+    )
+    assert tech_spin == "Patada con giro a la cabeza", f"Esperado giro a la cabeza en +6, obtenido {tech_spin}"
+    # Y en +5 sin falta debe ser Combinación (+2 peto + +3 cabeza), NO giro a la cabeza
+    tech_5_combo, _ = action_net.resolve_technique_classification(
         delta=5, new_total=18, competitor="CHUNG", kinematics=kin_spin, neural_pred=pred_sh
     )
-    assert tech_spin == "Patada con giro a la cabeza", f"Esperado giro a la cabeza, obtenido {tech_spin}"
+    assert tech_5_combo == "Combinación", f"En +5 sin falta debe ser Combinación, obtenido {tech_5_combo}"
 
     # 4) Taxonomía completa WT: Gam-jeom (+1 con alertas 4/5 y 5/5), Puño real vs ambiguo, y combinaciones con falta
     punch_kin = action_net.KinematicsAnalysis(
@@ -418,7 +423,7 @@ def test_action_net_and_spin_disambiguation() -> None:
     )
     assert t_guard == "Falta", f"Guardia/clinch moderado no debe clasificarse como puño, obtuvo {t_guard}"
 
-    # +2 Doble falta y Puño + falta
+    # +2 Doble falta y +2 sin patada con falta (NO existe 'Puño + falta')
     t_dgj, _ = action_net.resolve_technique_classification(
         delta=2, new_total=10, competitor="CHUNG", kinematics=idle_kin, neural_pred=None,
         gamjeom_delta=2, opponent_gamjeom_total=3,
@@ -428,7 +433,7 @@ def test_action_net_and_spin_disambiguation() -> None:
         delta=2, new_total=11, competitor="CHUNG", kinematics=punch_kin, neural_pred=None,
         gamjeom_delta=1, opponent_gamjeom_total=2,
     )
-    assert t_pgj == "Puño + falta"
+    assert t_pgj == "Falta", f"No debe existir Puño + falta, obtenido {t_pgj}"
 
     # +3 Peto + falta vs +4 Cabeza + falta vs +5 Giro + falta
     t_3gj, _ = action_net.resolve_technique_classification(

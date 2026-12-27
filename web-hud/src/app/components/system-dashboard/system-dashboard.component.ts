@@ -229,7 +229,7 @@ export class SystemDashboardComponent implements OnInit, OnDestroy {
       { key: 'DIRECT_BODY', label: 'Patada al peto (+2)', color: '#38bdf8' },
       { key: 'DIRECT_HEAD', label: 'Patada a la cabeza (+3)', color: '#fb7185' },
       { key: 'SPIN_BODY', label: 'Giro al peto (+4)', color: '#a78bfa' },
-      { key: 'SPIN_HEAD', label: 'Giro a la cabeza (+5/+6)', color: '#f59e0b' },
+      { key: 'SPIN_HEAD', label: 'Giro a la cabeza (+6)', color: '#f59e0b' },
       { key: 'COMBO', label: 'Combo / Encadenada', color: '#34d399' },
       { key: 'PUNCH', label: 'Puño al peto (+1)', color: '#60a5fa' },
     ];

@@ -46,8 +46,8 @@ ACTION_CLASSES: Tuple[str, ...] = (
     "DIRECT_BODY",  # Patada directa al peto (+2)
     "DIRECT_HEAD",  # Patada directa a la cabeza (+3)
     "SPIN_BODY",    # Patada con giro al peto (+4)
-    "SPIN_HEAD",    # Patada con giro a la cabeza (+5)
-    "COMBO",        # Combinación rápida sin giro (+4/+5)
+    "SPIN_HEAD",    # Patada con giro a la cabeza (+6)
+    "COMBO",        # Combinación rápida sin giro (+4/+5/+6)
     "PUNCH",        # Puño al peto (+1)
 )
 CLASS_TO_IDX: Dict[str, int] = {name: idx for idx, name in enumerate(ACTION_CLASSES)}
@@ -1094,21 +1094,21 @@ def resolve_technique_classification(
                 "Falta",
                 f"Dos faltas consecutivas de {opponent}{ref_confirm}: suman +2 puntos para {competitor}.{_gj_alert_suffix()}",
             )
-        if gj_delta == 1:
+        if gj_delta == 1 and not (kinematics is not None and kinematics.max_ankle_above_hip >= 0.04):
             ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
-                "Puño + falta",
-                f"Puño al peto (+1) y falta de {opponent} (+1){ref_confirm} = +2 puntos.{_gj_alert_suffix()}",
+                "Falta",
+                f"Falta de {opponent}{ref_confirm}: suma puntos para {competitor}.{_gj_alert_suffix()}",
             )
         if recent_spin_bonus_candidate:
             return (
                 "Bono por giro",
-                "Puntos extra (+2) otorgados por la patada con giro anterior.",
+                "Puntos extra (+2) otorgados por la patada con giro al peto anterior.",
             )
         if spin_confirmed and nn_spin_ratio >= 0.78 and spin_score >= 0.30:
             return (
                 "Patada con giro al peto",
-                "Patada giratoria al peto (+2 pts; suma extra si se otorga bono por giro).",
+                "Patada giratoria al peto (+2 base; +4 total con bono por giro).",
             )
         if nn_says_combo and same_leg_chain:
             return (
@@ -1127,10 +1127,15 @@ def resolve_technique_classification(
                 "Patada al peto + falta",
                 f"{sim_prefix}Patada al peto (+2) y falta de {opponent} (+1){ref_confirm} = +3 puntos.{_gj_alert_suffix()}",
             )
+        if recent_spin_bonus_candidate:
+            return (
+                "Bono por giro",
+                "Puntos extra (+3) otorgados por la patada con giro a la cabeza anterior.",
+            )
         if spin_confirmed and nn_spin_ratio >= 0.78 and spin_score >= 0.30:
             return (
                 "Patada con giro a la cabeza",
-                f"{sim_prefix}Patada giratoria a la cabeza (+3 pts; suma extra si se otorga bono por giro).",
+                f"{sim_prefix}Patada giratoria a la cabeza (+3 base; +6 total con bono por giro).",
             )
         if nn_says_combo and (same_leg_chain or alternating_chain) and height_change == "BODY_TO_HEAD":
             return (
@@ -1182,36 +1187,37 @@ def resolve_technique_classification(
             f"{sim_prefix}Jugada combinada de +4 puntos.",
         )
 
-    if delta in (5, 6):
-        if delta == 5 and gj_delta == 1 and spin_confirmed:
+    if delta == 5:
+        if gj_delta == 1 and spin_confirmed:
             ref_confirm = f" ({ref_tag})" if ref_gamjeom else ""
             return (
                 "Patada con giro + falta",
                 f"{sim_prefix}Patada con giro al peto (+4) y falta de {opponent} (+1){ref_confirm} = +5 puntos.{_gj_alert_suffix()}",
             )
+        if valid_pose:
+            return (
+                "Combinación",
+                f"{sim_prefix}Combinación de patada al peto (+2) y patada a la cabeza (+3) = +5 puntos.",
+            )
+        return (
+            "Combinación",
+            f"{sim_prefix}Jugada combinada de +5 puntos.",
+        )
+
+    if delta == 6:
         if mixed_spin_combo:
             return (
                 "Combinación",
-                f"{sim_prefix}Combinación con giro a la cabeza (+{delta} pts).",
+                f"{sim_prefix}Combinación con giro a la cabeza (+6 pts).",
             )
         if spin_confirmed:
             return (
                 "Patada con giro a la cabeza",
-                f"{sim_prefix}Patada giratoria a la cabeza con giro completo (+{delta} pts).",
-            )
-        if delta == 6 and valid_pose:
-            return (
-                "Combinación",
-                f"{sim_prefix}Secuencia combinada de alto puntaje (+6 pts).",
-            )
-        if valid_pose:
-            return (
-                "Combinación",
-                f"{sim_prefix}Combinación de patada al peto (+2) y patada a la cabeza (+3).",
+                f"{sim_prefix}Patada giratoria a la cabeza con giro completo (+3 base y +3 extra por giro = +6 pts).",
             )
         return (
             "Combinación",
-            f"{sim_prefix}Jugada combinada de +{delta} puntos.",
+            f"{sim_prefix}Secuencia combinada de alto puntaje (+6 pts).",
         )
 
     return (

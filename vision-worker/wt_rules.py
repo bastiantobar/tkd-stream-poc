@@ -55,17 +55,15 @@ WT_TECHNIQUES: Dict[str, Dict[str, object]] = {
     },
     "SPIN_HEAD": {
         "tecnica": "Patada con giro a la cabeza",
-        "korean": "Eolgul Momdollyo Chagi",
-        "puntos": 5,
+        "puntos": 6,
         "zone": "CASCO · GIRO",
-        "explicacion": "Patada giratoria a la cabeza de alta dificultad (+5 pts).",
+        "explicacion": "Patada giratoria a la cabeza (+3 base y +3 extra por giro = +6 pts).",
     },
     "SPIN_HEAD_6": {
         "tecnica": "Patada con giro a la cabeza",
-        "korean": "Eolgul Momdollyo Chagi",
         "puntos": 6,
         "zone": "CASCO · GIRO",
-        "explicacion": "Patada giratoria a la cabeza con puntaje máximo por giro (+6 pts).",
+        "explicacion": "Patada giratoria a la cabeza (+3 base y +3 extra por giro = +6 pts).",
     },
 }
 
@@ -77,33 +75,28 @@ WT_SCORE_DELTA_MAP: Dict[int, Dict[str, object]] = {
     },
     2: {
         "tecnica": "Patada al peto",
-        "korean": "Momtong Bandal Chagi",
         "puntos": 2,
         "explicacion": "Patada limpia con el pie sobre el protector del torso (+2 pts).",
     },
     3: {
         "tecnica": "Patada a la cabeza",
-        "korean": "Eolgul Dollyo Chagi",
         "puntos": 3,
         "explicacion": "Patada limpia que conecta en el casco del rival (+3 pts).",
     },
     4: {
         "tecnica": "Patada con giro al peto",
-        "korean": "Momtong Dwi Chagi",
         "puntos": 4,
         "explicacion": "Patada al peto con giro completo del cuerpo (+4 pts).",
     },
     5: {
-        "tecnica": "Patada con giro a la cabeza",
-        "korean": "Eolgul Momdollyo Chagi",
+        "tecnica": "Combinación",
         "puntos": 5,
-        "explicacion": "Patada giratoria limpia a la cabeza (+5 pts).",
+        "explicacion": "Combinación de patada al peto (+2) y patada a la cabeza (+3) = +5 pts.",
     },
     6: {
         "tecnica": "Patada con giro a la cabeza",
-        "korean": "Eolgul Momdollyo Chagi",
         "puntos": 6,
-        "explicacion": "Patada giratoria a la cabeza con bono máximo (+6 pts).",
+        "explicacion": "Patada giratoria a la cabeza (+3 base y +3 extra por giro = +6 pts).",
     },
 }
 
