@@ -100,13 +100,36 @@ class SupabaseDatasetStore:
         self.bucket = bucket.strip() or "tkd-dataset"
         self.timeout = float(timeout)
         self._last_error = ""
-        self._session = requests.Session()
+        self._session = self._build_session()
+
+    def _build_session(self) -> requests.Session:
+        sess = requests.Session()
         if self.service_key and not self.service_key.startswith("<"):
             headers = {"apikey": self.service_key}
             # Las claves legacy service_role son JWT (eyJ...) y usan Bearer; las nuevas sb_secret_ van solo en apikey
             if self.service_key.startswith("eyJ"):
                 headers["Authorization"] = f"Bearer {self.service_key}"
-            self._session.headers.update(headers)
+            sess.headers.update(headers)
+        return sess
+
+    def _request(self, method: str, url: str, **kwargs: Any) -> Optional[requests.Response]:
+        """Ejecuta una petición HTTP con reintento automático si Supabase cerró el socket keep-alive."""
+        kwargs.setdefault("timeout", self.timeout)
+        for attempt in range(2):
+            try:
+                return self._session.request(method, url, **kwargs)
+            except requests.RequestException as exc:
+                self._last_error = f"{method} {exc}"
+                if attempt == 0:
+                    try:
+                        self._session.close()
+                    except Exception:
+                        pass
+                    self._session = self._build_session()
+                    time.sleep(0.4)
+                    continue
+                return None
+        return None
 
     @property
     def configured(self) -> bool:
@@ -119,15 +142,17 @@ class SupabaseDatasetStore:
 
     def _storage_upload(self, object_path: str, raw_bytes: bytes, content_type: str) -> bool:
         url = f"{self.base_url}/storage/v1/object/{self.bucket}/{object_path.lstrip('/')}"
-        resp = self._session.post(
+        resp = self._request(
+            "POST",
             url,
             data=raw_bytes,
             headers={
                 "Content-Type": content_type,
                 "x-upsert": "true",
             },
-            timeout=self.timeout,
         )
+        if resp is None:
+            return False
         if resp.status_code not in (200, 201):
             self._last_error = f"Storage POST {resp.status_code}: {resp.text[:180]}"
             return False
@@ -135,8 +160,8 @@ class SupabaseDatasetStore:
 
     def _storage_download(self, object_path: str) -> Optional[bytes]:
         url = f"{self.base_url}/storage/v1/object/{self.bucket}/{object_path.lstrip('/')}"
-        resp = self._session.get(url, timeout=self.timeout)
-        if resp.status_code == 200:
+        resp = self._request("GET", url)
+        if resp is not None and resp.status_code == 200:
             return resp.content
         return None
 
@@ -182,15 +207,17 @@ class SupabaseDatasetStore:
         if human_label and human_label.upper() in VALID_HUMAN_LABELS:
             meta["human_label"] = human_label.upper()
 
-        resp = self._session.post(
+        resp = self._request(
+            "POST",
             f"{self.base_url}/rest/v1/tkd_clips",
             json=meta,
             headers={
                 "Content-Type": "application/json",
                 "Prefer": "resolution=merge-duplicates,return=minimal",
             },
-            timeout=self.timeout,
         )
+        if resp is None:
+            return False
         if resp.status_code not in (200, 201, 204):
             self._last_error = f"REST POST {resp.status_code}: {resp.text[:180]}"
             return False
@@ -201,8 +228,9 @@ class SupabaseDatasetStore:
         dataset_dir: Path = DEFAULT_DATASET_DIR,
         labels_path: Optional[Path] = None,
         only_labeled: bool = False,
+        force: bool = False,
     ) -> Tuple[int, int]:
-        """Sube clips locales (.npz + .jpg) y etiquetas humanas a Supabase. Retorna (subidos, fallos)."""
+        """Sube clips locales nuevos o con etiqueta actualizada a Supabase. Retorna (subidos, fallos)."""
         if not self.configured:
             print("[SUPABASE] Sin SUPABASE_URL / SUPABASE_SERVICE_KEY; omitiendo push.", flush=True)
             return 0, 0
@@ -215,22 +243,37 @@ class SupabaseDatasetStore:
             except Exception:
                 labels = {}
 
+        remote_map: Dict[str, str] = {}
+        if not force:
+            for r in self.list_remote_clips(only_labeled=False, limit=5000):
+                cid_r = str(r.get("clip_id") or "")
+                if cid_r:
+                    remote_map[cid_r] = str(r.get("human_label") or "").strip().upper()
+
         ok_n = 0
         err_n = 0
+        skipped_n = 0
         for npz in sorted(dataset_dir.glob("*.npz")):
             cid = npz.stem
             h_lbl = labels.get(cid)
             if only_labeled and not h_lbl:
+                continue
+            h_norm = str(h_lbl or "").strip().upper()
+            if not force and cid in remote_map and remote_map[cid] == h_norm:
+                skipped_n += 1
                 continue
             jpg = npz.with_suffix(".jpg")
             if self.upsert_clip(cid, npz, jpg if jpg.is_file() else None, human_label=h_lbl):
                 ok_n += 1
             else:
                 err_n += 1
-        print(f"[SUPABASE] Push completado: {ok_n} clips sincronizados, {err_n} errores.", flush=True)
+        print(
+            f"[SUPABASE] Push completado: {ok_n} nuevos/actualizados, {skipped_n} ya sincronizados, {err_n} errores.",
+            flush=True,
+        )
         if err_n > 0 and self._last_error:
             print(f"[SUPABASE] Último error: {self._last_error}", flush=True)
-        if ok_n > 0:
+        if ok_n > 0 or skipped_n > 0:
             self.refresh_dataset_stats()
         return ok_n, err_n
 
