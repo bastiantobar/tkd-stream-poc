@@ -1224,3 +1224,85 @@ def resolve_technique_classification(
         "Combinación",
         f"{sim_prefix}Secuencia rápida de impactos válidos (+{delta} pts).",
     )
+
+
+def compute_limb_motion_velocity(
+    kps_seq: np.ndarray, kp_conf: float = 0.20
+) -> Tuple[int, float]:
+    """
+    Calcula frames con torso válido y la velocidad máxima normalizada de extremidades
+    (muñecas, rodillas y tobillos relativos a la cadera / altura de torso).
+    Permite distinguir acciones reales de combate (vel >= 0.85) frente a pausas o IVR estáticos.
+    """
+    if kps_seq is None or len(kps_seq) == 0:
+        return 0, 0.0
+    vels: List[float] = []
+    prev: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    valid_frames = 0
+    for f in kps_seq:
+        c = f[:, 2]
+        if c[5] > kp_conf and c[6] > kp_conf and c[11] > kp_conf and c[12] > kp_conf:
+            valid_frames += 1
+            sh_y = 0.5 * (float(f[5, 1]) + float(f[6, 1]))
+            hp_y = 0.5 * (float(f[11, 1]) + float(f[12, 1]))
+            hp_x = 0.5 * (float(f[11, 0]) + float(f[12, 0]))
+            torso = max(10.0, abs(hp_y - sh_y))
+            pts = f[[9, 10, 13, 14, 15, 16], :2].astype(np.float32).copy()
+            pts[:, 0] = (pts[:, 0] - hp_x) / torso
+            pts[:, 1] = (pts[:, 1] - hp_y) / torso
+            mask = f[[9, 10, 13, 14, 15, 16], 2] > kp_conf
+            if prev is not None:
+                both = mask & prev[1]
+                if np.any(both):
+                    disp = float(np.linalg.norm(pts[both] - prev[0][both], axis=1).max())
+                    vels.append(disp)
+            prev = (pts, mask)
+    return valid_frames, (max(vels) if vels else 0.0)
+
+
+def auto_label_clip_kinematics(
+    kps_seq: np.ndarray,
+    timestamps: List[float],
+    delta: int,
+    has_spin: bool = False,
+    spin_score: float = 0.0,
+    gj_delta: int = 0,
+    ref_raised: bool = False,
+    kp_conf: float = 0.20,
+) -> Tuple[Optional[str], bool]:
+    """
+    Oráculo automático de etiquetado basado en el marcador oficial WT (+2/+3/+4/+5/+6)
+    y filtro cinemático anti-IVR/anti-pausa:
+    - Descarta clips estáticos (vel < 0.85 o <5 frames válidos) para no envenenar la IA.
+    - +2 -> DIRECT_BODY, +3 -> DIRECT_HEAD, +4 -> SPIN_BODY (si giro) o COMBO,
+      +5 -> COMBO, +6 -> SPIN_HEAD (si giro) o COMBO.
+    - +1 -> PUNCH solo con extensión clara de muñeca y sin falta ni señal arbitral.
+    Retorna (clase_o_None, auto_verified).
+    """
+    if gj_delta > 0 or ref_raised or delta <= 0:
+        return None, False
+    vf, max_vel = compute_limb_motion_velocity(kps_seq, kp_conf=kp_conf)
+    if vf < 5 or max_vel < 0.85:
+        return None, False
+
+    kin = analyze_sequence_kinematics(kps_seq, timestamps, kp_conf=kp_conf)
+    is_spin = bool(has_spin or kin.has_real_spin or max(float(spin_score), float(kin.spin_score)) >= 0.45)
+
+    if delta == 2:
+        return "DIRECT_BODY", True
+    if delta == 3:
+        return "DIRECT_HEAD", True
+    if delta == 4:
+        return ("SPIN_BODY" if is_spin else "COMBO"), True
+    if delta == 5:
+        return "COMBO", True
+    if delta == 6:
+        return ("SPIN_HEAD" if is_spin else "COMBO"), True
+    if (
+        delta == 1
+        and kin.max_wrist_ext >= 0.95
+        and kin.max_ankle_above_hip < 0.08
+        and not is_spin
+    ):
+        return "PUNCH", True
+    return None, False

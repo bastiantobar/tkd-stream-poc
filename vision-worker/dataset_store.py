@@ -243,12 +243,16 @@ class SupabaseDatasetStore:
             except Exception:
                 labels = {}
 
-        remote_map: Dict[str, str] = {}
+        remote_map: Dict[str, Tuple[str, str, bool]] = {}
         if not force:
             for r in self.list_remote_clips(only_labeled=False, limit=5000):
                 cid_r = str(r.get("clip_id") or "")
                 if cid_r:
-                    remote_map[cid_r] = str(r.get("human_label") or "").strip().upper()
+                    remote_map[cid_r] = (
+                        str(r.get("human_label") or "").strip().upper(),
+                        str(r.get("auto_label") or "").strip().upper(),
+                        bool(r.get("auto_verified")),
+                    )
 
         ok_n = 0
         err_n = 0
@@ -259,7 +263,15 @@ class SupabaseDatasetStore:
             if only_labeled and not h_lbl:
                 continue
             h_norm = str(h_lbl or "").strip().upper()
-            if not force and cid in remote_map and remote_map[cid] == h_norm:
+            local_auto_lbl = ""
+            local_auto_ver = False
+            try:
+                with np.load(str(npz), allow_pickle=False) as d_loc:
+                    local_auto_lbl = str(d_loc["label"]).strip().upper() if "label" in d_loc else ""
+                    local_auto_ver = bool(d_loc["auto_verified"]) if "auto_verified" in d_loc else False
+            except Exception:
+                pass
+            if not force and cid in remote_map and remote_map[cid] == (h_norm, local_auto_lbl, local_auto_ver):
                 skipped_n += 1
                 continue
             jpg = npz.with_suffix(".jpg")
@@ -289,13 +301,17 @@ class SupabaseDatasetStore:
         class_counts: Dict[str, int] = {}
         for r in rows:
             hl = str(r.get("human_label") or "").strip().upper()
-            if not hl:
-                unlabeled += 1
-            elif hl == "SKIP":
+            if hl == "SKIP":
                 skipped += 1
-            else:
+            elif hl:
                 labeled += 1
                 class_counts[hl] = class_counts.get(hl, 0) + 1
+            elif bool(r.get("auto_verified")) and str(r.get("auto_label") or "").strip():
+                al = str(r.get("auto_label") or "").strip().upper()
+                labeled += 1
+                class_counts[al] = class_counts.get(al, 0) + 1
+            else:
+                unlabeled += 1
 
         payload = {
             "id": 1,
@@ -306,18 +322,23 @@ class SupabaseDatasetStore:
             "class_counts": class_counts,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        resp = self._session.post(
+        resp = self._request(
+            "POST",
             f"{self.base_url}/rest/v1/tkd_dataset_stats",
             json=payload,
             headers={
                 "Content-Type": "application/json",
                 "Prefer": "resolution=merge-duplicates,return=minimal",
             },
-            timeout=self.timeout,
         )
-        return resp.status_code in (200, 201, 204)
+        return resp is not None and resp.status_code in (200, 201, 204)
 
-    def list_remote_clips(self, only_labeled: bool = False, limit: int = 2000) -> List[Dict[str, Any]]:
+    def list_remote_clips(
+        self,
+        only_labeled: bool = False,
+        include_auto_verified: bool = False,
+        limit: int = 2000,
+    ) -> List[Dict[str, Any]]:
         if not self.configured:
             return []
         params: Dict[str, str] = {
@@ -325,14 +346,16 @@ class SupabaseDatasetStore:
             "order": "updated_at.desc",
             "limit": str(limit),
         }
-        if only_labeled:
+        if only_labeled and include_auto_verified:
+            params["or"] = "(human_label.not.is.null,auto_verified.eq.true)"
+        elif only_labeled:
             params["human_label"] = "not.is.null"
-        resp = self._session.get(
+        resp = self._request(
+            "GET",
             f"{self.base_url}/rest/v1/tkd_clips",
             params=params,
-            timeout=self.timeout,
         )
-        if resp.status_code != 200:
+        if resp is None or resp.status_code != 200:
             return []
         data = resp.json()
         return data if isinstance(data, list) else []
@@ -342,14 +365,18 @@ class SupabaseDatasetStore:
         dest_dir: Path,
         only_labeled: bool = True,
         include_thumbs: bool = False,
+        include_auto_verified: bool = True,
     ) -> Tuple[int, Path]:
-        """Descarga clips (.npz) y genera labels.json en dest_dir para entrenamiento."""
+        """Descarga clips (.npz) humanos y auto-verificados, y genera labels.json para entrenamiento."""
         dest_dir.mkdir(parents=True, exist_ok=True)
         labels_path = dest_dir / "labels.json"
         if not self.configured:
             return 0, labels_path
 
-        rows = self.list_remote_clips(only_labeled=only_labeled)
+        rows = self.list_remote_clips(
+            only_labeled=only_labeled,
+            include_auto_verified=include_auto_verified,
+        )
         labels: Dict[str, str] = {}
         if labels_path.is_file():
             try:

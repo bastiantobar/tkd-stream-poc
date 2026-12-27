@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Tuple
 
 import numpy as np
 
@@ -68,6 +68,72 @@ def collect_urls(urls: List[str], urls_file: str) -> List[str]:
     return out
 
 
+def auto_label_existing_dataset(dataset_dir: Path) -> Tuple[int, int, int]:
+    """
+    Aplica el oráculo automático del marcador oficial + filtro anti-IVR a todos los .npz
+    existentes en dataset_dir (sin tocar las etiquetas humanas en labels.json).
+    Retorna (actualizados, auto_verificados, descartados_o_estaticos).
+    """
+    import json
+
+    labels_file = dataset_dir / "labels.json"
+    human_labels: Dict[str, str] = {}
+    if labels_file.is_file():
+        try:
+            human_labels = json.loads(labels_file.read_text(encoding="utf-8"))
+        except Exception:
+            human_labels = {}
+
+    updated = 0
+    verified = 0
+    unverified = 0
+    for npz_path in sorted(dataset_dir.glob("*.npz")):
+        try:
+            with np.load(str(npz_path), allow_pickle=False) as d:
+                payload = {k: d[k] for k in d.files}
+            kps = payload["keypoints"]
+            ts = payload["timestamps"].tolist() if "timestamps" in payload else [i * 0.08 for i in range(len(kps))]
+            delta = int(payload["delta"]) if "delta" in payload else 0
+            has_spin = bool(payload["has_spin"]) if "has_spin" in payload else False
+            spin_score = float(payload["spin_score"]) if "spin_score" in payload else 0.0
+            old_lbl = str(payload["label"]) if "label" in payload else ""
+            old_av = bool(payload["auto_verified"]) if "auto_verified" in payload else False
+
+            if npz_path.stem in human_labels:
+                continue
+
+            new_lbl, new_av = action_net.auto_label_clip_kinematics(
+                kps_seq=kps,
+                timestamps=ts,
+                delta=delta,
+                has_spin=has_spin,
+                spin_score=spin_score,
+            )
+            final_lbl = new_lbl or old_lbl or "DIRECT_BODY"
+            if new_av:
+                verified += 1
+            else:
+                unverified += 1
+
+            if final_lbl != old_lbl or bool(new_av) != old_av:
+                payload["label"] = np.array(final_lbl)
+                payload["auto_verified"] = np.array(bool(new_av))
+                tmp = npz_path.with_suffix(".tmp.npz")
+                np.savez_compressed(str(tmp), **payload)
+                tmp.replace(npz_path)
+                updated += 1
+        except Exception:
+            continue
+
+    print(
+        f"[AUTO-LABEL] Dataset procesado: {verified} clips auto-verificados listos para entrenar, "
+        f"{unverified} estáticos/dudosos excluidos, {updated} archivos .npz actualizados "
+        f"(etiquetas humanas preservadas: {len(human_labels)}).",
+        flush=True,
+    )
+    return updated, verified, unverified
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Extractor masivo de clips reales de Taekwondo WT.")
     parser.add_argument("--url", action="append", default=[], help="URL de YouTube o ruta .mp4 (repetible).")
@@ -81,16 +147,26 @@ def main() -> int:
     parser.add_argument("--cookies-browser", type=str, default=None, help="Navegador para cookies de YouTube (chrome, firefox, safari).")
     parser.add_argument("--cookies-file", type=str, default=None, help="Archivo cookies.txt opcional.")
     parser.add_argument("--prune-idle", action="store_true", help="Elimina clips nuevos donde no haya patada, giro ni puño.")
-    parser.add_argument("--sync-supabase", action="store_true", help="Sube los clips extraídos a Supabase si está configurado.")
+    parser.add_argument("--auto-label-existing", action="store_true", help="Auto-etiqueta clips existentes con el oráculo del marcador oficial + filtro anti-IVR.")
+    parser.add_argument("--sync-supabase", action="store_true", help="Sube los clips extraídos/etiquetados a Supabase si está configurado.")
     args = parser.parse_args()
-
-    targets = collect_urls(args.url, args.urls_file)
-    if not targets:
-        print("[ERROR] Pasa al menos un --url o --urls-file con enlaces de combates.")
-        return 1
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.auto_label_existing and not args.url and not args.urls_file:
+        auto_label_existing_dataset(out_dir)
+        if args.sync_supabase:
+            store = SupabaseDatasetStore()
+            if store.configured:
+                store.push_local_dataset(out_dir)
+        return 0
+
+    targets = collect_urls(args.url, args.urls_file)
+    if not targets:
+        print("[ERROR] Pasa al menos un --url, --urls-file o --auto-label-existing.")
+        return 1
+
     before_set = {p.stem for p in out_dir.glob("*.npz")}
 
     print(f"[MINER] Precargando YOLOv8-Pose + TkdTemporalNet para {len(targets)} combate(s)...", flush=True)

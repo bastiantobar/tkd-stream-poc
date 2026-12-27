@@ -3286,30 +3286,28 @@ def refine_score_events_with_retro_window(
             and not is_pure_gamjeom
             and tecnica != "Falta (Gam-jeom) o puño"
         ):
-            auto_label = (
-                "SPIN_HEAD" if (delta == 6 and "giro" in tecnica.lower())
-                else "SPIN_BODY" if (delta == 4 and "giro" in tecnica.lower())
-                else "COMBO" if (delta in (4, 5, 6) or "combinación" in tecnica.lower() or "encadenada" in tecnica.lower() or "devolución" in tecnica.lower())
-                else "DIRECT_HEAD" if delta == 3
-                else "DIRECT_BODY" if delta == 2
-                else "PUNCH"
-            )
-            # Regla de pureza para auto-entrenamiento: solo auto-verificamos ground-truth oficial
-            # no ambiguo del marcador WT (evita envenenar la red con falsos giros en +2/+3 o faltas como puño).
             ref_raised = bool(ref_sig is not None and ref_sig.gamjeom_signal)
-            auto_verified = bool(
-                kin.valid_frames >= 5
-                and gj_delta == 0
-                and not ref_raised
-                and (
-                    (delta == 2 and auto_label == "DIRECT_BODY" and kin.max_ankle_above_hip >= -0.05)
-                    or (delta == 3 and auto_label == "DIRECT_HEAD" and kin.max_ankle_above_hip >= 0.0)
-                    or (delta == 1 and auto_label == "PUNCH" and kin.max_wrist_ext >= 0.88 and kin.max_ankle_above_hip < 0.08)
-                    or (delta == 4 and auto_label == "SPIN_BODY" and kin.has_real_spin and kin.spin_score >= 0.55)
-                    or (delta == 6 and auto_label == "SPIN_HEAD" and kin.has_real_spin and kin.spin_score >= 0.55)
-                    or (delta in (4, 5, 6) and auto_label == "COMBO" and not kin.has_real_spin and kin.distinct_kicks >= 2)
-                )
+            oracle_label, auto_verified = action_net.auto_label_clip_kinematics(
+                kps_seq=att_seq,
+                timestamps=used_ts,
+                delta=delta,
+                has_spin=bool(kin.has_real_spin or "giro" in tecnica.lower()),
+                spin_score=float(kin.spin_score),
+                gj_delta=gj_delta,
+                ref_raised=ref_raised,
+                kp_conf=kp_conf,
             )
+            if oracle_label:
+                auto_label = oracle_label
+            else:
+                auto_label = (
+                    "SPIN_HEAD" if (delta == 6 and "giro" in tecnica.lower())
+                    else "SPIN_BODY" if (delta == 4 and "giro" in tecnica.lower())
+                    else "COMBO" if (delta in (4, 5, 6) or "combinación" in tecnica.lower() or "encadenada" in tecnica.lower() or "devolución" in tecnica.lower())
+                    else "DIRECT_HEAD" if delta == 3
+                    else "DIRECT_BODY" if delta == 2
+                    else "PUNCH"
+                )
             is_dup_clip = bool(
                 feedback_learner is not None
                 and hasattr(feedback_learner, "is_duplicate_clip")
