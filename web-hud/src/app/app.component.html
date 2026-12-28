@@ -199,7 +199,7 @@
                   <span class="bug-dot chung-dot"></span>
                   <span class="bug-code">CHUNG</span>
                 </div>
-                <div class="gj-pips" [title]="'Faltas Gam-jeom CHUNG: ' + chungGamjeoms() + '/5'">
+                <div class="gj-pips" [title]="'Faltas CHUNG: ' + chungGamjeoms() + '/5'">
                   @for (slot of gamjeomSlots; track slot) {
                     <span class="gj-pip" [class.gj-on]="slot <= chungGamjeoms()" [class.gj-danger]="chungGamjeoms() >= 4 && slot <= chungGamjeoms()"></span>
                   }
@@ -213,9 +213,8 @@
               </div>
             </div>
 
-            <!-- Centro: Reloj tabular + botón salir TV -->
-            <div class="bug-center">
-              <strong class="bug-clock">{{ formatSeconds(currentTime()) }}</strong>
+            <!-- Separador central (y botón salir TV cuando está en Vista TV) -->
+            <div class="bug-center" [class.bug-center-tv]="spectatorMode()">
               @if (spectatorMode()) {
                 <button
                   type="button"
@@ -225,6 +224,8 @@
                 >
                   Salir TV
                 </button>
+              } @else {
+                <span class="bug-sep" aria-hidden="true"></span>
               }
             </div>
 
@@ -241,7 +242,7 @@
                   <span class="bug-code">HONG</span>
                   <span class="bug-dot hong-dot"></span>
                 </div>
-                <div class="gj-pips gj-pips-right" [title]="'Faltas Gam-jeom HONG: ' + hongGamjeoms() + '/5'">
+                <div class="gj-pips gj-pips-right" [title]="'Faltas HONG: ' + hongGamjeoms() + '/5'">
                   @for (slot of gamjeomSlots; track slot) {
                     <span class="gj-pip" [class.gj-on]="slot <= hongGamjeoms()" [class.gj-danger]="hongGamjeoms() >= 4 && slot <= hongGamjeoms()"></span>
                   }
