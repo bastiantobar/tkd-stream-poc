@@ -1163,13 +1163,15 @@ export class AppComponent implements OnInit, OnDestroy {
 
   formatSeconds(seconds: number | null | undefined): string {
     if (seconds === null || seconds === undefined || Number.isNaN(seconds) || seconds < 0) {
-      return '00:00.00';
+      return '00:00';
     }
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
+    const total = Math.floor(seconds);
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
     const minStr = String(mins).padStart(2, '0');
-    const secStr = secs.toFixed(2).padStart(5, '0');
-    return `${minStr}:${secStr}`;
+    const secStr = String(secs).padStart(2, '0');
+    return hrs > 0 ? `${hrs}:${minStr}:${secStr}` : `${minStr}:${secStr}`;
   }
 
   formatFileSize(bytes: number): string {
