@@ -337,28 +337,40 @@ class SupabaseDatasetStore:
         self,
         only_labeled: bool = False,
         include_auto_verified: bool = False,
-        limit: int = 2000,
+        limit: int = 5000,
     ) -> List[Dict[str, Any]]:
         if not self.configured:
             return []
-        params: Dict[str, str] = {
-            "select": "clip_id,video_id,competitor,delta,auto_label,auto_verified,human_label,npz_path,jpg_path",
-            "order": "updated_at.desc",
-            "limit": str(limit),
-        }
-        if only_labeled and include_auto_verified:
-            params["or"] = "(human_label.not.is.null,auto_verified.eq.true)"
-        elif only_labeled:
-            params["human_label"] = "not.is.null"
-        resp = self._request(
-            "GET",
-            f"{self.base_url}/rest/v1/tkd_clips",
-            params=params,
-        )
-        if resp is None or resp.status_code != 200:
-            return []
-        data = resp.json()
-        return data if isinstance(data, list) else []
+        all_rows: List[Dict[str, Any]] = []
+        page_size = min(1000, max(1, int(limit)))
+        offset = 0
+        while len(all_rows) < limit:
+            batch_limit = min(page_size, limit - len(all_rows))
+            params: Dict[str, str] = {
+                "select": "clip_id,video_id,competitor,delta,auto_label,auto_verified,human_label,npz_path,jpg_path",
+                "order": "updated_at.desc",
+                "limit": str(batch_limit),
+                "offset": str(offset),
+            }
+            if only_labeled and include_auto_verified:
+                params["or"] = "(human_label.not.is.null,auto_verified.eq.true)"
+            elif only_labeled:
+                params["human_label"] = "not.is.null"
+            resp = self._request(
+                "GET",
+                f"{self.base_url}/rest/v1/tkd_clips",
+                params=params,
+            )
+            if resp is None or resp.status_code != 200:
+                break
+            batch = resp.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            all_rows.extend(batch)
+            if len(batch) < batch_limit:
+                break
+            offset += len(batch)
+        return all_rows
 
     def pull_dataset(
         self,
