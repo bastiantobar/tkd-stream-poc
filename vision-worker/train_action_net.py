@@ -296,8 +296,10 @@ def load_real_dataset(
             if raw_label not in CLASS_TO_IDX:
                 continue
             cls_idx = CLASS_TO_IDX[raw_label]
-            # Tus correcciones humanas pesan 3x más que los clips auto-etiquetados
-            reps = max(2, aug_factor * 2) if is_human else max(1, aug_factor // 2)
+            # Tus correcciones humanas pesan 3x más; las clases escasas reciben augmentation extra para equilibrar
+            is_rare_class = raw_label in ("SPIN_BODY", "SPIN_HEAD", "COMBO", "PUNCH")
+            base_reps = max(2, aug_factor * 2) if is_human else max(1, aug_factor // 2)
+            reps = base_reps + (3 if is_rare_class else 0)
             if is_human:
                 human_count += 1
             else:
@@ -368,7 +370,15 @@ def train(
     model = TkdTemporalNet().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+    # Pesos balanceados por clase (suavizados entre 0.5x y 3.5x) para evitar sesgo hacia clases mayoritarias
+    num_classes = len(ACTION_CLASSES)
+    counts = np.bincount(y_train, minlength=num_classes).astype(np.float32)
+    safe_counts = np.maximum(counts, 1.0)
+    raw_weights = float(len(y_train)) / (num_classes * safe_counts)
+    raw_weights = np.clip(raw_weights, 0.5, 3.5)
+    raw_weights = raw_weights / float(raw_weights.mean())
+    class_weights_t = torch.tensor(raw_weights, dtype=torch.float32, device=device)
+    criterion = nn.CrossEntropyLoss(weight=class_weights_t, label_smoothing=0.05)
 
     best_acc = 0.0
     best_state = None

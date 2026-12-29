@@ -3129,6 +3129,7 @@ def refine_score_events_with_retro_window(
     scoreboard_engine: Optional[ScoreboardEventEngine] = None,
     scoreboard_ts: Optional[float] = None,
     feedback_learner: Optional[object] = None,
+    rare_only: bool = False,
 ) -> int:
     """
     Análisis retroactivo de alta frecuencia sobre los últimos ~2.6s previos a un punto oficial:
@@ -3319,7 +3320,10 @@ def refine_score_events_with_retro_window(
                     auto_label=auto_label,
                 )
             )
-            if not is_dup_clip and save_clips_dir:
+            should_save_clip = not rare_only or (
+                auto_verified and auto_label in ("SPIN_BODY", "SPIN_HEAD", "COMBO", "PUNCH")
+            )
+            if not is_dup_clip and should_save_clip and save_clips_dir:
                 if _save_training_clip(
                     save_dir=save_clips_dir,
                     video_id=video_id,
@@ -3381,6 +3385,7 @@ def analyze_video_once(
     imgsz: int = 640,
     conf: float = 0.35,
     kp_conf: float = 0.28,
+    rare_only: bool = False,
 ) -> Dict[str, object]:
     """
     Ejecuta un análisis autónomo de un combate (diseñado para Modal Serverless).
@@ -3432,6 +3437,7 @@ def analyze_video_once(
         frame_buffer: Deque[Tuple[float, np.ndarray]] = deque(maxlen=95)
         last_ocr_video_ts = -999.0
         combat_frames_without_scoreboard = 0
+        pending_split_kicks: Dict[str, Tuple[float, int, List[Tuple[float, np.ndarray]]]] = {}
 
         cap, is_live, fps = open_video_source(
             url,
@@ -3533,29 +3539,120 @@ def analyze_video_once(
                 last_ocr_video_ts = video_ts
                 score_events = scoreboard.process_frame(frame, video_ts)
                 if score_events:
-                    # Para +1 ampliamos ventana a 5.2s para captar el gesto del árbitro (Gam-jeom / Kal-yeo)
-                    lookback_sec = 5.2 if any(int(e.get("puntos") or 0) == 1 for e in score_events) else 2.65
-                    retro_window = [
-                        (ts_f, fr_f)
-                        for ts_f, fr_f in frame_buffer
-                        if (video_ts - lookback_sec) <= ts_f <= (video_ts - 0.10)
-                    ]
                     retro_imgsz = 480 if is_openvino_model else min(imgsz, 480)
-                    clips_saved_total += refine_score_events_with_retro_window(
-                        model=model,
-                        window_frames=retro_window,
-                        score_events=score_events,
-                        confirmed_score=scoreboard.engine.confirmed_score,
-                        action_clf=action_clf,
-                        device=device,
-                        conf=conf,
-                        kp_conf=kp_conf,
-                        pose_imgsz=retro_imgsz,
-                        save_clips_dir=save_clips_dir,
-                        video_id=vid,
-                        scoreboard_engine=scoreboard.engine,
-                        scoreboard_ts=video_ts,
-                    )
+                    if rare_only:
+                        # Modo cazador de clases raras: omite YOLO-Pose en +2/+3 normales (~3-5x más rápido),
+                        # captura directo +4/+5/+6, rescata giros divididos Daedo (+2->+2=+4, +3->+3=+6)
+                        # y +1 potencialmente puño limpio (sin Gam-jeom en marcador).
+                        for ev in score_events:
+                            pts = int(ev.get("puntos") or 0)
+                            side = str(ev.get("competidor") or "CHUNG")
+                            if pts >= 4:
+                                rw = [
+                                    (ts_f, fr_f)
+                                    for ts_f, fr_f in frame_buffer
+                                    if (video_ts - 2.65) <= ts_f <= (video_ts - 0.10)
+                                ]
+                                clips_saved_total += refine_score_events_with_retro_window(
+                                    model=model,
+                                    window_frames=rw,
+                                    score_events=[ev],
+                                    confirmed_score=scoreboard.engine.confirmed_score,
+                                    action_clf=action_clf,
+                                    device=device,
+                                    conf=conf,
+                                    kp_conf=kp_conf,
+                                    pose_imgsz=retro_imgsz,
+                                    save_clips_dir=save_clips_dir,
+                                    video_id=vid,
+                                    scoreboard_engine=scoreboard.engine,
+                                    scoreboard_ts=video_ts,
+                                    rare_only=True,
+                                )
+                            elif pts in (2, 3):
+                                prev_kick = pending_split_kicks.get(side)
+                                if (
+                                    prev_kick is not None
+                                    and prev_kick[1] == pts
+                                    and 0.25 <= (video_ts - prev_kick[0]) <= 2.8
+                                ):
+                                    combined_ev = dict(ev)
+                                    combined_ev["puntos"] = pts * 2
+                                    combined_ev["timestampVideo"] = round(prev_kick[0], 2)
+                                    clips_saved_total += refine_score_events_with_retro_window(
+                                        model=model,
+                                        window_frames=prev_kick[2],
+                                        score_events=[combined_ev],
+                                        confirmed_score=scoreboard.engine.confirmed_score,
+                                        action_clf=action_clf,
+                                        device=device,
+                                        conf=conf,
+                                        kp_conf=kp_conf,
+                                        pose_imgsz=retro_imgsz,
+                                        save_clips_dir=save_clips_dir,
+                                        video_id=vid,
+                                        scoreboard_engine=scoreboard.engine,
+                                        scoreboard_ts=prev_kick[0],
+                                        rare_only=True,
+                                    )
+                                    pending_split_kicks.pop(side, None)
+                                else:
+                                    snap = [
+                                        (ts_f, fr_f)
+                                        for ts_f, fr_f in frame_buffer
+                                        if (video_ts - 2.65) <= ts_f <= (video_ts - 0.10)
+                                    ]
+                                    if len(snap) > 24:
+                                        idxs = np.linspace(0, len(snap) - 1, 24, dtype=int)
+                                        snap = [snap[int(i)] for i in idxs]
+                                    pending_split_kicks[side] = (video_ts, pts, snap)
+                            elif pts == 1:
+                                gj_d, _ = scoreboard.engine.get_event_gamjeom(side, video_ts)
+                                if gj_d == 0:
+                                    rw1 = [
+                                        (ts_f, fr_f)
+                                        for ts_f, fr_f in frame_buffer
+                                        if (video_ts - 5.2) <= ts_f <= (video_ts - 0.10)
+                                    ]
+                                    clips_saved_total += refine_score_events_with_retro_window(
+                                        model=model,
+                                        window_frames=rw1,
+                                        score_events=[ev],
+                                        confirmed_score=scoreboard.engine.confirmed_score,
+                                        action_clf=action_clf,
+                                        device=device,
+                                        conf=conf,
+                                        kp_conf=kp_conf,
+                                        pose_imgsz=retro_imgsz,
+                                        save_clips_dir=save_clips_dir,
+                                        video_id=vid,
+                                        scoreboard_engine=scoreboard.engine,
+                                        scoreboard_ts=video_ts,
+                                        rare_only=True,
+                                    )
+                    else:
+                        # Para +1 ampliamos ventana a 5.2s para captar el gesto del árbitro (Gam-jeom / Kal-yeo)
+                        lookback_sec = 5.2 if any(int(e.get("puntos") or 0) == 1 for e in score_events) else 2.65
+                        retro_window = [
+                            (ts_f, fr_f)
+                            for ts_f, fr_f in frame_buffer
+                            if (video_ts - lookback_sec) <= ts_f <= (video_ts - 0.10)
+                        ]
+                        clips_saved_total += refine_score_events_with_retro_window(
+                            model=model,
+                            window_frames=retro_window,
+                            score_events=score_events,
+                            confirmed_score=scoreboard.engine.confirmed_score,
+                            action_clf=action_clf,
+                            device=device,
+                            conf=conf,
+                            kp_conf=kp_conf,
+                            pose_imgsz=retro_imgsz,
+                            save_clips_dir=save_clips_dir,
+                            video_id=vid,
+                            scoreboard_engine=scoreboard.engine,
+                            scoreboard_ts=video_ts,
+                        )
                 for ev in score_events:
                     if offset != 0.0:
                         ev["timestampVideo"] = round(
@@ -3565,16 +3662,20 @@ def analyze_video_once(
                     events_sent += 1
 
             # 2) Inferencia YOLOv8-pose:
-            # Con marcador oficial bloqueado NO corremos YOLO en tiempos muertos (el buffer retroactivo
-            # lo corre a alta frecuencia SOLO sobre la ventana exacta de cada punto -> ~2-3x más rápido).
+            # Con marcador oficial bloqueado (o en rare_only) NO corremos YOLO en tiempos muertos.
             if scoreboard.ever_locked:
                 combat_frames_without_scoreboard = 0
-            pose_fallback_active = (not scoreboard.available) or (
-                scoreboard.profile == "AUTO"
-                and not scoreboard.ever_locked
-                and combat_frames_without_scoreboard >= 240
+            pose_fallback_active = (not rare_only) and (
+                (not scoreboard.available)
+                or (
+                    scoreboard.profile == "AUTO"
+                    and not scoreboard.ever_locked
+                    and combat_frames_without_scoreboard >= 240
+                )
             )
-            if pose_fallback_active:
+            if rare_only:
+                run_pose = False
+            elif pose_fallback_active:
                 run_pose = True
             elif scoreboard.ever_locked:
                 run_pose = False

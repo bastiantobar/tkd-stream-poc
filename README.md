@@ -91,6 +91,7 @@ tkd-stream-poc/
     ├── iniciar_youtube_worker.command  # Worker local YouTube en vivo (macOS)
     ├── iniciar_youtube_worker.bat      # Worker local YouTube en vivo (Windows)
     ├── minar_dataset.command      # Auto-discover de transmisiones largas -> Supabase (macOS)
+    ├── minar_clases_raras.command # Cazador rápido solo de giros (+4/+6), combos y puños (macOS)
     └── etiquetar_dataset.command  # Etiquetador visual opcional con autoguardado (macOS)
 ```
 

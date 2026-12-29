@@ -112,8 +112,8 @@ def _is_playlist_or_channel_url(url: str) -> bool:
     )
 
 
-def _load_mined_history(dataset_dir: Path) -> Dict[str, Any]:
-    hist_path = dataset_dir / "mined_videos.json"
+def _load_mined_history(dataset_dir: Path, filename: str = "mined_videos.json") -> Dict[str, Any]:
+    hist_path = dataset_dir / filename
     data: Dict[str, Any] = {}
     if hist_path.is_file():
         try:
@@ -125,11 +125,41 @@ def _load_mined_history(dataset_dir: Path) -> Dict[str, Any]:
     return data
 
 
-def _save_mined_history(dataset_dir: Path, data: Dict[str, Any]) -> None:
-    hist_path = dataset_dir / "mined_videos.json"
-    tmp_path = dataset_dir / "mined_videos.json.tmp"
+def _save_mined_history(dataset_dir: Path, data: Dict[str, Any], filename: str = "mined_videos.json") -> None:
+    hist_path = dataset_dir / filename
+    tmp_path = dataset_dir / f"{filename}.tmp"
     tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp_path.replace(hist_path)
+
+
+def pick_top_proven_streams(
+    dataset_dir: Path,
+    count: int,
+    already_rare_mined: Set[str],
+    min_clips: int = 8,
+    start_offset_sec: int = 1200,
+) -> List[str]:
+    """
+    Elige las N transmisiones más productivas ya comprobadas en mined_videos.json
+    (que sabemos que tienen marcador legible) para barrer tramos profundos en modo --rare-only.
+    """
+    hist = _load_mined_history(dataset_dir, "mined_videos.json")
+    ranked: List[Tuple[int, str, str]] = []
+    for vid, info in hist.items():
+        if not isinstance(info, dict) or vid in already_rare_mined:
+            continue
+        clips_n = int(info.get("clips") or 0)
+        url = str(info.get("url") or f"https://www.youtube.com/watch?v={vid}").strip()
+        if clips_n >= min_clips and url:
+            ranked.append((clips_n, vid, url))
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    picked: List[str] = []
+    for clips_n, vid, url in ranked[: max(0, int(count))]:
+        sep = "&" if "?" in url else "?"
+        deep_url = url if "t=" in url else f"{url}{sep}t={start_offset_sec}s"
+        picked.append(deep_url)
+        print(f"[REVISIT] Transmisión comprobada ({clips_n} clips previos): {vid} desde t={start_offset_sec//60}m", flush=True)
+    return picked
 
 
 def collect_already_mined_ids(dataset_dir: Path) -> Set[str]:
@@ -375,6 +405,8 @@ def main() -> int:
     parser.add_argument("--url", action="append", default=[], help="URL de video, playlist o canal de YouTube, o ruta .mp4 (repetible).")
     parser.add_argument("--urls-file", type=str, default="", help="Archivo .txt con 1 URL (video/playlist/canal) por línea.")
     parser.add_argument("--auto-discover", type=int, default=0, help="Descubre y mina automáticamente N transmisiones largas (Chile, Grand Prix, Mundiales).")
+    parser.add_argument("--revisit-top", type=int, default=0, help="Re-escanea tramos profundos de las N transmisiones más productivas ya comprobadas (ideal con --rare-only).")
+    parser.add_argument("--rare-only", action="store_true", help="Modo cazador rápido: omite +2/+3 normales y guarda solo clases escasas (SPIN_BODY, SPIN_HEAD, COMBO, PUNCH).")
     parser.add_argument("--min-minutes", type=float, default=15.0, help="Duración mínima en minutos para aceptar videos en --auto-discover (default: 15).")
     parser.add_argument("--query", action="append", default=[], help="Búsqueda personalizada para --auto-discover (repetible).")
     parser.add_argument("--max-videos", type=int, default=10, help="Máximo de videos nuevos a extraer por cada playlist o canal (default: 10).")
@@ -409,7 +441,12 @@ def main() -> int:
             args.cookies_file = str(default_cookies)
             print(f"[INFO] Usando cookies detectadas automáticamente: {default_cookies}", flush=True)
 
-    already_mined = collect_already_mined_ids(out_dir)
+    hist_filename = "rare_mined_videos.json" if args.rare_only else "mined_videos.json"
+    already_mined = (
+        set(_load_mined_history(out_dir, hist_filename).keys())
+        if args.rare_only
+        else collect_already_mined_ids(out_dir)
+    )
     targets = collect_urls(
         args.url,
         args.urls_file,
@@ -419,6 +456,13 @@ def main() -> int:
         cookies_file=args.cookies_file,
         cookies_browser=args.cookies_browser,
     )
+    if args.revisit_top > 0:
+        revisit_urls = pick_top_proven_streams(
+            out_dir,
+            count=int(args.revisit_top),
+            already_rare_mined=already_mined | {detector.extract_video_id(u) for u in targets},
+        )
+        targets.extend(revisit_urls)
     if args.auto_discover > 0:
         discovered = discover_new_match_urls(
             count=int(args.auto_discover),
@@ -431,13 +475,14 @@ def main() -> int:
         targets.extend(discovered)
 
     if not targets:
-        print("[INFO] No hay videos nuevos para minar (todos ya fueron procesados o no pasaste --url / --auto-discover).")
+        print("[INFO] No hay videos nuevos para minar (todos ya fueron procesados o no pasaste --url / --auto-discover / --revisit-top).")
         return 0
 
     before_set = {p.stem for p in out_dir.glob("*.npz")}
-    mined_history = _load_mined_history(out_dir)
+    mined_history = _load_mined_history(out_dir, hist_filename)
 
-    print(f"[MINER] Precargando YOLOv8-Pose + TkdTemporalNet para {len(targets)} combate(s) nuevo(s)...", flush=True)
+    mode_banner = "CAZADOR CLASES RARAS (SPIN_BODY/SPIN_HEAD/COMBO/PUNCH)" if args.rare_only else "COMPLETO"
+    print(f"[MINER · {mode_banner}] Precargando YOLOv8-Pose + TkdTemporalNet para {len(targets)} transmisión(es)...", flush=True)
     yolo_model = detector.YOLO(detector.DEFAULT_MODEL)
     action_clf = action_net.ActionNetInference()
 
@@ -474,6 +519,7 @@ def main() -> int:
                     max_wall_seconds=max(180.0, float(args.max_minutes) * 90.0),
                     cookies_path=args.cookies_file,
                     cookies_browser=args.cookies_browser,
+                    rare_only=args.rare_only,
                 )
                 ev_n = int(res.get("eventsSent") or 0)
                 cl_n = int(res.get("clipsSaved") or 0)
@@ -505,9 +551,10 @@ def main() -> int:
                     "url": raw_url,
                     "events": vid_events,
                     "clips": vid_clips,
+                    "rareOnly": bool(args.rare_only),
                     "minedAt": datetime.now(timezone.utc).isoformat(),
                 }
-                _save_mined_history(out_dir, mined_history)
+                _save_mined_history(out_dir, mined_history, hist_filename)
 
             # Sincronizar al terminar cada video solo si hubo avance
             if succeeded_slices > 0 and store is not None and store.configured:

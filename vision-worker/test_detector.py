@@ -1008,6 +1008,17 @@ def test_skip_label_exclusion_and_dataset_miner_filter() -> None:
         seen_ids = mine_dataset.collect_already_mined_ids(ds)
         assert "FightZ" in seen_ids
 
+        # Selección de transmisiones comprobadas para re-escanear en modo --rare-only
+        (ds / "mined_videos.json").write_text(
+            '{"GoodStreamA": {"url": "https://www.youtube.com/watch?v=GoodStreamA", "clips": 25}, '
+            '"LowStreamB": {"url": "https://www.youtube.com/watch?v=LowStreamB", "clips": 2}, '
+            '"GoodStreamC": {"url": "https://www.youtube.com/watch?v=GoodStreamC", "clips": 14}}',
+            encoding="utf-8",
+        )
+        top_streams = mine_dataset.pick_top_proven_streams(ds, count=2, already_rare_mined=set(), min_clips=8)
+        assert len(top_streams) == 2 and "GoodStreamA" in top_streams[0] and "t=1200s" in top_streams[0]
+        assert "GoodStreamC" in top_streams[1]
+
         # Auto-etiquetado por marcador oficial + filtro anti-IVR
         import action_net
 
