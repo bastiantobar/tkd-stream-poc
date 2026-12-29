@@ -12,7 +12,7 @@ echo "Deja esta ventana abierta y pega cualquier enlace de YouTube en:"
 echo "  https://tkd-stream-poc.vercel.app"
 echo ""
 
-SCRIPT_DIR="${0:A:h}"
+SCRIPT_DIR="${0:A:h:h}"
 cd "$SCRIPT_DIR/vision-worker" || exit 1
 
 if [ ! -x "venv/bin/python" ]; then
@@ -21,7 +21,19 @@ if [ ! -x "venv/bin/python" ]; then
 fi
 
 export SSL_CERT_FILE="$(./venv/bin/python -c 'import certifi; print(certifi.where())')"
-./venv/bin/python detector.py --endpoint https://tkd-event-broker.onrender.com/api/eventos --skip 2 "$@"
+EXTRA_ARGS=()
+if [ -f "cookies.txt" ]; then
+    HAS_COOKIES=0
+    for arg in "$@"; do
+        case "$arg" in
+            --cookies|--cookies-file|--cookies-browser) HAS_COOKIES=1 ;;
+        esac
+    done
+    if [ "$HAS_COOKIES" -eq 0 ]; then
+        EXTRA_ARGS+=(--cookies-file cookies.txt)
+    fi
+fi
+./venv/bin/python detector.py --endpoint https://tkd-event-broker.onrender.com/api/eventos --skip 2 "${EXTRA_ARGS[@]}" "$@"
 STATUS=$?
 echo ""
 echo "[INFO] El worker termino con codigo $STATUS."

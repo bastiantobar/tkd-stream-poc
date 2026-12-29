@@ -10,7 +10,7 @@ REM   desplegar_todo.bat --modal      -> Fuerza deploy en Modal
 REM   desplegar_todo.bat --check-only -> Solo pruebas y health check en vivo
 REM ==============================================================================
 
-cd /d "%~dp0"
+cd /d "%~dp0.."
 
 set "FORCE_RETRAIN=0"
 set "FORCE_MODAL=0"
@@ -25,7 +25,7 @@ shift
 goto parse_args
 :done_args
 
-set "PYTHON_BIN=%~dp0vision-worker\venv\Scripts\python.exe"
+set "PYTHON_BIN=%CD%\vision-worker\venv\Scripts\python.exe"
 if not exist "%PYTHON_BIN%" set "PYTHON_BIN=python"
 
 echo ======================================================================

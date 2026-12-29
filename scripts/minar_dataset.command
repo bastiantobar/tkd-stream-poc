@@ -9,7 +9,7 @@ echo "  Busca combates nuevos de WT, filtra IVR/pausas, auto-etiqueta y sube"
 echo "====================================================================="
 echo ""
 
-SCRIPT_DIR="${0:A:h}"
+SCRIPT_DIR="${0:A:h:h}"
 cd "$SCRIPT_DIR/vision-worker" || exit 1
 
 if [ ! -x "venv/bin/python" ]; then
@@ -19,7 +19,16 @@ fi
 
 export SSL_CERT_FILE="$(./venv/bin/python -c 'import certifi; print(certifi.where())')"
 
-if [ $# -eq 0 ]; then
+HAS_SOURCE=0
+for arg in "$@"; do
+    case "$arg" in
+        --url|--urls-file|--auto-discover|--auto-label-existing)
+            HAS_SOURCE=1
+            ;;
+    esac
+done
+
+if [ "$HAS_SOURCE" -eq 0 ]; then
     # Modo 100% automático: descubre 5 transmisiones largas (>=15 min) de Taekwondo Chile, Grand Prix y Mundiales
     ./venv/bin/python mine_dataset.py \
       --auto-discover 5 \
@@ -30,7 +39,8 @@ if [ $# -eq 0 ]; then
       --step-minutes 35 \
       --skip 3 \
       --prune-idle \
-      --sync-supabase
+      --sync-supabase \
+      "$@"
 else
     # Si pasas una playlist, canal o flags personalizados, se reenvían directo
     ./venv/bin/python mine_dataset.py \

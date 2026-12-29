@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 set -u
 
-SCRIPT_DIR="${0:A:h}"
+SCRIPT_DIR="${0:A:h:h}"
 cd "$SCRIPT_DIR/vision-worker" || exit 1
 
 if [ ! -x "venv/bin/python" ]; then

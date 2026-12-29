@@ -10,7 +10,7 @@ echo Deja esta ventana abierta y pega cualquier enlace de YouTube en:
 echo   https://tkd-stream-poc.vercel.app
 echo.
 
-cd /d "%~dp0vision-worker"
+cd /d "%~dp0..\vision-worker"
 if not exist "venv\Scripts\python.exe" (
     echo [ERROR] No se encontro venv\Scripts\python.exe en %CD%
     pause

@@ -59,32 +59,39 @@ Plataforma interactiva de transmisión deportiva para **Taekwondo WT (Kyorugi ·
 
 ```text
 tkd-stream-poc/
-├── .github/workflows/             # CI por módulo (paths + concurrency + cachés)
+├── .github/workflows/             # CI por módulo + entrenamiento automático IA
 │   ├── event-broker-ci.yml        # Java 17 + Maven (caché maven + mvn test)
 │   ├── web-hud-ci.yml             # Node 22 + Angular production build
-│   └── vision-worker-ci.yml       # Python 3.11 + CPU PyTorch + py_compile (8 módulos) + tests
-├── vision-worker/                 # Python 3.11 + YOLOv8-Pose + ByteTrack + TkdTemporalNet v2
-│   ├── detector.py                # Pipeline principal (marcador, zoom dinámico, batch YOLO, SessionWatcher)
-│   ├── action_net.py              # TkdTemporalNet v2 (CNN+SE+BiGRU+Attn, 68 canales) + cinemática y anti-swap
-│   ├── digit_ocr.py               # ScoreDigitCNN neuronal en PyTorch (<0.4 ms, sin depender de Tesseract)
-│   ├── wt_rules.py                # Reglamento oficial World Taekwondo (Art. 11, 12, 14 y 15)
-│   ├── continuous_learner.py      # Aprendizaje continuo (índice en memoria, tope 250 clips, retrain diferido)
-│   ├── train_action_net.py        # Entrenamiento/fine-tuning local o en nube de TkdTemporalNet v2
-│   ├── label_clips.py             # Generador HTML local para auditar/etiquetar clips .npz/.jpg
-│   ├── modal_worker.py            # Worker serverless OpenVINO + FastAPI video_api en Modal Volume
-│   ├── models/                    # Pesos entrenados (tkd_action_net.pt, digit_cnn.pt)
-│   └── test_detector.py           # Suite de pruebas unitarias del worker, red temporal y learner
-├── event-broker/                  # Java 17 + Spring Boot 3.3.5 WebFlux (Dockerfile incluido)
-├── web-hud/                       # Angular 18 standalone (Cinema HUD + #dashboard lazy + vercel.json)
+│   ├── vision-worker-ci.yml       # Python 3.11 + CPU PyTorch + py_compile + tests
+│   └── train-action-net.yml       # Entrenamiento semanal/manual desde Supabase + quality gate
+├── event-broker/                  # Java 17 + Spring Boot 3.3.5 WebFlux (Render)
+├── web-hud/                       # Angular 18 standalone (Vercel · Cinema HUD + #dashboard)
 │   └── src/app/
-│       ├── components/technique-avatar/   # Avatares SVG animados sobre tatami octogonal WT
-│       ├── components/system-dashboard/   # Centro de control dev (telemetría, logs, sync, MP4, Dataset IA)
-│       ├── services/event-stream.service.ts # Cliente SSE/HTTP con soporte ?includeLogs y forceReanalyze
-│       └── data/wt-rules.ts               # Guía reglamentaria WT y metadatos coreano/español
-├── iniciar_youtube_worker.command # Lanzador macOS conectado a producción
-├── iniciar_youtube_worker.bat     # Lanzador Windows conectado a producción
-├── desplegar_todo.command         # Orquestador 1-clic macOS (retrain, tests, push, Modal y health check)
-└── desplegar_todo.bat             # Orquestador 1-clic Windows (tests, push, Modal y health check)
+│       ├── components/technique-avatar/   # Tarjeta broadcast lower-third con siluetas SVG
+│       ├── components/system-dashboard/   # Dashboard por pestañas (Estado, Centro IA, Trazas, Controles)
+│       ├── services/event-stream.service.ts
+│       └── data/wt-rules.ts               # Tipos de técnica y puntajes oficiales (+4 giro peto, +6 giro cara)
+├── vision-worker/                 # Python 3.11 + YOLOv8-Pose + ByteTrack + TkdTemporalNet v2
+│   ├── detector.py                # Pipeline principal (marcador, árbitro, auto-etiquetado, sync Supabase)
+│   ├── action_net.py              # TkdTemporalNet v2 + cinemática + oráculo automático anti-IVR
+│   ├── digit_ocr.py               # ScoreDigitCNN neuronal en PyTorch (<0.4 ms)
+│   ├── wt_rules.py                # Reglas de puntaje WT (+4 giro peto, +6 giro cabeza, faltas)
+│   ├── continuous_learner.py      # Aprendizaje continuo local + recarga en caliente desde Supabase
+│   ├── dataset_store.py           # Sincronización incremental de clips y modelos con Supabase
+│   ├── mine_dataset.py            # Minero por lote, playlists/canales y auto-discover YouTube
+│   ├── label_clips.py             # Etiquetador visual opcional con autoguardado local + Supabase
+│   ├── train_action_net.py        # Entrenamiento/fine-tuning de TkdTemporalNet v2
+│   ├── modal_worker.py            # Worker serverless OpenVINO + FastAPI video_api en Modal (opcional)
+│   ├── supabase_schema.sql        # Esquema SQL + políticas RLS de Supabase
+│   ├── models/                    # Pesos entrenados (tkd_action_net.pt, digit_cnn.pt)
+│   └── test_detector.py           # Suite de pruebas unitarias
+└── scripts/                       # Lanzadores 1-clic (macOS .command / Windows .bat)
+    ├── desplegar_todo.command     # Orquestador 1-clic macOS (tests, push, CI y health check)
+    ├── desplegar_todo.bat         # Orquestador 1-clic Windows
+    ├── iniciar_youtube_worker.command  # Worker local YouTube en vivo (macOS)
+    ├── iniciar_youtube_worker.bat      # Worker local YouTube en vivo (Windows)
+    ├── minar_dataset.command      # Auto-discover de transmisiones largas -> Supabase (macOS)
+    └── etiquetar_dataset.command  # Etiquetador visual opcional con autoguardado (macOS)
 ```
 
 ---
@@ -129,15 +136,15 @@ Ejecuta un único archivo que valida las capas modificadas, reentrena `TkdTempor
 
 - **macOS (Terminal o doble clic en Finder):**
   ```zsh
-  ./desplegar_todo.command                  # Flujo automático completo
-  ./desplegar_todo.command -m "Mi mejora"   # Con mensaje de commit directo
-  ./desplegar_todo.command --retrain        # Fuerza reentrenamiento IA + deploy
-  ./desplegar_todo.command --modal          # Fuerza deploy en Modal
-  ./desplegar_todo.command --check-only     # Solo pruebas locales + health check en vivo
+  ./scripts/desplegar_todo.command                  # Flujo automático completo
+  ./scripts/desplegar_todo.command "Mi mejora"      # Con mensaje de commit directo
+  ./scripts/desplegar_todo.command --retrain        # Fuerza reentrenamiento IA + deploy
+  ./scripts/desplegar_todo.command --modal          # Fuerza deploy en Modal
+  ./scripts/desplegar_todo.command --check-only     # Solo pruebas locales + health check en vivo
   ```
 - **Windows:**
   ```powershell
-  .\desplegar_todo.bat
+  .\scripts\desplegar_todo.bat
   ```
 
 ### 1. Frontend (`web-hud/` en Vercel)
@@ -180,11 +187,11 @@ Conecta tu equipo al broker en Render para analizar enlaces de YouTube sin bloqu
 
 - **macOS (Terminal o doble clic en Finder):**
   ```zsh
-  ./iniciar_youtube_worker.command
+  ./scripts/iniciar_youtube_worker.command
   ```
 - **Windows:**
   ```powershell
-  .\iniciar_youtube_worker.bat
+  .\scripts\iniciar_youtube_worker.bat
   ```
 
 ---

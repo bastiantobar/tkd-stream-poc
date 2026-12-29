@@ -403,6 +403,12 @@ def main() -> int:
                 store.push_local_dataset(out_dir)
         return 0
 
+    if not args.cookies_file and not args.cookies_browser:
+        default_cookies = Path(__file__).resolve().parent / "cookies.txt"
+        if default_cookies.is_file():
+            args.cookies_file = str(default_cookies)
+            print(f"[INFO] Usando cookies detectadas automáticamente: {default_cookies}", flush=True)
+
     already_mined = collect_already_mined_ids(out_dir)
     targets = collect_urls(
         args.url,
@@ -442,11 +448,15 @@ def main() -> int:
     store = SupabaseDatasetStore() if args.sync_supabase else None
 
     try:
+        auth_blocked = False
         for idx, raw_url in enumerate(targets, start=1):
+            if auth_blocked:
+                break
             vid = detector.extract_video_id(raw_url)
             cur_start = detector.parse_start_seconds(raw_url)
             vid_events = 0
             vid_clips = 0
+            succeeded_slices = 0
             for s_idx in range(1, num_slices + 1):
                 tag = f"{idx}/{len(targets)}" + (f" · tramo {s_idx}/{num_slices}" if num_slices > 1 else "")
                 print(f"\n[MINER {tag}] Analizando {vid} desde t={cur_start:.0f}s ({cur_start/60.0:.1f} min)...", flush=True)
@@ -473,14 +483,24 @@ def main() -> int:
                 print(f"[MINER {tag}] Resultado: {res}", flush=True)
 
                 if res.get("status") != "done":
+                    err_msg = str(res.get("message") or "")
+                    if "Sign in to confirm" in err_msg or "confirm you’re not a bot" in err_msg or "not a bot" in err_msg:
+                        print(
+                            "\n[WARN] YouTube solicitó iniciar sesión. Deteniendo lote para no repetir errores.\n"
+                            "       Vuelve a lanzar con tu navegador autenticado: ./scripts/minar_dataset.command --cookies-browser chrome\n"
+                            "       (o guarda tus cookies en vision-worker/cookies.txt).",
+                            flush=True,
+                        )
+                        auth_blocked = True
                     break
+                succeeded_slices += 1
                 last_ts = float(res.get("lastTimestamp") or 0.0)
                 # Si el video terminó antes de completar el tramo, ya llegamos al final (no es stream de varias horas)
                 if last_ts < (cur_start + slice_sec - 20.0):
                     break
                 cur_start += step_sec
 
-            if vid:
+            if vid and succeeded_slices > 0:
                 mined_history[vid] = {
                     "url": raw_url,
                     "events": vid_events,
@@ -489,8 +509,8 @@ def main() -> int:
                 }
                 _save_mined_history(out_dir, mined_history)
 
-            # Sincronizar al terminar cada video para no perder progreso si el usuario detiene luego
-            if store is not None and store.configured:
+            # Sincronizar al terminar cada video solo si hubo avance
+            if succeeded_slices > 0 and store is not None and store.configured:
                 store.push_local_dataset(out_dir)
     except KeyboardInterrupt:
         print("\n[MINER] Detenido por usuario (Ctrl+C). Guardando y limpiando clips capturados hasta ahora...", flush=True)

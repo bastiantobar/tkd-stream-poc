@@ -7,15 +7,15 @@ set -uo pipefail
 #          deploy en Modal (si cambió vision-worker) -> health check en vivo.
 #
 # Uso:
-#   ./desplegar_todo.command                  # Flujo automático completo
-#   ./desplegar_todo.command -m "Mi cambio"   # Con mensaje de commit directo
-#   ./desplegar_todo.command --retrain        # Fuerza reentrenamiento de IA
-#   ./desplegar_todo.command --modal          # Fuerza deploy en Modal
-#   ./desplegar_todo.command --check-only     # Solo pruebas + health check en vivo
-#   ./desplegar_todo.command --no-push        # Hace pruebas y commit local sin push
+#   ./scripts/desplegar_todo.command                  # Flujo automático completo
+#   ./scripts/desplegar_todo.command "Mi cambio"      # Con mensaje de commit directo
+#   ./scripts/desplegar_todo.command --retrain        # Fuerza reentrenamiento de IA
+#   ./scripts/desplegar_todo.command --modal          # Fuerza deploy en Modal
+#   ./scripts/desplegar_todo.command --check-only     # Solo pruebas + health check en vivo
+#   ./scripts/desplegar_todo.command --no-push        # Hace pruebas y commit local sin push
 # ==============================================================================
 
-SCRIPT_DIR="${0:A:h}"
+SCRIPT_DIR="${0:A:h:h}"
 cd "$SCRIPT_DIR" || exit 1
 
 FRONTEND_URL="https://tkd-stream-poc.vercel.app"
@@ -40,7 +40,11 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     *)
-      echo "[WARN] Opción desconocida ignorada: $1"
+      if [[ -z "$COMMIT_MSG" && "$1" != -* ]]; then
+        COMMIT_MSG="$1"
+      else
+        echo "[WARN] Opción desconocida ignorada: $1"
+      fi
       shift
       ;;
   esac
