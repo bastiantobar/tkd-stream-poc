@@ -147,6 +147,18 @@ def test_scoreboard_locator_and_event_engine() -> None:
     assert boxes_merged is not None, "El respaldo espejo debe localizar ambas casillas pese al fondo azul"
     assert boxes_merged[1][1] > boxes_merged[0][1]
 
+    # 1c) Marcador inferior estilo Teksport Chile (cajas cuadradas redondeadas sobre tatami naranja-rojo)
+    tek_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    tek_frame[560:720, 320:1280] = (95, 115, 245)  # Tatami naranja-rojo (HSV H~4)
+    cv2.rectangle(tek_frame, (600, 622), (692, 710), (242, 130, 50), -1)  # Azul Teksport
+    cv2.putText(tek_frame, "5", (626, 686), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (255, 255, 255), 5, cv2.LINE_AA)
+    cv2.rectangle(tek_frame, (1010, 622), (1102, 710), (105, 85, 250), -1)  # Rojo carmesí Teksport (HSV H~178)
+    cv2.putText(tek_frame, "3", (1036, 686), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (255, 255, 255), 5, cv2.LINE_AA)
+    tek_located = detector.locate_scoreboard_boxes(tek_frame, profile="AUTO")
+    assert tek_located is not None, "Debe detectar marcador inferior estilo Teksport sobre tatami rojo"
+    tb_box, tr_box = tek_located
+    assert abs(tb_box[0] - 600) <= 12 and abs(tr_box[0] - 1010) <= 12, f"Cajas Teksport incorrectas: {tek_located}"
+
     # 2) Máquina de estados del marcador: 0-0 -> 3-0 (+3 CHUNG) -> 3-2 (+2 HONG) -> 0-0 (fin round)
     sb = detector.ScoreboardEventEngine(stable_frames=3)
     for idx in range(3):
@@ -197,8 +209,14 @@ def test_scoreboard_locator_and_event_engine() -> None:
     for idx in range(3):
         assert sb.update(41, 2, video_ts=28.0 + idx * 0.2) == []
 
-    # Reinicio de round 4-2 -> 0-0 no emite puntos falsos y reinicia high_water_score
+    # Parpadeo breve 4-2 -> 0-0 (3 lecturas) NO debe reiniciar el marcador
     for idx in range(3):
+        assert sb.update(0, 0, video_ts=120.0 + idx * 0.2) == []
+    assert sb.high_water_score == (4, 2)
+    sb.update(4, 2, video_ts=121.0)
+
+    # Reinicio sostenido de round 4-2 -> 0-0 (15 lecturas) no emite puntos falsos y reinicia high_water_score
+    for idx in range(15):
         assert sb.update(0, 0, video_ts=130.0 + idx * 0.2) == []
     assert sb.confirmed_score == (0, 0)
     assert sb.high_water_score == (0, 0)
@@ -608,11 +626,23 @@ def test_round_reset_downward_sync_and_continuous_learner() -> None:
     assert adj_evs[0]["marcadorChung"] == 2 and adj_evs[0]["marcadorHong"] == 0
     assert sb.high_water_score == (2, 0)
 
-    # Reinicio limpio de round 2-0 -> 0-0 emite evento sync 0-0
-    sb.update(0, 0, video_ts=50.0)
-    reset_evs = sb.update(0, 0, video_ts=50.2)
+    # Parpadeo breve de 3 lecturas (0, 0) NO debe reiniciar el marcador a 0-0
+    for i in range(3):
+        assert sb.update(0, 0, video_ts=40.0 + i * 0.2) == []
+    assert sb.high_water_score == (2, 0)
+    sb.update(2, 0, video_ts=41.0)
+
+    # Reinicio limpio y sostenido de round 2-0 -> 0-0 (14 lecturas consecutivas) emite evento sync 0-0
+    reset_evs = []
+    for i in range(16):
+        reset_evs = sb.update(0, 0, video_ts=50.0 + i * 0.2)
+        if reset_evs:
+            break
     assert len(reset_evs) == 1 and reset_evs[0]["tecnica"] == "Inicio de nuevo round"
     assert reset_evs[0]["marcadorChung"] == 0 and reset_evs[0]["marcadorHong"] == 0
+    # Debe fecharse en el instante inicial del 0-0 (50.0s), nunca 2.6s después sobre el primer golpe
+    assert abs(float(reset_evs[0]["timestampVideo"]) - 50.0) < 0.05
+    assert abs(sb.last_sync_reset_ts - 50.0) < 0.05
 
     # 2) ContinuousFeedbackLearner empareja corrección humana con clip .npz y guarda labels.json
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -723,17 +753,45 @@ def test_complex_kicks_spin_bonus_halftime_and_dedup() -> None:
     )
     assert t_alt == "Combinación", f"Obtenido {t_alt}"
 
-    # 5) Limpieza automática del marcador en entre-tiempo (>= 8s sin marcador visible)
+    # 5) Limpieza automática del marcador en entre-tiempo (>= 18s sin marcador visible; replays <18s no reinician)
     tracker = detector.BroadcastScoreboardTracker(stable_frames=2)
     tracker.engine.confirmed_score = (13, 5)
     tracker.engine.high_water_score = (13, 5)
     tracker._last_valid_scoreboard_ts = 100.0
     blank_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-    assert tracker.process_frame(blank_frame, video_ts=104.0) == []
-    ht_evs = tracker.process_frame(blank_frame, video_ts=109.0)
+    assert tracker.process_frame(blank_frame, video_ts=112.0) == []
+    ht_evs = tracker.process_frame(blank_frame, video_ts=119.0)
     assert len(ht_evs) == 1 and ht_evs[0]["tecnica"] == "Entre-tiempo / Fin de round"
     assert ht_evs[0]["marcadorChung"] == 0 and ht_evs[0]["marcadorHong"] == 0
+    # El corte de entre-tiempo se fecha al inicio del descanso (+2s tras última lectura), no 19s después
+    assert abs(float(ht_evs[0]["timestampVideo"]) - 102.0) < 0.05
     assert tracker.engine.high_water_score is None
+
+    # 5b) Al enganchar o re-enganchar un marcador con puntaje > 0 (ej. tras replay o entrada a mitad de round),
+    # debe emitir un evento silencioso (puntos=0) para restaurar el marcador oficial en el HUD.
+    relock_frame = np.full((720, 1280, 3), 25, dtype=np.uint8)
+    cv2.rectangle(relock_frame, (320, 95), (388, 138), (220, 140, 20), -1)
+    cv2.putText(relock_frame, "5", (342, 129), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 3)
+    cv2.rectangle(relock_frame, (320, 144), (388, 187), (35, 35, 225), -1)
+    cv2.putText(relock_frame, "3", (342, 178), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 3)
+    sync_evs = []
+    for k in range(3):
+        evs_k = tracker.process_frame(relock_frame, video_ts=125.0 + k * 0.2)
+        if evs_k:
+            sync_evs = evs_k
+            break
+    assert len(sync_evs) == 1 and sync_evs[0]["puntos"] == 0
+    assert sync_evs[0]["tecnica"] == "Sincronización oficial del marcador"
+    assert sync_evs[0]["marcadorChung"] == 5 and sync_evs[0]["marcadorHong"] == 3
+
+    # 5c) Destello blanco de anotación en Teksport: mientras la casilla azul parpadea en blanco con el rojo fijo,
+    # NO debe perder el ancla ni incrementar _miss_streak.
+    flash_frame = relock_frame.copy()
+    cv2.rectangle(flash_frame, (320, 95), (388, 138), (250, 250, 250), -1)
+    cv2.putText(flash_frame, "7", (342, 129), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (220, 120, 20), 3)
+    for k in range(12):
+        assert tracker.process_frame(flash_frame, video_ts=127.0 + k * 0.2) == []
+    assert tracker.blue_box is not None and tracker._miss_streak == 0
 
     # 6) Deduplicación temporal y biomecánica en ContinuousFeedbackLearner
     with tempfile.TemporaryDirectory() as tmpdir:

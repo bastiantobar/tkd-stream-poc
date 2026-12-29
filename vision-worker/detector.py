@@ -816,6 +816,7 @@ def _find_color_digit_boxes(
     h_img: int,
     y_offset: int = 0,
     x_offset: int = 0,
+    allow_square: bool = False,
 ) -> List[Tuple[int, int, int, int, float]]:
     """Encuentra casillas rectangulares de marcador con dígitos blancos sobre fondo de color."""
     kernel = np.ones((3, 3), np.uint8)
@@ -826,7 +827,8 @@ def _find_color_digit_boxes(
     min_w = max(18, int(w_img * 0.025))
     max_w = int(w_img * 0.16)
     min_h = max(14, int(h_img * 0.025))
-    max_h = int(h_img * 0.13)
+    max_h = int(h_img * (0.18 if allow_square else 0.13))
+    min_aspect = 0.72 if allow_square else 1.12
 
     boxes: List[Tuple[int, int, int, int, float]] = []
     for cnt in contours:
@@ -834,7 +836,7 @@ def _find_color_digit_boxes(
         if not (min_w <= w <= max_w and min_h <= h <= max_h):
             continue
         aspect = w / float(max(1, h))
-        if not (1.12 <= aspect <= 3.4):
+        if not (min_aspect <= aspect <= 3.4):
             continue
         area = cv2.contourArea(cnt)
         fill = area / float(max(1, w * h))
@@ -1019,6 +1021,129 @@ def _locate_daedo_large_panels(
     return None
 
 
+def _locate_teksport_bottom_scoreboard(
+    frame: np.ndarray,
+) -> Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]]:
+    """
+    Detecta marcadores inferiores centrados estilo Teksport (Liga Nacional de Taekwondo Chile):
+    dos casillas cuadradas redondeadas (azul izq / rojo der) con dígitos blancos grandes sobre
+    el tatami azul/rojo, donde el color de la casilla suele fusionarse con el tatami de fondo.
+    Localiza primero los dígitos blancos nítidos y valida el halo azul/rojo alrededor de cada dígito.
+    """
+    h_img, w_img = frame.shape[:2]
+    y1 = int(h_img * 0.66)
+    y2 = int(h_img * 0.94)
+    if y2 - y1 < 40 or w_img < 320:
+        return None
+
+    band = frame[y1:y2, :]
+    hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
+    white_mask = ((hsv[:, :, 1] <= 65) & (hsv[:, :, 2] >= 205)).astype(np.uint8) * 255
+    mask_blue = cv2.inRange(hsv, np.array([85, 85, 90]), np.array([135, 255, 255]))
+    mask_red = cv2.bitwise_or(
+        cv2.inRange(hsv, np.array([0, 90, 90]), np.array([12, 255, 255])),
+        cv2.inRange(hsv, np.array([165, 90, 90]), np.array([179, 255, 255])),
+    )
+
+    cnts, _ = cv2.findContours(white_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_dh = max(18, int(h_img * 0.035))
+    max_dh = int(h_img * 0.11)
+    max_dw = int(w_img * 0.07)
+
+    raw_blobs: List[Tuple[int, int, int, int]] = []
+    for cnt in cnts:
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        if not (min_dh <= bh <= max_dh and 5 <= bw <= max_dw):
+            continue
+        asp = bw / float(max(1, bh))
+        if not (0.14 <= asp <= 1.15):
+            continue
+        raw_blobs.append((bx, by, bw, bh))
+
+    if len(raw_blobs) < 2:
+        return None
+
+    # Agrupar pares de dígitos adyacentes (ej. "15", "23") en un solo bloque de puntaje
+    raw_blobs.sort(key=lambda b: b[0])
+    clusters: List[Tuple[int, int, int, int]] = []
+    for bx, by, bw, bh in raw_blobs:
+        merged = False
+        for idx, (cx1, cy1, cw, ch) in enumerate(clusters):
+            same_row = abs((by + bh * 0.5) - (cy1 + ch * 0.5)) <= max(bh, ch) * 0.35
+            same_h = 0.70 <= (bh / float(max(1, ch))) <= 1.42
+            gap_x = bx - (cx1 + cw)
+            if same_row and same_h and -4 <= gap_x <= max(bh, ch) * 0.45:
+                nx1 = min(cx1, bx)
+                ny1 = min(cy1, by)
+                nx2 = max(cx1 + cw, bx + bw)
+                ny2 = max(cy1 + ch, by + bh)
+                if (nx2 - nx1) <= int(w_img * 0.095):
+                    clusters[idx] = (nx1, ny1, nx2 - nx1, ny2 - ny1)
+                    merged = True
+                    break
+        if not merged:
+            clusters.append((bx, by, bw, bh))
+
+    blue_cands: List[Tuple[float, float, int, int, float]] = []
+    red_cands: List[Tuple[float, float, int, int, float]] = []
+    bh_band, bw_band = hsv.shape[:2]
+
+    for cx, cy, cw, ch in clusters:
+        mid_x = cx + cw * 0.5
+        mid_y = cy + ch * 0.5
+        box_w = int(max(ch * 1.78, cw + ch * 0.75))
+        box_h = int(ch * 1.62)
+        rx1 = max(0, int(round(mid_x - box_w * 0.5)))
+        ry1 = max(0, int(round(mid_y - box_h * 0.5)))
+        rx2 = min(bw_band, rx1 + box_w)
+        ry2 = min(bh_band, ry1 + box_h)
+        if (rx2 - rx1) < int(box_w * 0.8) or (ry2 - ry1) < int(box_h * 0.8):
+            continue
+
+        bg_nonwhite = (white_mask[ry1:ry2, rx1:rx2] == 0)
+        bg_count = int(np.count_nonzero(bg_nonwhite))
+        if bg_count < 40:
+            continue
+        b_ratio = float(np.count_nonzero((mask_blue[ry1:ry2, rx1:rx2] > 0) & bg_nonwhite)) / float(bg_count)
+        r_ratio = float(np.count_nonzero((mask_red[ry1:ry2, rx1:rx2] > 0) & bg_nonwhite)) / float(bg_count)
+
+        if b_ratio >= 0.55 and b_ratio >= r_ratio * 2.0:
+            blue_cands.append((mid_x, mid_y + y1, box_w, box_h, b_ratio))
+        elif r_ratio >= 0.55 and r_ratio >= b_ratio * 2.0:
+            red_cands.append((mid_x, mid_y + y1, box_w, box_h, r_ratio))
+
+    best_pair: Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]] = None
+    best_score = -1.0
+    for bcx, bcy, bbw, bbh, bf in blue_cands:
+        for rcx, rcy, rbw, rbh, rf in red_cands:
+            if abs(bcy - rcy) > h_img * 0.025:
+                continue
+            if not (0.72 <= (bbh / float(max(1, rbh))) <= 1.38):
+                continue
+            span = abs(rcx - bcx)
+            if not (w_img * 0.14 <= span <= w_img * 0.45):
+                continue
+            pair_mid_x = 0.5 * (bcx + rcx)
+            if not (w_img * 0.35 <= pair_mid_x <= w_img * 0.65):
+                continue
+
+            # Caja uniforme para ambos lados centrada en cada dígito (permite crecer de 1 a 2 dígitos sin recortarse)
+            uni_w = max(bbw, rbw, int(max(bbh, rbh) * 1.10))
+            uni_h = max(bbh, rbh)
+            bx_out = max(0, min(w_img - uni_w, int(round(bcx - uni_w * 0.5))))
+            by_out = max(0, min(h_img - uni_h, int(round(bcy - uni_h * 0.5))))
+            rx_out = max(0, min(w_img - uni_w, int(round(rcx - uni_w * 0.5))))
+            ry_out = max(0, min(h_img - uni_h, int(round(rcy - uni_h * 0.5))))
+
+            center_bonus = 1.0 - min(0.5, abs(pair_mid_x - w_img * 0.5) / float(w_img))
+            sc = (bf + rf) * uni_h * center_bonus
+            if sc > best_score:
+                best_score = sc
+                best_pair = ((bx_out, by_out, uni_w, uni_h), (rx_out, ry_out, uni_w, uni_h))
+
+    return best_pair
+
+
 def locate_scoreboard_boxes(
     frame: np.ndarray,
     profile: str = "AUTO",
@@ -1026,7 +1151,7 @@ def locate_scoreboard_boxes(
     """
     Localiza automáticamente las casillas de puntaje azul (CHUNG) y roja (HONG)
     según el perfil de transmisión:
-      - AUTO: soporta WT vertical arriba-izq y overlays horizontales (torneos chilenos/OBS).
+      - AUTO: soporta WT vertical arriba-izq y overlays horizontales (torneos chilenos/OBS/Teksport).
       - WT_VERTICAL: prioriza apilado vertical azul arriba / rojo abajo (World Taekwondo).
       - HORIZONTAL_CHILE: prioriza marcadores horizontales lado a lado (arriba o abajo).
       - POSE_ONLY: omite OCR del marcador.
@@ -1038,6 +1163,15 @@ def locate_scoreboard_boxes(
     h_img, w_img = frame.shape[:2]
     if h_img < 120 or w_img < 200:
         return None
+
+    # Prioridad 1: paneles grandes Daedo / FECHITA y marcador inferior Teksport Chile
+    if prof in ("AUTO", "HORIZONTAL_CHILE"):
+        daedo_pair = _locate_daedo_large_panels(frame)
+        if daedo_pair is not None:
+            return daedo_pair
+        teksport_pair = _locate_teksport_bottom_scoreboard(frame)
+        if teksport_pair is not None:
+            return teksport_pair
 
     if prof == "HORIZONTAL_CHILE":
         search_bands = [
@@ -1059,13 +1193,28 @@ def locate_scoreboard_boxes(
 
         # Azul/cian saturado de marcador WT (CHUNG)
         mask_blue = cv2.inRange(hsv, np.array([85, 95, 90]), np.array([135, 255, 255]))
-        # Rojo saturado de marcador WT (HONG)
+        # Rojo saturado de marcador WT / OBS y variante rojo carmesí puro (separa Teksport H=175..179 del tatami naranja H=3..10)
         mask_red1 = cv2.inRange(hsv, np.array([0, 100, 90]), np.array([12, 255, 255]))
         mask_red2 = cv2.inRange(hsv, np.array([166, 100, 90]), np.array([179, 255, 255]))
         mask_red = cv2.bitwise_or(mask_red1, mask_red2)
+        mask_red_crimson = cv2.bitwise_or(
+            cv2.inRange(hsv, np.array([168, 100, 90]), np.array([179, 255, 255])),
+            cv2.inRange(hsv, np.array([0, 100, 90]), np.array([1, 255, 255])),
+        )
 
-        blue_boxes = _find_color_digit_boxes(hsv, mask_blue, w_img, h_img, y_offset=y1, x_offset=x1)
-        red_boxes = _find_color_digit_boxes(hsv, mask_red, w_img, h_img, y_offset=y1, x_offset=x1)
+        is_bottom_band = y1 >= int(h_img * 0.65)
+        blue_boxes = _find_color_digit_boxes(
+            hsv, mask_blue, w_img, h_img, y_offset=y1, x_offset=x1, allow_square=is_bottom_band
+        )
+        red_boxes = _find_color_digit_boxes(
+            hsv, mask_red, w_img, h_img, y_offset=y1, x_offset=x1, allow_square=is_bottom_band
+        )
+        if is_bottom_band:
+            for rb_c in _find_color_digit_boxes(
+                hsv, mask_red_crimson, w_img, h_img, y_offset=y1, x_offset=x1, allow_square=True
+            ):
+                if not any(abs(rb_c[0] - rb[0]) <= 8 and abs(rb_c[1] - rb[1]) <= 8 for rb in red_boxes):
+                    red_boxes.append(rb_c)
 
         best_pair: Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]] = None
         best_score = -1.0
@@ -1087,9 +1236,9 @@ def locate_scoreboard_boxes(
                 dy = rcy - bcy
                 vert_ok = dx <= (0.05 * w_img) and (0.55 * bh) <= dy <= (2.4 * bh)
 
-                # Caso B: alineados horizontalmente (misma fila con reloj/separador en medio — OBS / torneos Chile).
+                # Caso B: alineados horizontalmente (misma fila con reloj/separador en medio — OBS / torneos Chile / Teksport).
                 # Exigir separación >= 1.35 * bw para rechazar banners post-combate ("WINNER 2 - 0") con cajas pegadas.
-                max_h_span = 9.0 if prof == "HORIZONTAL_CHILE" else 5.5
+                max_h_span = 9.0 if (prof == "HORIZONTAL_CHILE" or is_bottom_band) else 5.5
                 horiz_ok = (
                     abs(bcy - rcy) <= (0.05 * h_img)
                     and (1.35 * bw) <= abs(rcx - bcx) <= (max_h_span * bw)
@@ -1101,8 +1250,8 @@ def locate_scoreboard_boxes(
                     continue
                 if not (vert_ok or horiz_ok):
                     continue
-                # En la franja inferior exigir mayor solidez para no confundir monitores/carteles de pista
-                if y1 >= int(h_img * 0.65) and (bfill < 0.58 or rfill < 0.58):
+                # En la franja inferior exigir solidez razonable para no confundir carteles de pista (permite esquinas redondeadas Teksport)
+                if y1 >= int(h_img * 0.65) and (bfill < 0.52 or rfill < 0.52):
                     continue
 
                 top_left_bonus = 1.25 if (bcx < 0.45 * w_img and bcy < 0.30 * h_img) else 1.0
@@ -1163,14 +1312,23 @@ def locate_scoreboard_boxes(
                         if pair_score > best_score:
                             best_score = pair_score
                             best_pair = ((bx, by, bw, bh), (bx, y1 + ry_local, bw, bh))
+                # Respaldo espejo horizontal solo en la franja inferior (marcadores Teksport/OBS sobre tatami rojo)
+                if is_bottom_band and prof != "WT_VERTICAL":
+                    step_x = max(6, bw // 4)
+                    min_dx = int(bw * 1.6)
+                    max_dx = int(bw * 8.5)
+                    for sign in (1, -1):
+                        for dx_try in range(min_dx, max_dx + 1, step_x):
+                            cand_rx = lx + sign * dx_try
+                            rfill = _check_mirror(cand_rx, ly, bw, bh, mask_red_crimson)
+                            if rfill is not None and rfill >= 0.55:
+                                pair_score = (bfill + rfill) * (2 * bw * bh) * 0.95
+                                if pair_score > best_score:
+                                    best_score = pair_score
+                                    best_pair = ((bx, by, bw, bh), (x1 + cand_rx, by, bw, bh))
 
         if best_pair is not None:
             return best_pair
-
-    if prof in ("AUTO", "HORIZONTAL_CHILE"):
-        daedo_pair = _locate_daedo_large_panels(frame)
-        if daedo_pair is not None:
-            return daedo_pair
 
     return None
 
@@ -1440,6 +1598,8 @@ class ScoreboardEventEngine:
         self.high_water_score: Optional[Tuple[int, int]] = None
         self._candidate_score: Optional[Tuple[int, int]] = None
         self._candidate_count: int = 0
+        self._candidate_first_ts: float = 0.0
+        self.last_sync_reset_ts: float = -1.0
         self._pose_history: Deque[Tuple[float, str, str]] = deque(maxlen=24)
         self._gamjeom_counts: Dict[str, int] = {}
         self._gamjeom_high_water: Dict[str, int] = {}
@@ -1456,6 +1616,7 @@ class ScoreboardEventEngine:
         self.high_water_score = None
         self._candidate_score = None
         self._candidate_count = 0
+        self._candidate_first_ts = 0.0
         self._pose_history.clear()
         self._gamjeom_counts.clear()
         self._gamjeom_high_water.clear()
@@ -1550,6 +1711,7 @@ class ScoreboardEventEngine:
         else:
             self._candidate_score = current
             self._candidate_count = 1
+            self._candidate_first_ts = float(video_ts)
 
         if self.confirmed_score is None or self.high_water_score is None:
             if self._candidate_count < self.stable_frames:
@@ -1561,22 +1723,27 @@ class ScoreboardEventEngine:
         hw_c, hw_h = self.high_water_score
         new_c, new_h = current
 
-        # Saltos grandes (+4/+5) requieren 2 lecturas estables extra para filtrar transiciones gráficas
-        required_frames = self.stable_frames + (
-            2 if (4 <= (new_c - hw_c) <= 5 or 4 <= (new_h - hw_h) <= 5) else 0
-        )
+        is_round_reset = new_c == 0 and new_h == 0 and (hw_c > 0 or hw_h > 0)
+        # Saltos grandes (+4/+5) requieren 2 lecturas estables extra para filtrar transiciones gráficas;
+        # un reinicio de round a (0, 0) exige permanencia sostenida (~2s) para no resetear por parpadeos OCR.
+        if is_round_reset:
+            required_frames = max(self.stable_frames + 12, 14)
+        else:
+            required_frames = self.stable_frames + (
+                2 if (4 <= (new_c - hw_c) <= 5 or 4 <= (new_h - hw_h) <= 5) else 0
+            )
         if self._candidate_count < required_frames:
             return []
 
-        # Auto-recuperación por competidor si permanece en 0 de forma sostenida (6 lecturas = ~1.5s)
+        # Auto-recuperación por competidor si permanece en 0 de forma sostenida (20 lecturas = ~3.5s)
         self._zero_streak_c = (self._zero_streak_c + 1) if (new_c == 0 and hw_c > 0) else 0
         self._zero_streak_h = (self._zero_streak_h + 1) if (new_h == 0 and hw_h > 0) else 0
-        if self._zero_streak_c >= 6:
+        if self._zero_streak_c >= 20:
             hw_c = 0
             self._zero_streak_c = 0
             self.high_water_score = (0, hw_h)
             self.confirmed_score = (0, self.confirmed_score[1])
-        if self._zero_streak_h >= 6:
+        if self._zero_streak_h >= 20:
             hw_h = 0
             self._zero_streak_h = 0
             self.high_water_score = (hw_c, 0)
@@ -1585,20 +1752,24 @@ class ScoreboardEventEngine:
         if current == self.confirmed_score:
             return []
 
-        # Reinicio limpio de round: ambos marcadores vuelven exactamente a (0, 0)
-        if new_c == 0 and new_h == 0 and (hw_c > 0 or hw_h > 0):
+        # Reinicio limpio de round: ambos marcadores vuelven sostenidamente a (0, 0)
+        if is_round_reset:
+            reset_ts = round(float(self._candidate_first_ts), 2)
             self.confirmed_score = (0, 0)
             self.high_water_score = (0, 0)
+            self._zero_streak_c = 0
+            self._zero_streak_h = 0
             self._downward_streak = 0
             self._gamjeom_counts.clear()
             self._gamjeom_high_water.clear()
             self._gamjeom_increase_ts.clear()
             self._gamjeom_last_delta.clear()
             self._last_event_gamjeom.clear()
+            self.last_sync_reset_ts = reset_ts
             if self.emit_sync_events:
                 return [
                     {
-                        "timestampVideo": round(float(video_ts), 2),
+                        "timestampVideo": reset_ts,
                         "competidor": "CHUNG",
                         "tecnica": "Inicio de nuevo round",
                         "puntos": 0,
@@ -1798,10 +1969,11 @@ class BroadcastScoreboardTracker:
         self._last_valid_scoreboard_ts = -999.0
         self._halftime_cleared = False
 
-    def _maybe_emit_halftime_clear(self, video_ts: float, gap_sec: float = 8.0) -> List[Dict[str, object]]:
+    def _maybe_emit_halftime_clear(self, video_ts: float, gap_sec: float = 18.0) -> List[Dict[str, object]]:
         """
         Si el marcador oficial desaparece (entre-tiempo, descanso entre rounds, cartel WINNER o
         cámara al coach) durante >= gap_sec tras haber puntaje activo, limpia el marcador a 0 - 0.
+        El umbral por defecto (18s) evita falsos reinicios durante repeticiones cortas o cortes de cámara.
         """
         if self._halftime_cleared or self._last_valid_scoreboard_ts < 0:
             return []
@@ -1810,17 +1982,19 @@ class BroadcastScoreboardTracker:
         hw = self.engine.high_water_score
         if hw is None or (hw[0] == 0 and hw[1] == 0):
             return []
+        clear_ts = round(float(self._last_valid_scoreboard_ts) + 2.0, 2)
         self._halftime_cleared = True
         self.engine.reset()
+        self.engine.last_sync_reset_ts = clear_ts
         self._last_blue_val = None
         self._last_red_val = None
         print(
-            f"[SCOREBOARD] Entre-tiempo / fin de round detectado en t={video_ts:.2f}s -> marcador limpiado a 0 - 0",
+            f"[SCOREBOARD] Entre-tiempo / fin de round detectado en t={video_ts:.2f}s (corte={clear_ts:.2f}s) -> marcador limpiado a 0 - 0",
             flush=True,
         )
         return [
             {
-                "timestampVideo": round(float(video_ts), 2),
+                "timestampVideo": clear_ts,
                 "competidor": "CHUNG",
                 "tecnica": "Entre-tiempo / Fin de round",
                 "puntos": 0,
@@ -1829,6 +2003,16 @@ class BroadcastScoreboardTracker:
                 "marcadorHong": 0,
             }
         ]
+
+    @staticmethod
+    def _box_is_white_flash(roi_bgr: np.ndarray) -> bool:
+        """Detecta el destello blanco de anotación (~1.5s) en marcadores Teksport."""
+        if roi_bgr is None or roi_bgr.size == 0:
+            return False
+        hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+        white_mask = cv2.inRange(hsv, np.array([0, 0, 195]), np.array([179, 65, 255]))
+        ratio = float(np.count_nonzero(white_mask)) / float(max(1, white_mask.size))
+        return ratio >= 0.35
 
     @staticmethod
     def _box_has_color_fill(roi_bgr: np.ndarray, is_blue: bool) -> bool:
@@ -1875,9 +2059,9 @@ class BroadcastScoreboardTracker:
                 if found is None:
                     return self._maybe_emit_halftime_clear(video_ts)
                 cand_b, cand_r = found
-                # Si ya tuvimos un marcador oficial sostenido (>=15 lecturas válidas, ~3s de combate real),
-                # rechazar falsos candidatos en otra zona/tamaño (ej. monitores físicos en pista o carteles post-pelea).
-                if self._anchor_valid_frames >= 15 and self._confirmed_boxes is not None:
+                # Si ya tuvimos un marcador oficial sostenido (>=5 lecturas válidas, ~1s de combate real),
+                # rechazar falsos candidatos en otra zona/tamaño (ej. barra HitLevel, monitores en pista o carteles).
+                if self._anchor_valid_frames >= 5 and self._confirmed_boxes is not None:
                     ab, _ = self._confirmed_boxes
                     anchor_area = max(1, ab[2] * ab[3])
                     cand_area = max(1, cand_b[2] * cand_b[3])
@@ -1915,7 +2099,17 @@ class BroadcastScoreboardTracker:
             return []
 
         # Verificar en <0.1ms que las casillas sigan teniendo fondo azul/rojo real (evita OCR en público/repeticiones)
-        if not (self._box_has_color_fill(blue_roi, True) and self._box_has_color_fill(red_roi, False)):
+        blue_ok = self._box_has_color_fill(blue_roi, True)
+        red_ok = self._box_has_color_fill(red_roi, False)
+        if not (blue_ok and red_ok):
+            # En marcadores Teksport, la casilla que anota parpadea en blanco ~1.5s antes de volver a azul/rojo:
+            # mantener el ancla estable sin perder el marcador ni disparar reinicio.
+            if (blue_ok and self._box_is_white_flash(red_roi)) or (
+                red_ok and self._box_is_white_flash(blue_roi)
+            ):
+                self._miss_streak = 0
+                self._last_valid_scoreboard_ts = video_ts
+                return []
             self._miss_streak += 1
             if self._miss_streak >= 10:
                 self.blue_box = None
@@ -2007,6 +2201,19 @@ class BroadcastScoreboardTracker:
                 f"blue={self.blue_box} red={self.red_box}",
                 flush=True,
             )
+            c_init, h_init = self.engine.confirmed_score
+            if (c_init > 0 or h_init > 0) and not events and self.engine.emit_sync_events:
+                events = [
+                    {
+                        "timestampVideo": round(float(video_ts), 2),
+                        "competidor": "CHUNG",
+                        "tecnica": "Sincronización oficial del marcador",
+                        "puntos": 0,
+                        "explicacion": f"Marcador oficial sincronizado: CHUNG {c_init} - {h_init} HONG.",
+                        "marcadorChung": int(c_init),
+                        "marcadorHong": int(h_init),
+                    }
+                ]
         return events
 
 
@@ -3279,7 +3486,10 @@ def refine_score_events_with_retro_window(
             "Bono técnico por giro",
         )
         if delta >= 2 and not is_pure_gamjeom and kin.valid_frames >= 3:
-            ev["timestampVideo"] = round(max(0.0, kin.impact_ts), 2)
+            aligned_ts = max(0.0, float(kin.impact_ts))
+            if scoreboard_engine is not None and getattr(scoreboard_engine, "last_sync_reset_ts", -1.0) >= 0.0:
+                aligned_ts = max(aligned_ts, float(scoreboard_engine.last_sync_reset_ts) + 0.15)
+            ev["timestampVideo"] = round(aligned_ts, 2)
 
         if (
             (save_clips_dir or cloud_dataset_api)

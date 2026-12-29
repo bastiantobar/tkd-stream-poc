@@ -177,33 +177,35 @@ export class AppComponent implements OnInit, OnDestroy {
   readonly chungScore = computed(() => {
     const seg = this.activeScoreSegment();
     let bestOfficial: number | null = null;
+    let extraNonOfficial = 0;
     for (const e of seg) {
       if (typeof e.marcadorChung === 'number') {
         bestOfficial = bestOfficial === null ? e.marcadorChung : Math.max(bestOfficial, e.marcadorChung);
+      } else if (e.competidor === 'CHUNG' && (e.puntos || 0) > 0) {
+        extraNonOfficial += e.puntos || 0;
       }
     }
     if (bestOfficial !== null) {
-      return bestOfficial;
+      return bestOfficial + extraNonOfficial;
     }
-    return seg
-      .filter((e) => e.competidor === 'CHUNG' && (e.puntos || 0) > 0)
-      .reduce((acc, e) => acc + (e.puntos || 0), 0);
+    return extraNonOfficial;
   });
 
   readonly hongScore = computed(() => {
     const seg = this.activeScoreSegment();
     let bestOfficial: number | null = null;
+    let extraNonOfficial = 0;
     for (const e of seg) {
       if (typeof e.marcadorHong === 'number') {
         bestOfficial = bestOfficial === null ? e.marcadorHong : Math.max(bestOfficial, e.marcadorHong);
+      } else if (e.competidor === 'HONG' && (e.puntos || 0) > 0) {
+        extraNonOfficial += e.puntos || 0;
       }
     }
     if (bestOfficial !== null) {
-      return bestOfficial;
+      return bestOfficial + extraNonOfficial;
     }
-    return seg
-      .filter((e) => e.competidor === 'HONG' && (e.puntos || 0) > 0)
-      .reduce((acc, e) => acc + (e.puntos || 0), 0);
+    return extraNonOfficial;
   });
 
   // Faltas acumuladas en el round actual para los 5 indicadores estilo OBS París 2024
